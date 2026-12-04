@@ -195,8 +195,8 @@ async function renderAuthor(id) {
     <div class="banner">${a.avatar ? `<img src="idy://avatar/${a.id}" onerror="this.remove()">` : ''}</div>
     <div class="author-head">
       <div class="author-row">${avatarHTML(a.name, 'big-avatar', a.id)}
-        <div style="flex:1"><div class="author-name">${esc(a.localName || a.name)}</div>
-          <div class="author-sub">抖音号：${esc(a.douyin_id || '--')} · UID：${esc(a.uid || '--')}${a.secUid ? ` · SEC_UID：${esc(a.secUid.slice(0, 18))}…` : ''}</div>
+        <div style="flex:1"><div class="author-name">${esc(a.name)}</div>
+          <div class="author-sub">抖音号：${esc(a.douyin_id || '--')} · UID：${esc(a.uid || '--')}${a.secUid ? ` · SEC_UID：${esc(a.secUid.slice(0, 18))}…` : ''}${a.localName && a.localName !== a.name ? ` · 本地目录：${esc(a.localName)}` : ''}</div>
           <div class="mini-stats">
             <span><b>${fmtCount(a.dyWorkCount || a.workCount)}</b> 抖音作品</span>
             <span><b>${fmtCount(a.dyLikeCount || a.likeCount)}</b> 获赞</span>
