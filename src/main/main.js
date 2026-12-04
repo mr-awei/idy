@@ -197,6 +197,15 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle('dy:sync', (e) => { syncAll(e.sender); return true; });
   ipcMain.handle('dy:syncAuthor', async (_e, id) => lib.syncAuthor(id, dy, 2));
+  ipcMain.handle('dy:login', async () => dy.login().catch((e) => ({ loggedIn: false, error: e.message })));
+  ipcMain.handle('dy:probe', async () => dy.probe());
+  ipcMain.handle('dy:mine', async () => {
+    const st = await dy.loginState().catch(() => ({ loggedIn: false }));
+    if (!st.loggedIn) return { loggedIn: false };
+    const user = await dy.self().catch(() => null);
+    return { loggedIn: true, user };
+  });
+  ipcMain.handle('dy:comments', async (_e, awemeId) => dy.commentList(awemeId).catch(() => null));
   ipcMain.handle('shell:reveal', (_e, p) => {
     if (!p || !fs.existsSync(p)) return;
     if (fs.statSync(p).isDirectory()) shell.openPath(p); else shell.showItemInFolder(p);

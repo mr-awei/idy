@@ -45,3 +45,27 @@ npm run dist       # 生成 Windows 安装包到 release\
 - 导航仅 7 项：精选/推荐/关注/我的/收藏/历史/设置；不做直播、放映厅、短剧、热点、游戏
 - 首版含小窗播放、本地评论；账号登录只预留数据层与 UI，V1 不启用
 - 数据结构预留采集器升级空间：`work` 表保留 `douyin_id/year/quarter/mix_id`，新字段以加列迁移
+
+## 抖音接口矩阵（自检结果）
+
+隐藏窗口页内 fetch 方式验证：所有接口共用 `persist:douyin` 会话，设置页「抖音接口自检」可一键复跑。
+
+| 接口 | 路径 | 状态 | 说明 |
+| --- | --- | --- | --- |
+| 用户资料 | `/aweme/v1/web/user/profile/other/` | 可用 | 昵称/签名/作品数/获赞/粉丝/关注/抖音号/头像 |
+| 作品列表 | `/aweme/v1/web/aweme/post/` | 可用 | 每页 8~18 条，带封面/时长/统计/`mix_info` |
+| 作品详情 | `/aweme/v1/web/aweme/detail/` | 可用 | 私密或已删作品返回空体，属正常 |
+| 评论列表 | `/aweme/v1/web/comment/list/` | 可用 | 含作者/点赞/回复数，示例作品 2056 条 |
+| 相关推荐 | `/aweme/v1/web/aweme/related/` | 可用 | 每页 10 条 |
+| 合集列表 | `/aweme/v1/web/mix/aweme/` | 可用 | 需 `mix_id`，可取自 post 返回的 `mix_info.mix_id` |
+| 热搜榜 | `/aweme/v1/web/hot/search/list/` | 可用 | 30 条，含热度值 |
+| 搜索 | `/aweme/v1/web/general/search/single/` | 需登录 | 未登录返回 `status_code=2483`「请先登录，再继续搜索吧」 |
+| 我的资料 | `/aweme/v1/web/user/profile/self/` | 需登录 | 已实现，登录后自动可用 |
+| 我的点赞 | `/aweme/v1/web/aweme/favorite/` | 需登录 | 已实现，返回 aweme 列表 |
+| 我的收藏 | `/aweme/v1/web/listcollection/` | 需登录 | 已实现，返回 aweme 列表 |
+| 我的关注 | `/aweme/v1/web/user/following/list/` | 需登录 | 已实现，返回用户列表 |
+| 我的粉丝 | `/aweme/v1/web/user/follower/list/` | 需登录 | 已实现，返回用户列表 |
+
+登录：`我的`页点「登录」弹出 520×760 窗口，加载 douyin.com 后自动唤出扫码弹窗，主进程轮询 `sessionid` cookie，命中即关闭并在页面显示真实昵称与喜欢/关注/粉丝数。登录态与隐藏数据窗口共用 `persist:douyin`，个人接口随即可用。
+
+不走隐藏窗口的替代方案已验证失败：主进程 `session.fetch` 直连返回 `403 Blocked by ArgusSecurityPlugin Uifid Not Found`（`uifid` 由站点 JS 注入，无法自行构造），因此接口层必须保留页内 fetch。

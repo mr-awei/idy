@@ -262,15 +262,28 @@ async function renderMe() {
   const his = await window.idy.history();
   const favs = await window.idy.favs();
   const dy = await window.idy.dyStatus().catch(() => ({ loggedIn: false, syncedAt: 0 }));
+  const mine = await window.idy.dyMine().catch(() => ({ loggedIn: false }));
+  const me = mine.user || null;
+  const name = me ? me.nickname : '本地用户';
+  const head = me && me.avatar
+    ? `<div class="avatar" style="width:78px;height:78px"><img src="${esc(me.avatar)}" onerror="this.remove()"></div>`
+    : avatarHTML('我', '');
   $('#page').innerHTML = `<div class="me-wrap">
-    <div class="me-head">${avatarHTML('我', '')}<div><div style="font-size:22px;font-weight:600">本地用户</div><div class="muted" style="font-size:12px">${dy.loggedIn ? '抖音已登录' : '未登录 · 数据仅保存在本机'}</div></div></div>
-    <div class="login-card">${avatarHTML('抖', '')}<div><div class="lc-t">${dy.loggedIn ? '抖音账号已登录' : '登录抖音，同步点赞 · 收藏 · 关注'}</div><div class="lc-d">${dy.loggedIn ? '个人数据接口已打通，拉取列表在后续版本开放' : '登录入口已预留；不登录也能同步作者公开数据'}</div></div><button class="btn" id="meLogin">${dy.loggedIn ? '管理' : '登录'}</button></div>
-    <div class="stat-grid"><div class="stat-cell"><b>${fmtCount(his.length)}</b><span>观看过</span></div><div class="stat-cell"><b>${fmtCount(favs.length)}</b><span>收藏</span></div><div class="stat-cell"><b>${fmtCount(stats.works)}</b><span>本地视频</span></div><div class="stat-cell"><b>${fmtCount(stats.authors)}</b><span>作者</span></div></div>
+    <div class="me-head">${head}<div><div style="font-size:22px;font-weight:600">${esc(name)}</div><div class="muted" style="font-size:12px">${dy.loggedIn ? '抖音已登录 · 个人数据接口就绪' : '未登录 · 数据仅保存在本机'}</div></div></div>
+    <div class="login-card">${avatarHTML('抖', '')}<div><div class="lc-t">${dy.loggedIn ? '抖音账号已登录' : '登录抖音，同步点赞 · 收藏 · 关注'}</div><div class="lc-d">${dy.loggedIn ? '点赞/收藏/关注列表接口已接，展示入口后续补' : '扫码登录后可拉取自己的点赞、收藏、关注；不登录也能同步作者公开数据'}</div></div><button class="btn" id="meLogin">${dy.loggedIn ? '重新登录' : '登录'}</button></div>
+    <div class="stat-grid">
+      ${me ? `<div class="stat-cell"><b>${fmtCount(me.favoritingCount)}</b><span>我的喜欢</span></div><div class="stat-cell"><b>${fmtCount(me.followingCount)}</b><span>关注</span></div><div class="stat-cell"><b>${fmtCount(me.followerCount)}</b><span>粉丝</span></div>` : ''}
+      <div class="stat-cell"><b>${fmtCount(his.length)}</b><span>观看过</span></div><div class="stat-cell"><b>${fmtCount(favs.length)}</b><span>本地收藏</span></div><div class="stat-cell"><b>${fmtCount(stats.works)}</b><span>本地视频</span></div><div class="stat-cell"><b>${fmtCount(stats.authors)}</b><span>作者</span></div></div>
     <div class="panel" style="margin-top:20px"><div class="panel-row"><span class="k">抖音数据同步</span><span class="v" id="dySyncVal">${dy.syncedAt ? '上次 ' + new Date(dy.syncedAt).toLocaleString() : '尚未同步'} · ${dy.authors} 位作者可用</span><button class="btn sm" id="meDySync">同步</button></div>
     <div class="panel-row"><span class="k">继续观看</span><span class="v">${his.length ? esc(his[0].title) : '暂无记录'}</span>${his.length ? `<button class="btn sm" data-work="${his[0].id}">继续</button>` : ''}</div>
     <div class="panel-row"><span class="k">最近收藏</span><span class="v">${favs.length ? esc(favs[0].title) : '暂无收藏'}</span>${favs.length ? `<button class="btn sm ghost" data-work="${favs[0].id}">查看</button>` : ''}</div></div>
   </div>`;
-  $('#meLogin').onclick = () => toast(dy.loggedIn ? '账号管理待 V2 开放' : '登录入口已预留，V1 暂未开放');
+  $('#meLogin').onclick = async () => {
+    toast('请在弹出的窗口扫码登录抖音');
+    const r = await window.idy.dyLogin();
+    toast(r.loggedIn ? '登录成功' : '未完成登录');
+    if (r.loggedIn) renderRoute();
+  };
   $('#meDySync').onclick = async () => { $('#meDySync').disabled = true; $('#meDySync').textContent = '同步中…'; await window.idy.dySync(); toast('已开始同步抖音数据'); };
 }
 
@@ -308,6 +321,8 @@ async function renderSettings() {
     </div>
     <div class="panel"><div class="panel-row"><span class="k">播放内核</span><span class="v">Chromium 原生 video（临时）；libmpv 将在 M0 接入</span></div>
     <div class="panel-row"><span class="k">版本</span><span class="v">0.1.0-dev · schema v1</span></div></div>
+    <div class="panel" style="margin-top:16px"><div class="panel-row"><span class="k">抖音接口自检</span><span class="v" id="probeVal">未检测</span><button class="btn sm" id="probeBtn">开始检测</button></div>
+    <div id="probeList" style="padding:2px 18px 12px"></div></div>
   </div>`;
   $('#themeRow').onclick = toggleTheme;
   let scale = Number(localStorage.getItem('idy-scale') || 1);
@@ -315,6 +330,20 @@ async function renderSettings() {
   apply();
   $('#scaleUp').onclick = () => { scale = Math.min(2, scale + 0.1); apply(); };
   $('#scaleDown').onclick = () => { scale = Math.max(0.6, scale - 0.1); apply(); };
+  $('#probeBtn').onclick = async () => {
+    const btn = $('#probeBtn');
+    btn.disabled = true; btn.textContent = '检测中…';
+    $('#probeVal').textContent = '正在逐项请求抖音接口';
+    const rows = await window.idy.dyProbe();
+    const okN = rows.filter((r) => r.ok).length;
+    $('#probeVal').textContent = `${okN} / ${rows.length} 可用`;
+    $('#probeList').innerHTML = rows.map((r) => `<div class="probe-row">
+      <span class="probe-dot ${r.ok ? 'ok' : r.needsLogin ? 'lock' : 'bad'}"></span>
+      <span style="flex:0 0 210px">${esc(r.label)}</span>
+      <span class="${r.ok ? '' : 'muted'}" style="flex:1">${esc(r.note || (r.ok ? '可用' : r.needsLogin ? '需登录' : '失败'))}</span>
+      <span class="muted">${r.ok ? '已通' : r.needsLogin ? '待登录' : '异常'}</span></div>`).join('');
+    btn.disabled = false; btn.textContent = '重新检测';
+  };
   $('#dySyncAll').onclick = async () => {
     $('#dySyncAll').disabled = true;
     $('#dySyncAll').textContent = '同步中…';

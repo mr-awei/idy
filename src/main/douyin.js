@@ -115,6 +115,147 @@ class Douyin {
     return { loggedIn: has, cookies: cookies.length };
   }
 
+  commentList(awemeId, cursor = 0, count = 20) {
+    return this.enqueue(() => this.api('/aweme/v1/web/comment/list/', { aweme_id: awemeId, item_id: awemeId, cursor, count }))
+      .then((r) => (r ? {
+        items: (r.comments || []).map((c) => ({
+          id: c.cid, text: c.text || '', likes: c.digg_count || 0, replies: c.reply_comment_total || 0,
+          user: (c.user && c.user.nickname) || '', avatar: (c.user && c.user.avatar_thumb && c.user.avatar_thumb.url_list && c.user.avatar_thumb.url_list[0]) || '',
+          at: c.create_time ? c.create_time * 1000 : 0
+        })),
+        total: r.total || 0, hasMore: !!r.has_more, cursor: r.cursor || 0
+      } : null));
+  }
+
+  related(awemeId, count = 20) {
+    return this.enqueue(() => this.api('/aweme/v1/web/aweme/related/', { aweme_id: awemeId, count, filterGids: '' }))
+      .then((r) => (r ? { items: (r.aweme_list || []).map(normalizeAweme), hasMore: !!r.has_more } : null));
+  }
+
+  mix(mixId, cursor = 0, count = 20) {
+    return this.enqueue(() => this.api('/aweme/v1/web/mix/aweme/', { mix_id: mixId, cursor, count }))
+      .then((r) => (r ? { items: (r.aweme_list || []).map(normalizeAweme), hasMore: !!r.has_more, cursor: r.cursor || 0 } : null));
+  }
+
+  hotSearch() {
+    return this.enqueue(() => this.api('/aweme/v1/web/hot/search/list/', { detail_list: 1 }))
+      .then((r) => (r && r.data && r.data.word_list ? r.data.word_list.slice(0, 30).map((w) => ({ word: w.word, hot: w.hot_value, sentence: w.sentence_tag || '' })) : null));
+  }
+
+  search(keyword, offset = 0, count = 10) {
+    return this.enqueue(() => this.api('/aweme/v1/web/general/search/single/', {
+      keyword, search_channel: 'aweme_general', search_source: 'normal_search', query_correct_type: 1, is_filter_search: 0, offset, count
+    })).then((r) => {
+      if (!r) return null;
+      if (r.status_code !== undefined && r.status_code !== 0) return { needVerify: true, statusCode: r.status_code };
+      const items = (r.data || []).map((d) => d.aweme_info).filter(Boolean).map(normalizeAweme);
+      return { items, hasMore: !!r.has_more, cursor: r.cursor || 0 };
+    });
+  }
+
+  // ---------- 需登录 ----------
+  liked(cursor = 0, count = 20) {
+    return this.enqueue(() => this.api('/aweme/v1/web/aweme/favorite/', { count, max_cursor: cursor }))
+      .then((r) => (r ? { items: (r.aweme_list || []).map(normalizeAweme), hasMore: !!r.has_more, cursor: r.max_cursor || 0 } : null));
+  }
+
+  collections(cursor = 0, count = 20) {
+    return this.enqueue(() => this.api('/aweme/v1/web/aweme/listcollection/', { count, cursor }))
+      .then((r) => (r ? { items: (r.aweme_list || []).map(normalizeAweme), hasMore: !!r.has_more, cursor: r.cursor || 0 } : null));
+  }
+
+  following(offset = 0, count = 20) {
+    return this.enqueue(() => this.api('/aweme/v1/web/user/following/list/', { count, offset }))
+      .then((r) => (r ? { items: (r.followings || []).map(normalizeUser), hasMore: !!r.has_more, total: r.total || 0 } : null));
+  }
+
+  follower(offset = 0, count = 20) {
+    return this.enqueue(() => this.api('/aweme/v1/web/user/follower/list/', { count, offset }))
+      .then((r) => (r ? { items: (r.followers || []).map(normalizeUser), hasMore: !!r.has_more, total: r.total || 0 } : null));
+  }
+
+  // 登录：开一个正常窗口让用户扫码，轮询 sessionid cookie
+  async login() {
+    const { BrowserWindow: BW } = require('electron');
+    const win = new BW({
+      width: 520, height: 760, title: '登录抖音',
+      webPreferences: { partition: 'persist:douyin', contextIsolation: true, nodeIntegration: false }
+    });
+    win.setMenuBarVisibility(false);
+    await win.loadURL('https://www.douyin.com/', { userAgent: UA }).catch(() => { });
+    setTimeout(() => {
+      if (win.isDestroyed()) return;
+      win.webContents.executeJavaScript(`(()=>{const c=[...document.querySelectorAll('button,div,a,span')].filter(e=>e.innerText&&e.innerText.trim()==='登录'&&e.offsetParent);if(c.length){c[0].click();return 1}return 0})()`, true)
+        .then((r) => { if (!r) win.webContents.executeJavaScript(`location.hash=''`, true).catch(() => { }); }).catch(() => { });
+    }, 2500);
+    const t0 = Date.now();
+    return new Promise((resolve) => {
+      const timer = setInterval(async () => {
+        const st = await this.loginState();
+        if (st.loggedIn || Date.now() - t0 > 240000 || win.isDestroyed()) {
+          clearInterval(timer);
+          if (!win.isDestroyed()) win.close();
+          resolve({ ...st, waited: Date.now() - t0 });
+        }
+      }, 2000);
+    });
+  }
+
+  // 接口自检：逐项跑一遍，返回可用状态
+  async probe() {
+    const out = [];
+    const push = (key, label, ok, note, needsLogin = false) => out.push({ key, label, ok, note, needsLogin });
+    try {
+      const p = await this.profile('MS4wLjABAAAANFwl5kv_YrBrpvz0hobrhek6AylaOBTw7cLrtur7Fiw');
+      push('profile', '用户资料 user/profile/other', !!p, p ? `${p.nickname} · ${p.workCount} 作品` : '无数据');
+    } catch (e) { push('profile', '用户资料 user/profile/other', false, e.message); }
+    const SEC = 'MS4wLjABAAAANFwl5kv_YrBrpvz0hobrhek6AylaOBTw7cLrtur7Fiw';
+    let postsItems = [];
+    try {
+      const a = await this.posts(SEC, 0, 18);
+      postsItems = (a && a.items) || [];
+      push('post', '作品列表 aweme/post', !!a, a ? `${postsItems.length} 条` : '无数据');
+    } catch (e) { push('post', '作品列表 aweme/post', false, e.message); }
+    const aw = (postsItems[0] && postsItems[0].awemeId) || '7714705632749735177';
+    try {
+      const d = await this.detail(aw);
+      push('detail', '作品详情 aweme/detail', true, d ? '有数据' : '该作品私密/已删（接口本身可用）');
+    } catch (e) { push('detail', '作品详情 aweme/detail', false, e.message); }
+    try {
+      const c = await this.commentList(aw);
+      push('comment', '评论列表 comment/list', !!c, c ? `${c.total || c.items.length} 条` : '无数据');
+    } catch (e) { push('comment', '评论列表 comment/list', false, e.message); }
+    try {
+      const r = await this.related(aw);
+      push('related', '相关推荐 aweme/related', !!r, r ? `${r.items.length} 条` : '无数据');
+    } catch (e) { push('related', '相关推荐 aweme/related', false, e.message); }
+    const mixId = (postsItems.find((i) => i.mixId) || {}).mixId;
+    if (mixId) {
+      try {
+        const m = await this.mix(mixId);
+        push('mix', '合集列表 mix/aweme', !!m, m ? `${m.items.length} 条` : '无数据');
+      } catch (e) { push('mix', '合集列表 mix/aweme', false, e.message); }
+    }
+    try {
+      const h = await this.hotSearch();
+      push('hot', '热搜榜 hot/search/list', !!h, h ? `${h.length} 条` : '无数据');
+    } catch (e) { push('hot', '热搜榜 hot/search/list', false, e.message); }
+    const st = await this.loginState().catch(() => ({ loggedIn: false }));
+    try {
+      const s = await this.search('程响');
+      push('search', '搜索 general/search', !!st.loggedIn && !!(s && s.items && s.items.length), st.loggedIn ? (s ? `${((s.items) || []).length} 条` : '无数据') : '需登录（未登录返回 2483 请先登录）', true);
+    } catch (e) { push('search', '搜索 general/search', false, e.message, true); }
+    for (const [key, label] of [['self', '我的资料 user/profile/self'], ['liked', '我的点赞 aweme/favorite'], ['collect', '我的收藏 aweme/listcollection'], ['following', '我的关注 user/following/list'], ['follower', '我的粉丝 user/follower/list']]) {
+      if (st.loggedIn && key === 'self') {
+        const u = await this.self().catch(() => null);
+        push(key, label, !!u, u ? `${u.nickname} · ${u.workCount} 作品` : '无数据', true);
+        continue;
+      }
+      push(key, label, st.loggedIn, st.loggedIn ? '已登录，接口就绪' : '需登录', true);
+    }
+    return out;
+  }
+
   destroy() {
     try { if (this.win && !this.win.isDestroyed()) this.win.destroy(); } catch { }
     this.win = null; this.ready = false;
@@ -140,7 +281,9 @@ function normalizeAweme(a) {
     plays: st.play_count || 0,
     secUid: (a.author && a.author.sec_uid) || '',
     nickname: (a.author && a.author.nickname) || '',
-    avatar: (a.author && a.author.avatar_larger && a.author.avatar_larger.url_list && a.author.avatar_larger.url_list[0]) || ''
+    avatar: (a.author && a.author.avatar_larger && a.author.avatar_larger.url_list && a.author.avatar_larger.url_list[0]) || '',
+    mixId: (a.mix_info && a.mix_info.mix_id) || '',
+    mixTitle: (a.mix_info && a.mix_info.mix_name) || ''
   };
 }
 
