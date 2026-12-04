@@ -136,6 +136,19 @@ async function syncAll(sender) {
   }
 }
 
+const BLOCK_LOG = path.join(DATA_DIR, 'nav-block.log');
+const OK_SCHEME = /^(https?|file|idy|data|blob|about|devtools|chrome-extension):/i;
+app.on('web-contents-created', (_e, wc) => {
+  const deny = (url, kind) => {
+    if (!url || OK_SCHEME.test(url)) return false;
+    try { fs.appendFileSync(BLOCK_LOG, `${new Date().toISOString()} ${kind} ${url} from ${wc.getURL().slice(0, 120)}\n`); } catch (e) { }
+    return true;
+  };
+  wc.on('will-navigate', (e, url) => { if (deny(url, 'will-navigate')) e.preventDefault(); });
+  wc.on('will-frame-navigate', (e) => { if (deny(e.url, 'will-frame-navigate')) e.preventDefault(); });
+  wc.setWindowOpenHandler(({ url }) => (deny(url, 'window-open') ? { action: 'deny' } : { action: 'allow' }));
+});
+
 app.whenReady().then(async () => {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   lib = new Library(DATA_DIR);

@@ -69,3 +69,9 @@ npm run dist       # 生成 Windows 安装包到 release\
 登录：`我的`页点「登录」弹出 520×760 窗口，加载 douyin.com 后自动唤出扫码弹窗，主进程轮询 `sessionid` cookie，命中即关闭并在页面显示真实昵称与喜欢/关注/粉丝数。登录态与隐藏数据窗口共用 `persist:douyin`，个人接口随即可用。
 
 不走隐藏窗口的替代方案已验证失败：主进程 `session.fetch` 直连返回 `403 Blocked by ArgusSecurityPlugin Uifid Not Found`（`uifid` 由站点 JS 注入，无法自行构造），因此接口层必须保留页内 fetch。
+
+## 已知坑：bitbrowser:// 协议弹窗
+
+抖音网页脚本会周期性把页面跳到 `bitbrowser://cc`（指纹浏览器探测/唤起）。普通 Chrome 静默丢弃，Electron 会转给 Windows ShellExecute，系统在无 handler 时弹出「获取打开此'bitbrowser'链接的应用」。
+
+修法：`main.js` 里对所有 webContents 拦截非 http(s)/file/idy 协议的 `will-navigate`、`will-frame-navigate`、`setWindowOpenHandler`，命中写 `data/nav-block.log`。系统侧可另加静默 handler（`tools/bbhook.vbs`）兜住其它程序，不需要时 `Remove-Item 'HKCU:\Software\Classes\bitbrowser' -Recurse` 删除。
