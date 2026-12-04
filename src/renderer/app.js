@@ -1,0 +1,567 @@
+'use strict';
+
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+let STATE = { stats: {}, scanning: false, sourceRoot: '', dataDir: '' };
+let renderSeq = 0;
+let feed = null;
+let playerWork = null;
+let playerQueue = [];
+let albumIndex = 0;
+let saveAt = 0;
+
+function fmtCount(n) {
+  n = Number(n || 0);
+  if (n >= 100000000) return (n / 100000000).toFixed(1).replace(/\.0$/, '') + '亿';
+  if (n >= 10000) return (n / 10000).toFixed(1).replace(/\.0$/, '') + '万';
+  return String(n);
+}
+function fmtDur(ms) {
+  if (!ms) return '';
+  const s = Math.round(ms / 1000);
+  const m = Math.floor(s / 60);
+  return String(m).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+}
+function fmtTime(sec) {
+  if (!Number.isFinite(sec)) return '00:00';
+  const s = Math.floor(sec);
+  return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+}
+function fmtBytes(b) {
+  b = Number(b || 0);
+  if (b >= 1e12) return (b / 1e12).toFixed(2) + ' TB';
+  if (b >= 1e9) return (b / 1e9).toFixed(1) + ' GB';
+  if (b >= 1e6) return (b / 1e6).toFixed(0) + ' MB';
+  return (b / 1e3).toFixed(0) + ' KB';
+}
+function fmtDate(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  return `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, '0')}`;
+}
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.remove('hidden');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => t.classList.add('hidden'), 2400);
+}
+function avatarHTML(name, cls = '', id = '') {
+  const ch = esc((name || '?').slice(0, 1));
+  return `<div class="avatar ${cls}">${id ? `<img src="idy://avatar/${esc(id)}" onerror="this.remove()">` : ch}</div>`;
+}
+function authorAvatar(authorId) {
+  return authorId ? `idy://avatar/${authorId}` : '';
+}
+
+function cardHTML(w) {
+  const badge = w.kind === 'album' ? '<span class="badge album">图集</span>' : (w.mixId ? '<span class="badge mix">合集</span>' : '');
+  return `<div class="card" data-work="${w.id}">
+    <div class="cover">
+      <div class="ph">▶</div>
+      <img src="idy://thumb/${w.id}" loading="lazy" decoding="async" onload="this.previousElementSibling.style.display='none'" onerror="this.style.display='none'">
+      <div class="cov-top">${badge}</div>
+      <div class="cov-bot"><span class="lk">♥ ${fmtCount(0)}</span>${w.durationMs ? `<span class="dur">${fmtDur(w.durationMs)}</span>` : ''}</div>
+    </div>
+    <div class="card-info">
+      <div class="card-desc">${esc(w.title || '无文案')}</div>
+      <div class="card-author"><span class="avatar" style="width:20px;height:20px;font-size:9px">${esc((w.author || '?')[0])}</span><span data-author="${w.authorId}">${esc(w.author)}</span><span class="date">${fmtDate(w.createdAt)}</span></div>
+    </div>
+  </div>`;
+}
+
+async function loadWorksPage(opt, offset, limit) {
+  if (opt.mode === 'featured') return window.idy.featured(limit, offset);
+  return window.idy.works({ ...opt, offset, limit });
+}
+
+class VirtualFeed {
+  constructor(pageEl, opt) {
+    this.page = pageEl;
+    this.opt = opt;
+    this.items = [];
+    this.loading = false;
+    this.done = false;
+    this.cols = 4;
+    this.rowH = 380;
+    this.startRow = -1;
+    this.onScroll = () => this.scroll();
+    pageEl.addEventListener('scroll', this.onScroll, { passive: true });
+    this.loadMore().then(() => this.layout());
+  }
+  destroy() { this.page.removeEventListener('scroll', this.onScroll); }
+
+  async loadMore() {
+    if (this.loading || this.done) return;
+    this.loading = true;
+    const rows = await loadWorksPage(this.opt, this.items.length, 60);
+    this.items.push(...rows);
+    if (rows.length < 60) this.done = true;
+    this.loading = false;
+    this.layout();
+  }
+
+  layout() {
+    const vspace = $('#vspace');
+    const vgrid = $('#vgrid');
+    if (!vspace || !vgrid) return;
+    const width = vspace.clientWidth || 900;
+    this.cols = width >= 1500 ? 5 : width >= 1180 ? 4 : width >= 900 ? 3 : 2;
+    const gap = 16;
+    this.cellW = (width - gap * (this.cols - 1)) / this.cols;
+    this.coverH = this.cellW * 4 / 3;
+    this.rowH = this.coverH + 72 + 22;
+    const rows = Math.ceil(this.items.length / this.cols);
+    vspace.style.height = Math.max(600, rows * this.rowH + 40) + 'px';
+    vgrid.style.gridTemplateColumns = `repeat(${this.cols},minmax(0,1fr))`;
+    vgrid.style.rowGap = '22px';
+    vgrid.style.columnGap = gap + 'px';
+    this.startRow = -1;
+    this.scroll(true);
+  }
+
+  scroll(force = false) {
+    const page = this.page;
+    const vspace = $('#vspace');
+    const vgrid = $('#vgrid');
+    if (!vspace || !vgrid) return;
+    const viewport = page.clientHeight;
+    const vTop = vspace.getBoundingClientRect().top - page.getBoundingClientRect().top + page.scrollTop;
+    const top = Math.max(0, page.scrollTop - vTop);
+    const visible = Math.ceil(viewport / this.rowH) + 2;
+    let start = Math.max(0, Math.floor(top / this.rowH) - 2);
+    if (!force && start === this.startRow) return;
+    this.startRow = start;
+    const end = start + visible + 2;
+    const slice = this.items.slice(start * this.cols, end * this.cols);
+    vgrid.style.top = start * this.rowH + 'px';
+    vgrid.innerHTML = slice.length ? slice.map(cardHTML).join('') : '';
+    if (page.scrollTop + viewport > vTop + (this.items.length / this.cols) * this.rowH - 700) this.loadMore();
+  }
+}
+
+function pageShell(title, sub, extra = '') {
+  return `<div class="feed-head"><div class="feed-title"><h2>${esc(title)}</h2><div class="desc">${esc(sub || '')}</div><div class="right-tools">${extra}</div></div></div>`;
+}
+
+function feedPage(mode) {
+  const title = mode === 'featured' ? '精选' : '推荐';
+  const sub = mode === 'featured' ? '每位作者取最新 4 条，人工精选感' : '按发布时间倒序，本地全库';
+  return `<div class="feed-head"><div class="feed-title"><h2>${title}</h2><div class="desc">${sub}</div>
+    <div class="right-tools"><span class="muted" id="feedCount"></span></div></div>
+    <div class="chips"><div class="chip active" data-kind="">全部</div><div class="chip" data-kind="video">视频</div><div class="chip" data-kind="album">图集</div></div></div>
+    <div class="vwrap"><div class="vspace" id="vspace"><div class="vgrid" id="vgrid"></div></div></div>`;
+}
+
+function startFeed(mode) {
+  const kind = $('.chip.active')?.dataset.kind || '';
+  feed = new VirtualFeed($('#page'), { mode, sort: 'new', kind: kind || null });
+  $$('.chip').forEach((c) => c.onclick = () => {
+    $$('.chip').forEach((x) => x.classList.toggle('active', x === c));
+    if (feed) feed.destroy();
+    feed = new VirtualFeed($('#page'), { mode, sort: 'new', kind: c.dataset.kind || null });
+  });
+  const c = $('#feedCount');
+  if (c) c.textContent = `${fmtCount(STATE.stats.works || 0)} 条本地作品`;
+}
+
+async function renderHome(mode) {
+  $('#page').innerHTML = feedPage(mode);
+  startFeed(mode);
+}
+
+async function renderAuthors() {
+  const authors = await window.idy.authors({ limit: 200 });
+  const page = $('#page');
+  page.innerHTML = pageShell('关注', '本地作者库 · 关注状态为本地预留', `<span class="muted">${authors.length} 位作者</span>`) +
+    `<div class="vwrap"><div class="author-list">${authors.map((a) => `
+      <div class="author-row-card" data-author="${a.id}">
+        ${avatarHTML(a.name, '', a.id)}
+        <div style="min-width:0;flex:1"><div style="font-weight:600">${esc(a.name)}</div>
+        <div class="muted" style="font-size:11px">${fmtCount(a.workCount)} 作品 · ${fmtCount(a.followerCount)} 粉丝</div></div>
+        <button class="btn sm ghost">关注</button>
+      </div>`).join('')}</div></div>`;
+}
+
+async function renderAuthor(id) {
+  const a = await window.idy.author(id);
+  if (!a) { toast('作者不存在'); return location.hash = '#/authors'; }
+  const page = $('#page');
+  page.innerHTML = `
+    <div class="banner">${a.avatar ? `<img src="idy://avatar/${a.id}" onerror="this.remove()">` : ''}</div>
+    <div class="author-head">
+      <div class="author-row">${avatarHTML(a.name, 'big-avatar', a.id)}
+        <div style="flex:1"><div class="author-name">${esc(a.name)}</div>
+          <div class="author-sub">抖音号：${esc(a.douyin_id || '--')} · UID：${esc(a.uid || '--')}</div>
+          <div class="mini-stats"><span><b>${fmtCount(a.workCount)}</b> 本地作品</span><span><b>${fmtCount(a.likeCount)}</b> 获赞</span><span><b>${fmtCount(a.followerCount)}</b> 粉丝</span></div>
+        </div><button class="btn" onclick="toast('已关注（本地）')">关注</button></div>
+      ${a.signature ? `<div class="muted" style="margin-top:10px;font-size:12px;white-space:pre-line">${esc(a.signature)}</div>` : ''}
+    </div>
+    <div class="author-tabs"><div class="t on" data-atab="works">作品 ${a.workCount}</div><div class="t" data-atab="mixes">合集 ${a.mixes.length}</div></div>
+    <div id="authorBody"></div>`;
+
+  const body = $('#authorBody');
+  const showWorks = () => {
+    body.innerHTML = `<div class="vwrap"><div class="vspace" id="vspace"><div class="vgrid" id="vgrid"></div></div></div>`;
+    feed = new VirtualFeed(page, { authorId: a.id, sort: 'new' });
+  };
+  const showMixes = () => {
+    if (feed) { feed.destroy(); feed = null; }
+    body.innerHTML = a.mixes.length ? `<div class="mix-row" style="flex-wrap:wrap">${a.mixes.map((m) => `
+      <div class="mix-card" data-mix="${m.id}" style="flex:0 0 220px"><div class="cover"><div class="ph">▤</div>
+      <img src="${m.cover ? 'idy://thumb/' + m.id : ''}" onerror="this.style.display='none'"></div>
+      <div class="mt">${esc(m.title)} · ${m.itemCount}</div></div>`).join('')}</div>` : `<div class="empty"><div class="big">▤</div>暂无合集</div>`;
+  };
+  $$('[data-atab]', page).forEach((t) => t.onclick = () => {
+    $$('[data-atab]', page).forEach((x) => x.classList.toggle('on', x === t));
+    t.dataset.atab === 'works' ? showWorks() : showMixes();
+  });
+  showWorks();
+}
+
+async function renderMix(id) {
+  const works = await window.idy.works({ mixId: id, limit: 200 });
+  $('#page').innerHTML = pageShell('合集', `${works.length} 条`, `<button class="btn sm ghost" onclick="history.back()">返回</button>`) +
+    `<div class="vwrap"><div class="grid">${works.map(cardHTML).join('')}</div></div>`;
+}
+
+async function renderSearch(query, tab = 'all') {
+  const res = await window.idy.search(query, { limit: 80 });
+  const page = $('#page');
+  const works = tab === 'author' ? [] : res.items.filter((w) => tab === 'video' ? w.kind === 'video' : tab === 'album' ? w.kind === 'album' : true);
+  page.innerHTML = `<div class="search-page">
+    <div class="search-head">“${esc(query)}” · 找到 ${res.total} 条作品${res.authors.length ? `、${res.authors.length} 位作者` : ''}${res.error ? ' · ' + esc(res.error) : ''}</div>
+    <div class="search-tabs">${[['all', '综合'], ['video', '视频'], ['album', '图集'], ['author', '作者']].map(([k, v]) => `<div class="t ${tab === k ? 'on' : ''}" data-stab="${k}">${v}</div>`).join('')}</div>
+    ${tab === 'author' || tab === 'all' ? `<div class="author-list">${res.authors.map((a) => `<div class="author-row-card" data-author="${a.id}">${avatarHTML(a.name, '', a.id)}<div><div style="font-weight:600">${esc(a.name)}</div><div class="muted" style="font-size:11px">${a.workCount} 作品</div></div></div>`).join('')}</div>` : ''}
+    ${tab !== 'author' ? (works.length ? `<div class="grid">${works.map(cardHTML).join('')}</div>` : `<div class="empty"><div class="big">⌕</div>没有匹配的作品</div>`) : ''}
+  </div>`;
+  $$('[data-stab]', page).forEach((t) => t.onclick = () => renderSearch(query, t.dataset.stab));
+}
+
+async function renderMe() {
+  const stats = STATE.stats;
+  const his = await window.idy.history();
+  const favs = await window.idy.favs();
+  $('#page').innerHTML = `<div class="me-wrap">
+    <div class="me-head">${avatarHTML('我', '')}<div><div style="font-size:22px;font-weight:600">本地用户</div><div class="muted" style="font-size:12px">未登录 · 数据仅保存在本机</div></div></div>
+    <div class="login-card">${avatarHTML('抖', '')}<div><div class="lc-t">登录抖音，同步点赞 · 收藏 · 关注</div><div class="lc-d">功能已预留，V1 暂未开放；登录不阻断任何本地功能</div></div><button class="btn" onclick="toast('登录功能已预留，V1 暂未开放')">了解</button></div>
+    <div class="stat-grid"><div class="stat-cell"><b>${fmtCount(his.length)}</div><span>观看过</span></div><div class="stat-cell"><b>${fmtCount(favs.length)}</b><span>收藏</span></div><div class="stat-cell"><b>${fmtCount(stats.works)}</b><span>本地视频</span></div><div class="stat-cell"><b>${fmtCount(stats.authors)}</b><span>作者</span></div></div>
+    <div class="panel" style="margin-top:20px"><div class="panel-row"><span class="k">继续观看</span><span class="v">${his.length ? esc(his[0].title) : '暂无记录'}</span>${his.length ? `<button class="btn sm" data-work="${his[0].id}">继续</button>` : ''}</div>
+    <div class="panel-row"><span class="k">最近收藏</span><span class="v">${favs.length ? esc(favs[0].title) : '暂无收藏'}</span>${favs.length ? `<button class="btn sm ghost" data-work="${favs[0].id}">查看</button>` : ''}</div></div>
+  </div>`;
+}
+
+async function renderFavs() {
+  const favs = await window.idy.favs();
+  $('#page').innerHTML = pageShell('收藏', '本地收藏 · 云端收藏待登录', `<span class="muted">${favs.length} 条</span>`) +
+    `<div class="vwrap">${favs.length ? `<div class="grid">${favs.map(cardHTML).join('')}</div>` : `<div class="empty"><div class="big">♡</div>还没有收藏，去视频页点星号</div>`}</div>`;
+}
+
+async function renderHistory() {
+  const his = await window.idy.history();
+  $('#page').innerHTML = pageShell('观看历史', '本地进度记忆', `<span class="muted">${his.length} 条</span>`) +
+    `<div class="vwrap">${his.length ? his.map((w) => `<div class="panel-row" style="cursor:pointer" data-work="${w.id}">
+      <div style="width:72px;height:96px;border-radius:5px;overflow:hidden;background:var(--card);flex:0 0 72px"><img src="idy://thumb/${w.id}" style="width:100%;height:100%;object-fit:cover" onerror="this.style.display='none'"></div>
+      <div style="flex:1;min-width:0"><div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(w.title)}</div>
+      <div class="muted" style="font-size:12px;margin-top:4px">${esc(w.author)} · ${fmtTime(w.posMs / 1000)} / ${fmtTime(w.durMs / 1000)}</div></div>
+      <button class="btn sm">继续播放</button></div>`).join('') : `<div class="empty"><div class="big">◷</div>暂无观看记录</div>`}</div>`;
+}
+
+async function renderSettings() {
+  const s = STATE.stats;
+  $('#page').innerHTML = `<div class="me-wrap" style="max-width:900px">
+    <div class="feed-title"><h2>设置</h2></div>
+    <div class="panel" style="margin-top:18px">
+      <div class="panel-row"><span class="k">主题</span><span class="v" id="themeVal">${document.documentElement.dataset.theme === 'dark' ? '深色' : '浅色'}</span><button class="btn sm ghost" id="themeRow">切换</button></div>
+      <div class="panel-row"><span class="k">界面缩放</span><span class="v" id="scaleVal">100%</span><button class="btn sm ghost" id="scaleDown">−</button><button class="btn sm ghost" id="scaleUp">＋</button></div>
+      <div class="panel-row"><span class="k">数据目录</span><span class="v">${esc(STATE.dataDir)}</span><button class="btn sm ghost" onclick="window.idy.reveal('${STATE.dataDir.replace(/\\/g, '\\\\')}')">打开</button></div>
+      <div class="panel-row"><span class="k">素材根（只读）</span><span class="v">${esc(STATE.sourceRoot)}</span></div>
+      <div class="panel-row"><span class="k">素材体积</span><span class="v">${fmtBytes((s.bytes || 0))}</span></div>
+      <div class="panel-row"><span class="k">数据库</span><span class="v">${esc(s.dbPath || '')}</span></div>
+      <div class="panel-row"><span class="k">索引</span><span class="v">${s.authors} 作者 / ${fmtCount(s.works)} 视频 / ${fmtCount(s.albums)} 图集 / ${s.mixes} 合集</span><button class="btn sm" id="rebuildBtn">重建索引</button></div>
+      <div class="panel-row"><span class="k">账号与安全</span><span class="v">未登录（功能预留）</span><button class="btn sm ghost" onclick="toast('登录功能已预留，V1 暂未开放')">登录</button></div>
+    </div>
+    <div class="panel"><div class="panel-row"><span class="k">播放内核</span><span class="v">Chromium 原生 video（临时）；libmpv 将在 M0 接入</span></div>
+    <div class="panel-row"><span class="k">版本</span><span class="v">0.1.0-dev · schema v1</span></div></div>
+  </div>`;
+  $('#themeRow').onclick = toggleTheme;
+  let scale = Number(localStorage.getItem('idy-scale') || 1);
+  const apply = () => { $('#scaleVal').textContent = Math.round(scale * 100) + '%'; document.documentElement.style.zoom = scale; localStorage.setItem('idy-scale', scale); };
+  apply();
+  $('#scaleUp').onclick = () => { scale = Math.min(2, scale + 0.1); apply(); };
+  $('#scaleDown').onclick = () => { scale = Math.max(0.6, scale - 0.1); apply(); };
+  $('#rebuildBtn').onclick = async () => {
+    if (!confirm('重建索引会重新扫描素材目录，期间可继续浏览。继续？')) return;
+    await window.idy.scan();
+    toast('已开始重建索引');
+  };
+}
+
+async function renderSource() {
+  const s = STATE.stats;
+  $('#page').innerHTML = `<div class="me-wrap" style="max-width:900px"><div class="feed-title"><h2>数据源</h2><div class="desc">本地 Provider · 只读</div></div>
+    <div class="panel"><div class="panel-row"><span class="k">状态</span><span class="v">${STATE.scanning ? '<span class="spin"></span> 扫描中' : '已就绪'}</span></div>
+    <div class="panel-row"><span class="k">根目录</span><span class="v">${esc(STATE.sourceRoot)}</span></div>
+    <div class="panel-row"><span class="k">最近扫描</span><span class="v">${esc(s.lastScan || '尚未扫描')}</span></div>
+    <div class="panel-row"><span class="k">统计</span><span class="v">${s.authors} 作者 / ${fmtCount(s.works)} 视频 / ${fmtCount(s.albums)} 图集 / ${s.mixes} 合集 / ${fmtBytes(s.bytes)}</span></div>
+    <div class="panel-row"><span class="k">操作</span><button class="btn sm" id="scanNow">立即扫描</button></div></div></div>`;
+  $('#scanNow').onclick = async () => { await window.idy.scan(); toast('已开始扫描'); };
+}
+
+async function renderRoute() {
+  if (feed) { feed.destroy(); feed = null; }
+  const token = ++renderSeq;
+  const hash = location.hash || '#/home';
+  const route = hash.split('?')[0];
+  $$('.rail-item').forEach((r) => r.classList.toggle('active', r.dataset.route === route));
+
+  let fn;
+  if (route === '#/featured') fn = () => renderHome('featured');
+  else if (route === '#/home' || route === '#/') fn = () => renderHome('new');
+  else if (route === '#/authors') fn = renderAuthors;
+  else if (route.startsWith('#/author/')) fn = () => renderAuthor(decodeURIComponent(route.split('/')[2]));
+  else if (route.startsWith('#/mix/')) fn = () => renderMix(decodeURIComponent(route.split('/')[2]));
+  else if (route.startsWith('#/search')) {
+    const q = new URLSearchParams(hash.split('?')[1] || '').get('q') || '';
+    fn = () => renderSearch(q);
+  } else if (route === '#/me') fn = renderMe;
+  else if (route === '#/fav') fn = renderFavs;
+  else if (route === '#/history') fn = renderHistory;
+  else if (route === '#/settings') fn = renderSettings;
+  else if (route === '#/source') fn = renderSource;
+  else fn = () => renderHome('new');
+  try {
+    await fn();
+  } catch (e) {
+    if (token !== renderSeq) return;
+    $('#page').innerHTML = `<div class="empty"><div class="big">!</div>页面加载失败：${esc(e.message)}</div>`;
+  }
+}
+
+/* ---------- player ---------- */
+function openWork(id) {
+  const w = playerQueue.find((x) => x.id === id);
+  if (w) return openPlayer(w);
+  window.idy.work(id).then((full) => full && openPlayer(full));
+}
+
+function openPlayer(w) {
+  playerWork = w;
+  playerQueue = playerQueue.length ? playerQueue : [w];
+  $('#player').classList.remove('hidden');
+  $('#pTitle').textContent = w.title || '';
+  $('#pAuthorName').textContent = w.author;
+  $('#pAvatar').innerHTML = w.author ? `<img src="idy://avatar/${w.authorId}" onerror="this.textContent='${esc(w.author[0] || 'A')}'">` : 'A';
+  $('#pAvatar').onclick = () => { closePlayer(); location.hash = '#/author/' + w.authorId; };
+  $('#likeCount').textContent = '--';
+  $('#likeBtn').classList.remove('on');
+  window.idy.isLiked(w.id).then((v) => $('#likeBtn').classList.toggle('on', v));
+  $('#favBtn').classList.toggle('on', false);
+  $('#commentCount').textContent = (w.comments || []).length;
+  $('#drawer').classList.remove('half');
+  $('#albumImg').classList.add('hidden');
+  $('#vid').classList.remove('hidden');
+  $('#prevBtn').classList.toggle('hidden', w.kind !== 'album');
+  $('#nextBtn').classList.toggle('hidden', w.kind !== 'album');
+  $('.p-controls').style.display = w.kind === 'album' ? 'none' : 'flex';
+  $('#pTitle').textContent = w.title || '';
+
+  if (w.kind === 'album') {
+    albumIndex = 0;
+    $('#vid').pause();
+    $('#vid').removeAttribute('src');
+    $('#vid').load();
+    $('#albumImg').classList.remove('hidden');
+    showAlbumImage();
+  } else {
+    $('#vid').src = w.media;
+    $('#vid').currentTime = 0;
+    window.idy.watch(w.id).then((st) => {
+      if (st && st.pos_ms && !st.finished) {
+        $('#vid').addEventListener('loadedmetadata', () => { try { $('#vid').currentTime = st.pos_ms / 1000; } catch { } }, { once: true });
+        toast('已恢复上次进度 ' + fmtTime(st.pos_ms / 1000));
+      }
+    });
+    $('#vid').play().catch(() => toast('点击播放开始'));
+  }
+  $('#vid').onerror = () => toast('该文件编码无法由内置播放器解码，M0 接入 libmpv 后支持');
+  loadComments(w.id);
+  window.idy.isFav(w.id).then((v) => $('#favBtn').classList.toggle('on', v));
+}
+
+function showAlbumImage() {
+  if (!playerWork || playerWork.kind !== 'album') return;
+  const imgs = playerWork.images || [];
+  const img = $('#albumImg');
+  if (imgs.length) {
+    img.src = `idy://image/${playerWork.id}?i=${albumIndex}`;
+    $('#pTitle').textContent = `${playerWork.title} · ${albumIndex + 1}/${imgs.length}`;
+  } else {
+    img.src = '';
+    $('#pTitle').textContent = '图集为空';
+  }
+}
+
+function closePlayer() {
+  const v = $('#vid');
+  v.pause();
+  if (playerWork && playerWork.kind === 'video') saveProgress(true);
+  $('#player').classList.add('hidden');
+  playerWork = null;
+  playerQueue = [];
+  $('#vid').removeAttribute('src');
+  $('#vid').load();
+}
+
+function saveProgress(force = false) {
+  if (!playerWork || playerWork.kind !== 'video') return;
+  const v = $('#vid');
+  if (!v.duration) return;
+  const now = Date.now();
+  if (!force && now - saveAt < 1000) return;
+  saveAt = now;
+  window.idy.saveWatch(playerWork.id, v.currentTime * 1000, v.duration * 1000, v.ended);
+}
+
+function loadComments(id) {
+  window.idy.comments(id).then((list) => {
+    $('#dwList').innerHTML = list.length ? list.map((c) => `<div class="dw-item"><b>${esc(c.user)}</b>${esc(c.text)}<span class="muted" style="float:right">${fmtDate(c.at)}</span></div>`).join('') : `<div class="muted" style="padding:16px 0">还没有评论，说点什么吧</div>`;
+    $('#commentCount').textContent = list.length;
+  });
+}
+
+/* ---------- events ---------- */
+$('#searchInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    const q = e.target.value.trim();
+    if (q) location.hash = '#/search?q=' + encodeURIComponent(q);
+  }
+});
+$('#searchBox').addEventListener('click', () => $('#searchInput').focus());
+$('#themeBtn').onclick = toggleTheme;
+$('#loginBtn').onclick = () => toast('登录功能已预留，V1 暂未开放');
+$('#winMin').onclick = () => window.idy.winMin();
+$('#winMax').onclick = () => window.idy.winMax();
+$('#winClose').onclick = () => window.idy.winClose();
+$$('.rail-item').forEach((r) => r.onclick = () => { location.hash = r.dataset.route; });
+
+function toggleTheme() {
+  const html = document.documentElement;
+  const next = html.dataset.theme === 'dark' ? 'light' : 'dark';
+  html.dataset.theme = next;
+  localStorage.setItem('idy-theme', next);
+  const v = $('#themeVal');
+  if (v) v.textContent = next === 'dark' ? '深色' : '浅色';
+}
+
+document.addEventListener('click', (e) => {
+  const author = e.target.closest('[data-author]');
+  const work = e.target.closest('[data-work]');
+  const mix = e.target.closest('[data-mix]');
+  if (mix) { e.preventDefault(); location.hash = '#/mix/' + mix.dataset.mix; return; }
+  if (author) { e.preventDefault(); location.hash = '#/author/' + (author.dataset.author || author.closest('[data-author]').dataset.author); return; }
+  if (work) { e.preventDefault(); openWork(work.dataset.work); return; }
+  if (e.target.id === 'backBtn') closePlayer();
+});
+
+$('#backBtn').onclick = closePlayer;
+$('#playBtn').onclick = () => { const v = $('#vid'); v.paused ? v.play() : v.pause(); };
+$('#vid').onclick = () => { const v = $('#vid'); v.paused ? v.play() : v.pause(); };
+$('#vid').onplay = () => { $('#playBtn').textContent = '❚❚'; };
+$('#vid').onpause = () => { $('#playBtn').textContent = '▶'; };
+$('#vid').ontimeupdate = () => {
+  const v = $('#vid');
+  if (!Number.isFinite(v.duration)) return;
+  $('#seek').value = String(Math.round(v.currentTime / v.duration * 1000));
+  $('#curTime').textContent = fmtTime(v.currentTime);
+  $('#durTime').textContent = fmtTime(v.duration);
+  saveProgress();
+};
+$('#vid').onended = () => { saveProgress(true); };
+$('#seek').oninput = () => {
+  const v = $('#vid');
+  if (Number.isFinite(v.duration)) v.currentTime = Number($('#seek').value) / 1000 * v.duration;
+};
+$('#muteBtn').onclick = () => { const v = $('#vid'); v.muted = !v.muted; $('#muteBtn').textContent = v.muted ? '🔇' : '🔊'; };
+$('#vol').oninput = () => { $('#vid').volume = Number($('#vol').value); };
+$('#speedBtn').onclick = () => {
+  const rates = [1, 1.25, 1.5, 2, 0.5];
+  const cur = $('#vid').playbackRate || 1;
+  const next = rates[(rates.indexOf(cur) + 1) % rates.length] || 1;
+  $('#vid').playbackRate = next;
+  $('#speedBtn').textContent = next.toFixed(2).replace(/0$/, '') + 'x';
+};
+$('#fullBtn').onclick = () => { if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen(); };
+$('#commentBtn').onclick = () => $('#drawer').classList.toggle('half');
+$('#dwFold').onclick = () => $('#drawer').classList.remove('half');
+$('#dwSend').onclick = async () => {
+  const input = $('#dwInput');
+  const text = input.value.trim();
+  if (!text || !playerWork) return;
+  const c = await window.idy.addComment(playerWork.id, text);
+  input.value = '';
+  if (c) loadComments(playerWork.id);
+};
+$('#dwInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#dwSend').click(); });
+$('#favBtn').onclick = async () => {
+  if (!playerWork) return;
+  const r = await window.idy.toggleFav(playerWork.id);
+  $('#favBtn').classList.toggle('on', r.liked);
+  toast(r.liked ? '已收藏' : '已取消收藏');
+};
+$('#likeBtn').onclick = async () => {
+  if (!playerWork) return;
+  const r = await window.idy.toggleLike(playerWork.id);
+  $('#likeBtn').classList.toggle('on', r.liked);
+  toast(r.liked ? '已点赞（本地）' : '已取消点赞');
+};
+$('#shareBtn').onclick = () => { if (playerWork) { navigator.clipboard.writeText(playerWork.relPath || '').then(() => toast('已复制素材路径')); } };
+$('#miniBtn').onclick = () => {
+  if (!playerWork) return;
+  const id = playerWork.id;
+  closePlayer();
+  window.idy.miniOpen(id);
+  toast('已切换到小窗播放');
+};
+window.idy.onMiniExpand((id) => { window.idy.work(id).then((w) => w && openPlayer(w)); });
+$('#prevBtn').onclick = () => { if (playerWork && playerWork.images && playerWork.images.length) { albumIndex = (albumIndex - 1 + playerWork.images.length) % playerWork.images.length; showAlbumImage(); } };
+$('#nextBtn').onclick = () => { if (playerWork && playerWork.images && playerWork.images.length) { albumIndex = (albumIndex + 1) % playerWork.images.length; showAlbumImage(); } };
+
+document.addEventListener('keydown', (e) => {
+  if (!playerWork) return;
+  if (e.key === 'Escape') closePlayer();
+  if (e.key === ' ') { e.preventDefault(); $('#playBtn').click(); }
+  if (e.key === 'ArrowLeft') $('#vid').currentTime -= 5;
+  if (e.key === 'ArrowRight') $('#vid').currentTime += 5;
+  if (e.key === 'ArrowUp') { $('#vid').volume = Math.min(1, $('#vid').volume + 0.05); $('#vol').value = $('#vid').volume; }
+  if (e.key === 'ArrowDown') { $('#vid').volume = Math.max(0, $('#vid').volume - 0.05); $('#vol').value = $('#vid').volume; }
+});
+
+window.addEventListener('hashchange', renderRoute);
+window.addEventListener('resize', () => { if (feed) feed.layout(); });
+
+window.idy.onScan((p) => {
+  if (p.phase === 'scan') {
+    const c = $('#feedCount');
+    if (c) c.textContent = `扫描中 ${p.current || ''} · ${fmtCount(p.works)}`;
+  }
+  if (p.phase === 'done') {
+    toast(`索引完成：${p.authors} 位作者 / ${fmtCount(p.works)} 条作品`);
+    window.idy.state().then((s) => { STATE = s; });
+    if (feed && feed.items.length === 0 && (location.hash === '#/home' || location.hash === '#/featured' || location.hash === '')) renderRoute();
+    else if (location.hash === '#/source' || location.hash === '#/settings') renderRoute();
+  }
+  if (p.phase === 'error') toast('扫描失败：' + p.message);
+});
+
+(async function boot() {
+  const saved = localStorage.getItem('idy-theme');
+  if (saved) document.documentElement.dataset.theme = saved;
+  STATE = await window.idy.state();
+  const scale = Number(localStorage.getItem('idy-scale') || 1);
+  if (scale !== 1) document.documentElement.style.zoom = scale;
+  if (!location.hash) location.hash = '#/home';
+  else renderRoute();
+})();

@@ -1,0 +1,184 @@
+'use strict';
+
+const { app, BrowserWindow, ipcMain, protocol, shell } = require('electron');
+const fs = require('node:fs');
+const path = require('node:path');
+const { Readable } = require('node:stream');
+const { Library, SOURCE_ROOT } = require('./library');
+
+const isDev = !app.isPackaged;
+const DATA_DIR = process.env.IDY_DATA_DIR || (isDev ? path.join(__dirname, '..', '..', 'data') : path.join(app.getPath('userData'), 'data'));
+
+let win = null;
+let miniWin = null;
+let lib = null;
+let scanning = false;
+
+protocol.registerSchemesAsPrivileged([
+  { scheme: 'idy', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, bypassCSP: true } }
+]);
+
+function createMini(workId) {
+  if (miniWin) { miniWin.focus(); return; }
+  miniWin = new BrowserWindow({
+    width: 360, height: 640, minWidth: 240, minHeight: 420,
+    frame: false, alwaysOnTop: true, resizable: true, backgroundColor: '#000',
+    webPreferences: { preload: path.join(__dirname, '..', 'mini-preload.js'), contextIsolation: true, nodeIntegration: false }
+  });
+  miniWin.loadFile(path.join(__dirname, '..', 'renderer', 'mini.html'), { query: { id: workId } });
+  miniWin.on('closed', () => { miniWin = null; });
+}
+
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1440, height: 900, minWidth: 1080, minHeight: 680,
+    show: false, frame: false, backgroundColor: '#161823',
+    icon: path.join(__dirname, '..', '..', 'build', 'icon.ico'),
+    webPreferences: {
+      preload: path.join(__dirname, '..', 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      spellcheck: false
+    }
+  });
+  win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
+  win.once('ready-to-show', () => win.show());
+  win.on('maximize', () => win.webContents.send('win:state', { maximized: true }));
+  win.on('unmaximize', () => win.webContents.send('win:state', { maximized: false }));
+}
+
+function mimeOf(file) {
+  const ext = path.extname(file).toLowerCase();
+  return ({ '.mp4': 'video/mp4', '.mkv': 'video/x-matroska', '.webm': 'video/webm', '.mov': 'video/quicktime',
+    '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.avif': 'image/avif' })[ext] || 'application/octet-stream';
+}
+
+function serveFile(file, rangeHeader) {
+  const stat = fs.statSync(file);
+  const size = stat.size;
+  let start = 0, end = size - 1, status = 200;
+  if (rangeHeader) {
+    const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader);
+    if (m) {
+      if (m[1]) start = parseInt(m[1], 10);
+      if (m[2]) end = parseInt(m[2], 10);
+      if (Number.isNaN(start)) start = 0;
+      if (Number.isNaN(end) || end >= size) end = size - 1;
+      if (start >= size) {
+        return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${size}` } });
+      }
+      status = 206;
+    }
+  }
+  const stream = fs.createReadStream(file, { start, end });
+  return new Response(Readable.toWeb(stream), {
+    status,
+    headers: {
+      'Content-Type': mimeOf(file),
+      'Accept-Ranges': 'bytes',
+      'Content-Length': String(end - start + 1),
+      ...(status === 206 ? { 'Content-Range': `bytes ${start}-${end}/${size}` } : {})
+    }
+  });
+}
+
+function isInside(root, file) {
+  const r = path.resolve(root).toLowerCase();
+  const f = path.resolve(file).toLowerCase();
+  return f.startsWith(r + path.sep) || f === r;
+}
+
+async function startScan(sender) {
+  if (scanning) return;
+  scanning = true;
+  try {
+    await lib.scan((p) => { if (sender && !sender.isDestroyed()) sender.send('scan:progress', p); });
+  } catch (e) {
+    if (sender && !sender.isDestroyed()) sender.send('scan:progress', { phase: 'error', message: e.message });
+  } finally {
+    scanning = false;
+  }
+}
+
+app.whenReady().then(async () => {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  lib = new Library(DATA_DIR);
+
+  protocol.handle('idy', async (request) => {
+    try {
+      const u = new URL(request.url);
+      const id = decodeURIComponent(u.pathname.replace(/^\/+/, ''));
+      if (u.host === 'media') {
+        const row = lib.db.prepare('SELECT abs_path FROM work WHERE id=?').get(id);
+        if (!row || !fs.existsSync(row.abs_path)) return new Response('not found', { status: 404 });
+        if (!isInside(SOURCE_ROOT, row.abs_path)) return new Response('forbidden', { status: 403 });
+        return serveFile(row.abs_path, request.headers.get('range'));
+      }
+      if (u.host === 'thumb') {
+        const file = await lib.ensureThumb(id);
+        if (!file || !fs.existsSync(file)) return new Response('not found', { status: 404 });
+        return serveFile(file, request.headers.get('range'));
+      }
+      if (u.host === 'image') {
+        const row = lib.db.prepare('SELECT abs_path FROM work_image WHERE work_id=? AND idx=?').get(id, Number(u.searchParams.get('i') || 0));
+        if (!row || !fs.existsSync(row.abs_path)) return new Response('not found', { status: 404 });
+        if (!isInside(SOURCE_ROOT, row.abs_path)) return new Response('forbidden', { status: 403 });
+        return serveFile(row.abs_path, request.headers.get('range'));
+      }
+      if (u.host === 'avatar') {
+        const row = lib.db.prepare('SELECT avatar_path FROM author WHERE id=?').get(id);
+        if (!row || !row.avatar_path || !fs.existsSync(row.avatar_path)) return new Response('not found', { status: 404 });
+        return serveFile(row.avatar_path, request.headers.get('range'));
+      }
+      return new Response('bad request', { status: 400 });
+    } catch (e) {
+      return new Response('error: ' + e.message, { status: 500 });
+    }
+  });
+
+  ipcMain.handle('app:state', () => ({ stats: lib.stats(), scanning, isDev, dataDir: DATA_DIR, sourceRoot: SOURCE_ROOT }));
+  ipcMain.handle('works:list', (_e, opt) => lib.listWorks(opt || {}));
+  ipcMain.handle('works:featured', (_e, limit, offset) => lib.listFeatured(limit || 40, offset || 0));
+  ipcMain.handle('authors:list', (_e, opt) => lib.listAuthors(opt || {}));
+  ipcMain.handle('authors:get', (_e, id) => lib.getAuthor(id));
+  ipcMain.handle('works:get', (_e, id) => lib.getWork(id));
+  ipcMain.handle('works:search', (_e, text, opt) => lib.search(text, opt || {}));
+  ipcMain.handle('comment:add', (_e, id, text) => lib.addComment(id, text));
+  ipcMain.handle('comment:list', (_e, id) => lib.listComments(id));
+  ipcMain.handle('fav:toggle', (_e, id) => ({ liked: lib.toggleFav(id) }));
+  ipcMain.handle('fav:list', () => lib.listFavs());
+  ipcMain.handle('fav:is', (_e, id) => lib.isFav(id));
+  ipcMain.handle('like:toggle', (_e, id) => ({ liked: lib.toggleLike(id) }));
+  ipcMain.handle('like:is', (_e, id) => lib.isLiked(id));
+  ipcMain.handle('watch:save', (_e, id, pos, dur, done) => lib.saveWatch(id, pos, dur, done));
+  ipcMain.handle('watch:get', (_e, id) => lib.getWatch(id));
+  ipcMain.handle('history:list', () => lib.listHistory());
+  ipcMain.handle('scan:start', (e) => { startScan(e.sender); return true; });
+  ipcMain.handle('scan:status', () => ({ scanning, stats: lib.stats() }));
+  ipcMain.handle('shell:reveal', (_e, p) => {
+    if (!p || !fs.existsSync(p)) return;
+    if (fs.statSync(p).isDirectory()) shell.openPath(p); else shell.showItemInFolder(p);
+  });
+  ipcMain.handle('mini:open', (_e, id) => { createMini(id); return true; });
+  ipcMain.on('mini:close', () => { if (miniWin) miniWin.close(); });
+  ipcMain.on('mini:expand', (_e, id) => {
+    if (miniWin) miniWin.close();
+    if (win) { win.show(); win.focus(); win.webContents.send('mini:expand', id); }
+  });
+  ipcMain.on('win:min', () => win && win.minimize());
+  ipcMain.on('win:max', () => { if (win) win.isMaximized() ? win.unmaximize() : win.maximize(); });
+  ipcMain.on('win:close', () => win && win.close());
+
+  createWindow();
+
+  const st = lib.stats();
+  if (!st.works || !st.lastScan) setTimeout(() => startScan(win.webContents), 300);
+
+  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+});
+
+app.on('window-all-closed', () => {
+  if (lib) lib.close();
+  if (process.platform !== 'darwin') app.quit();
+});

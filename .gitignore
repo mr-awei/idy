@@ -1,10 +1,7 @@
-# IDY 开发目录
-
-播放器源码与构建产物。素材目录 `F:\抖音工具x64` 只读，禁止写入。
-
-- `PRD.md`：产品需求文档（v0.2.1）
-- `prototype/`：抖音风格网页原型（双击 `index.html`）
-
-## 忽略
-
-`.chrome/`、`data/`、`cache/`、`logs/`、`dist/`、`node_modules/`
+node_modules/
+data/
+release/
+.chrome/
+cache/
+logs/
+*.log
