@@ -1,4 +1,4 @@
-# IDY 技术设计文档（TECH-DESIGN v1.0）
+# IDY 技术设计文档（TECH-DESIGN v1.1）
 
 > 目标：把 IDY 做成「桌面版抖音 1:1 复刻 UI + 本地作者素材库播放器」，并在 **百万级视频 / 百 TB 级素材 / 几十 GB 单文件** 三个量级上做到不卡、不串、不崩。
 > 基线：PRD v4.0（`E:\idy\PRD.md`）、prototype-v2（`E:\idy\prototype-v2`）。
@@ -11,8 +11,9 @@
 
 | 项 | 值 |
 |---|---|
-| 版本 | 1.0（2026-12-04） |
+| 版本 | 1.1（2026-12-04） |
 | 状态 | 待评审，评审通过后作为开发基线 |
+| 变更 | 1.1 新增账号与个人数据预留（5.8 / 9.5 / 10.4），令牌边界与双账号隔离 |
 | 作者 | IDY 技术组 |
 | 关联文档 | `PRD.md` v4.0、`docs/PRD-v3.0.md`、`prototype-v2/README.md` |
 | 适用端 | Windows 10 1809+ / Windows 11，x64，本地 NTFS 磁盘为主 |
@@ -67,6 +68,7 @@
 | 小窗播放 | 独立置顶窗口 + 同一 mpv 实例转移 | 双窗口争用 GPU |
 | 设置/数据源/安装目录 | 全局 `app.db` + 源注册表 + NSIS 安装器 | 路径迁移、权限 |
 | 采集器升级预留 | `ingest` 协议 + `source` 抽象 + 事件总线 | 采集器直接写库导致 schema 耦合 |
+| 抖音登录 / 个人数据（预留） | `AccountProvider` + `profile.db` + 主进程会话保管 | 平台接口变化、账号风控、合规 |
 
 ---
 
@@ -79,6 +81,7 @@
 │ Electron Main Process (Node)                                │
 │  - 窗口/小窗/托盘/全局快捷键/安装与更新                       │
 │  - 源注册、路径校验、权限、单实例锁                           │
+│  - 账号服务（预留）：扫码登录、会话保管、同步调度             │
 │  - IPC 路由（只转发，不做重计算）                             │
 └───────┬───────────────────────────┬─────────────────────────┘
         │ MessagePort / named pipe  │ shared texture handle
@@ -95,7 +98,7 @@
 │ Indexer Sidecar (Rust, 独立进程)                             │
 │  - NTFS 枚举 / USN 监听 / 文件去重                           │
 │  - ffprobe 队列 / 关键帧索引 / 缩略图与雪碧图                 │
-│  - SQLite（rusqlite + FTS5），一源一库                        │
+│  - SQLite（rusqlite + FTS5），一源一库；账号数据独立 profile.db│
 │  - 搜索执行计划与慢查询日志                                   │
 └─────────────────────────────────────────────────────────────┘
 ```
@@ -163,18 +166,24 @@
 
 ```
 %LOCALAPPDATA%\IDY\
-├─ app.db                      # 全局：设置、源注册、窗口状态、最近打开（小，MB 级）
+├─ app.db                      # 全局：设置、源注册、账号索引、窗口状态（小，MB 级）
 ├─ libraries\
 │  └─ <source-uuid>\
 │     ├─ library.db            # 该源的全部作者/作品/合集/评论/进度
 │     ├─ library.db-wal
 │     └─ library.db-shm
+├─ profiles\
+│  └─ <account-uuid>\
+│     └─ profile.db            # 该抖音账号的点赞/收藏/关注/同步游标（与源库解耦）
 ├─ cache\
 │  ├─ thumbs\<h2>\<hash>.webp  # 封面/缩略图，两级散列目录
 │  ├─ sprites\<uuid>\<work>.jpg + .vtt
+│  ├─ remote\<h2>\<hash>.webp  # 云端作品封面（未下载到本地的条目）
 │  └─ tmp\
 └─ logs\
 ```
+
+账号令牌不落盘明文：写入 **Windows Credential Manager**（`IDY/douyin/<account-uuid>`），DB 里只存 `secret_ref`。凭据管理器不可用时，退化为 DPAPI 加密的 `secrets\<account-uuid>.bin`，密钥绑定当前 Windows 用户。
 
 安装目录与数据目录分离：
 
@@ -184,7 +193,7 @@
 
 ### 5.2 一源一库：不串库的物理保证
 
-`app.db` 只存源清单：
+`app.db` 只存源清单与账号索引，不存任何作品级数据：
 
 ```sql
 CREATE TABLE source (
@@ -198,7 +207,25 @@ CREATE TABLE source (
   status        TEXT NOT NULL,         -- online | offline | scanning | error
   created_at    INTEGER NOT NULL
 );
+
+-- 账号索引：只放身份与状态，令牌在 Credential Manager
+CREATE TABLE account (
+  id             TEXT PRIMARY KEY,   -- UUID v4，profile.db 目录名
+  platform       TEXT NOT NULL,      -- douyin（预留 bilibili/kuaishou）
+  platform_uid   TEXT,               -- 平台用户 ID，登录后回填
+  nickname       TEXT,
+  avatar_url     TEXT,
+  secret_ref     TEXT,               -- 凭据管理器键名，不存明文
+  scopes         TEXT,               -- JSON：profile,like,fav,follow（读）；like,comment（写）
+  status         TEXT NOT NULL,      -- logged_out | logging_in | online | expired | error
+  is_default     INTEGER NOT NULL DEFAULT 0,
+  last_sync_at   INTEGER,
+  created_at     INTEGER NOT NULL,
+  UNIQUE(platform, platform_uid)
+);
 ```
+
+账号与源是**两个正交维度**：源回答「文件在哪」，账号回答「这些点赞/收藏属于谁」。一个账号可以跨多个源匹配作品，一个源也可以被多个账号查看；但 profile.db 永远按账号隔离，绝不把 A 的点赞写进 B。
 
 规则：
 
@@ -378,6 +405,131 @@ CREATE VIRTUAL TABLE work_fts USING fts5(
 | 单库建议上限 | 500 万 work / 8 GB | 超过则分片 |
 
 结论：元数据与索引占用的磁盘不到素材的 0.1%，但**必须放在 NVMe**，不要放素材盘（避免随机读与视频读抢 IO）。
+
+### 5.8 账号与个人数据（预留，V1 默认关闭）
+
+目标：首版不要求登录，但数据层与 UI 从第一天就按「可多账号、可同步、可退出、可换号」设计，后续接抖音登录时**不改表、不迁移、不返工**。
+
+#### 5.8.1 三层模型
+
+| 层 | 位置 | 内容 | 真相归属 |
+|---|---|---|---|
+| 身份层 | `app.db.account` | 账号 ID、昵称、头像、状态、scopes | 本地，平台回填 |
+| 个人数据层 | `profiles/<uuid>/profile.db` | 点赞、收藏、关注、同步游标、操作队列 | 本地缓存，平台为源 |
+| 关联层 | `profile.db.social_link` | `aweme_id` ↔ 本地 `work_id` | 派生缓存，可重建 |
+
+关键原则：**账号数据永远不写进 `library.db`**。源库回答「我有哪些文件」，账号库回答「我喜欢过什么」。两边只通过 `aweme_id` 做运行时/缓存映射，避免「换号后收藏串了」和「删源把账号数据带走了」。
+
+#### 5.8.2 profile.db Schema
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous  = NORMAL;
+
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+-- account_uuid, platform, schema_ver, last_full_sync
+
+CREATE TABLE social_item (
+  id            TEXT PRIMARY KEY,   -- sha1(account_uuid + kind + aweme_id)
+  account_uuid  TEXT NOT NULL,
+  kind          TEXT NOT NULL,      -- like | fav | follow | collection
+  aweme_id      TEXT,               -- 作品 ID（follow 时为空）
+  sec_uid       TEXT,               -- 作者 ID（follow 用）
+  title         TEXT,
+  author_name   TEXT,
+  cover_url     TEXT,
+  duration_ms   INTEGER,
+  item_url      TEXT,               -- 平台分享链接，仅展示
+  collected_at  INTEGER,            -- 平台侧收藏/点赞时间
+  remote_state  TEXT,               -- online | gone | private
+  raw_hash      TEXT,               -- 原始响应摘要，用于变更检测，不存原始 JSON
+  synced_at     INTEGER NOT NULL
+);
+CREATE INDEX ix_social_kind_time ON social_item(account_uuid, kind, collected_at DESC);
+CREATE INDEX ix_social_aweme ON social_item(account_uuid, aweme_id);
+
+CREATE TABLE social_link (           -- 映射缓存，不是真相
+  account_uuid TEXT NOT NULL,
+  source_uuid  TEXT NOT NULL,
+  aweme_id     TEXT NOT NULL,
+  work_id      TEXT NOT NULL,
+  linked_at    INTEGER NOT NULL,
+  PRIMARY KEY (account_uuid, source_uuid, aweme_id)
+);
+CREATE INDEX ix_link_work ON social_link(source_uuid, work_id);
+
+CREATE TABLE sync_state (
+  kind         TEXT PRIMARY KEY,     -- like | fav | follow
+  cursor       TEXT,                 -- 平台分页游标/时间戳
+  last_full_at INTEGER,
+  last_delta_at INTEGER,
+  status       TEXT NOT NULL,        -- idle | syncing | error | blocked
+  error_code   TEXT,
+  updated_at   INTEGER
+);
+
+CREATE TABLE action_outbox (         -- 补点赞/补评论：先入队，再串行执行
+  id          TEXT PRIMARY KEY,
+  account_uuid TEXT NOT NULL,
+  kind        TEXT NOT NULL,         -- like | unlike | comment
+  target_id   TEXT NOT NULL,         -- aweme_id
+  payload     TEXT,                  -- 评论内容等
+  state       TEXT NOT NULL,         -- pending | running | done | failed | canceled
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  next_at     INTEGER,
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER
+);
+```
+
+容量：一个账号 1 万点赞 + 1 万收藏 + 1 万关注 ≈ 3 万行、约 30 MB；100 万级社媒条目也只需 1~2 GB，代价可忽略。
+
+#### 5.8.3 与本地作品的匹配
+
+1. 只按 `douyin_id` 匹配：`social_item.aweme_id` ↔ `work.douyin_id`，且限定在同一 `source_uuid`。
+2. 匹配结果写 `social_link` 缓存，避免每次打开「我的」都扫全库。
+3. 一个云端条目可能匹配多个源/多个重复文件：`social_link` 允许多行，UI 选「路径最短且未标记 missing」的一条作为主入口。
+4. 本地有、云端无：正常显示，标「仅本地」。
+5. 云端有、本地无：显示封面 + 「未下载」，点击可打开平台链接（不自动下载，下载是采集器的事）。
+6. 源被移除/重定位：只删该 `source_uuid` 的 `social_link`，`social_item` 保留，重新匹配即可。
+
+#### 5.8.4 生命周期
+
+| 事件 | 行为 |
+|---|---|
+| 登录成功 | 创建 `profiles/<uuid>/profile.db`；拉一次全量（分页、限速）；写 `account.status=online` |
+| 增量同步 | 启动/每 30 分钟/手动刷新；按 `sync_state.cursor` 拉新增；失败指数退避 |
+| 令牌过期 | `status=expired`，UI 提示重新扫码；不清空已同步数据 |
+| 退出登录 | 删除令牌；`status=logged_out`；询问「保留离线数据 / 一并删除」，默认保留只读副本 |
+| 切换账号 | 关闭当前 profile.db 连接 → 打开目标库；UI 全局 `account_uuid` 上下文切换；不合并数据 |
+| 删除账号 | 删 profile.db + 凭据 + remote 封面缓存；不影响 library.db |
+| 换电脑 | 账号数据不随安装包迁移；重新登录后重拉；本地库可单独迁移 |
+
+#### 5.8.5 写操作（补点赞/补评论）
+
+- 默认**只读**。写能力必须用户在设置里显式开启「允许代操作」，并按账号记录 scope。
+- 所有写操作先写 `action_outbox`，由单 worker 串行执行；UI 只乐观更新，不直接发网络请求。
+- 限速：点赞 ≥ 3 s/次、评论 ≥ 30 s/次、单日上限可配；连续失败 3 次熔断，转人工确认。
+- 幂等：`kind + target_id + 当日` 去重；已点赞不重复点；评论内容做本地草稿保存。
+- 审计：每次写操作留 `action_log`（谁、何时、目标、结果），可在设置页导出。
+
+#### 5.8.6 Provider 接口（为采集器/平台变化预留）
+
+```
+AccountProvider
+  ├─ beginLogin() -> {qrUrl, state}        // 扫码，不在应用内收密码
+  ├─ pollLogin(state) -> Session          // 返回 cookie/token，仅交给 vault
+  ├─ fetchProfile() -> Profile
+  ├─ fetchLikes(cursor) -> Page<SocialItem>
+  ├─ fetchFavorites(cursor) -> Page<SocialItem>
+  ├─ fetchFollowing(cursor) -> Page<SocialItem>
+  ├─ like(awemeId) / unlike(awemeId)
+  └─ comment(awemeId, text)
+```
+
+- 适配器版本化（`provider.v1`），平台接口变了只换适配器，不动 DB 与 UI。
+- 所有返回统一成 `SocialItem`，禁止把平台原始 JSON 塞进业务表。
+- 没有官方开放平台权限时，走「官方网页扫码 + 会话复用」；这是**非官方接口**，必须在设置页明确风险提示，并提供「仅本地模式」。
 
 ---
 
@@ -648,7 +800,32 @@ ffprobe -v error -select_streams v:0 \
 - 虚拟列表在 `ResizeObserver` 里重算行高，debounce 1 帧；不在 `scroll` 里读布局。
 - 持久化缩放值；`Ctrl +/-` 与设置页滑块共用同一状态。
 
-### 9.5 禁止清单（性能红线）
+### 9.5 登录与个人数据的 UI 预留（V1 不启用）
+
+首版所有登录入口可见但为「未登录态」，点击弹「功能预告 / 了解」，不阻断任何本地功能。组件与路由一次到位，后续只换数据源。
+
+| 位置 | 预留内容 | 未登录态 | 登录后态 |
+|---|---|---|---|
+| 顶栏右侧 | 头像/登录按钮 | 「登录」胶囊按钮 | 头像 + 昵称下拉（切换账号/退出） |
+| 我的页 | 账号卡 | 扫码登录卡 + 「登录后同步点赞、收藏、关注」 | 昵称、抖音号、同步时间、手动刷新 |
+| 我的页 Tab | 作品/点赞/收藏/关注 | 本地点赞/收藏照常；「云端」Tab 显示空态 | 合并展示，角标区分「本地/云端」 |
+| 收藏页 | 来源切换 | 本地收藏 | 全部/本地/云端 三段 |
+| 关注页 | 作者列表 | 本地作者 | 云端关注 + 本地作者合并，可筛选「未收录」 |
+| 视频卡 | 状态角标 | 无 | 「已点赞」「已收藏」「未下载」 |
+| 播放页互动栏 | 心/星/评 | 本地点赞/收藏/评论 | 已登录时双写：本地立即生效，云端进 outbox |
+| 设置页 | 「账号与安全」分组 | 登录、代理、退出 | 设备管理、同步频率、写权限开关、清空云端缓存 |
+| 登录弹窗 | 二维码 + 轮询 | 展示二维码、过期刷新、风险说明 | 成功即关闭并 toast |
+| 小窗 | 头像/登录提示 | 不显示 | 可选显示当前账号 |
+
+交互约束：
+
+- 登录弹窗是独立 BrowserWindow（`partition: persist:douyin-<uuid>`），应用主窗口不接触 cookie；二维码图片由主进程取回后以 data URL 给 UI。
+- 账号切换是全局上下文切换：先关 profile.db 连接，再换 `account_uuid`，列表重新取数；禁止两个账号数据同时挂在同一个 store。
+- 「云端有、本地无」的卡片用远程封面（缓存到 `cache\remote`），点击进详情页只显示元信息 + 「打开抖音」，不伪造本地播放。
+- 所有同步状态用同一套 `SyncBadge` 组件：同步中/已同步/失败/已过期，避免各页面文案不一致。
+- Feature flag：`account.enabled=false` 时入口仍渲染（用于验收布局），点击只展示说明；`true` 时走真实 Provider。
+
+### 9.6 禁止清单（性能红线）
 
 1. 禁止在 renderer 里 `fs.readdir` / `stat` / `ffprobe`。
 2. 禁止一次 IPC 传 > 200 条记录或 > 1 MB JSON。
@@ -679,8 +856,33 @@ ffprobe -v error -select_streams v:0 \
 ### 10.3 状态一致性
 
 - 播放进度：renderer 先写内存，500 ms 节流落库；崩溃最多丢 0.5 s。
-- 点赞/收藏：乐观更新 + 失败回滚；本地库是唯一真相。
+- 本地点赞/收藏：乐观更新 + 失败回滚；`library.db` 是唯一真相。
+- 云端点赞/收藏：`profile.db` 只是缓存，平台是真相；写操作进 `action_outbox`，成功后再改缓存，失败保留重试。
+- 账号切换：先 `SELECT` 当前账号的 `profile.db` 连接关闭，再切全局上下文；切换期间 UI 显示骨架，禁止旧账号数据残留。
 - 评论：插入后返回本地 ID；xlsx 补评论走「导入预览 → 确认 → 批量事务」，失败整批回滚。
+
+### 10.4 账号 IPC 与令牌边界
+
+| 通道 | 方向 | 内容 | 约束 |
+|---|---|---|---|
+| `account:beginLogin` | renderer → main | `{platform}` | 只返回 `{qrDataUrl, state, expiresAt}`；不返回 cookie |
+| `account:pollLogin` | renderer → main | `{state}` | 返回 `{status, nickname, avatar}` 或 `expired` |
+| `account:logout` | renderer → main | `{accountId, purge}` | 主进程清凭据、通知 indexer 关库 |
+| `account:switch` | renderer → main | `{accountId}` | 全局上下文切换，旧查询取消 |
+| `account:sync` | renderer → main | `{accountId, kind}` | 只触发，不等结果；进度走事件 |
+| `social:page` | renderer → indexer | `{accountId, kind, cursor, limit}` | 分页 ≤ 50，禁止全量 |
+| `social:link` | indexer 内部 | `{accountId, sourceId, awemeId}` | 不暴露给 renderer |
+| `outbox:enqueue` | renderer → main | `{kind, targetId, payload}` | 只允许已登录 + 已开写权限 |
+
+安全规则：
+
+1. **令牌只在 main/vault**。renderer、日志、崩溃转储、IPC 回包都不得出现 cookie/token；日志脱敏字段名 `cookie|token|authorization|sessionid`。
+2. 登录窗口使用独立 session partition，退出即 `clearStorageData`；不复用主窗口 session。
+3. 登录只扫码，不提供账号密码输入框，不做验证码代过。
+4. scopes 最小化：默认只读 `profile/like/fav/follow`；`like/comment` 写权限单独开关，默认关。
+5. 网络请求统一走 main，带 UA/Referer 仅用于兼容官方页面；不伪造设备指纹，不绕过风控。
+6. 退出登录默认保留离线副本；选择「一并删除」时删 profile.db + 凭据 + remote 缓存，并 vacuum。
+7. 账号数据不出本机：不做云同步、不上传诊断包；导出功能由用户显式触发。
 
 ---
 
@@ -705,6 +907,8 @@ ffprobe -v error -select_streams v:0 \
 - 素材只读；所有写操作限定在数据目录，路径做 `canonicalize` 后必须以数据目录为前缀。
 - 删除作品只删索引与缓存，绝不删素材文件；「从库中移除」与「删除文件」是两个入口，后者首版不提供。
 - DB 文件权限继承用户目录；不写注册表敏感位置。
+- 账号令牌只进 Credential Manager，DB/IPC/日志/诊断包四层脱敏；退出登录必须可证明令牌已删除。
+- profile.db 与 library.db 分目录存放，账号删除不触碰源库，源删除不触碰账号库。
 
 ---
 
@@ -718,6 +922,7 @@ ffprobe -v error -select_streams v:0 \
 | S2 百万合成 | 1,000,000 work + 100,000 author，标题/标签随机中文 | 搜索、列表、DB 体积 |
 | S3 大文件 | 60 GB 4K HEVC Remux、25 GB 1080p、BDMV 目录 | 播放、seek、HDR |
 | S4 双源同 ID | 两库各 1 万条，其中 500 条 `douyin_id` 相同 | 串库测试 |
+| S5 双账号 | 两个 profile.db 各 3 万条社媒数据，交集 200 条 | 串号测试、切换、退出清理 |
 
 ### 12.2 测试方法
 
@@ -725,6 +930,8 @@ ffprobe -v error -select_streams v:0 \
 - 播放：20 个随机时间点，脚本发 `seek`，记录 `playback-restart` 事件到首帧的时间；同时录屏做帧分析。
 - UI：Chrome DevTools Protocol `Tracing`，统计 `longtask`、`frames`；缩放用 CDP `Emulation.setPageScaleFactor` + 真实滚轮两种。
 - 隔离：S4 上跑全部页面快照，断言不出现另一源的标题/作者/路径。
+- 账号：S5 上执行登录切换、退出、删除，断言页面不出现另一账号的点赞/收藏/关注。
+- 令牌：全量日志、IPC 回包、诊断包做正则扫描（`cookie|token|authorization|sessionid`），命中即失败。
 
 ### 12.3 CI 门禁
 
@@ -735,6 +942,8 @@ ffprobe -v error -select_streams v:0 \
 | `dom_nodes`（首页） | ≤ 400 | 阻塞合并 |
 | `EXPLAIN` 出现 SCAN work | 0 次 | 阻塞合并 |
 | 双源串库断言 | 0 处 | 阻塞合并 |
+| 双账号串号断言 | 0 处 | 阻塞合并 |
+| 令牌泄漏扫描 | 0 命中 | 阻塞合并 |
 | `ttff`（S3 本地） | ≤ 1.5 s | 警告，不阻塞 |
 
 ### 12.4 低配降级矩阵
@@ -760,6 +969,8 @@ ffprobe -v error -select_streams v:0 \
 
 依赖顺序：M0 的纹理方案若失败，立即切备选 B 并重估 M2 的小窗与缩放工作量。
 
+账号预留不单独立项，拆进现有阶段：M1 建 `account` 表、`profile.db` schema 与双账号隔离夹具；M2 出全部「未登录态」UI、`AccountProvider` 空实现 + MockProvider；真实抖音登录作为 **M5 独立迭代**（需先确认接口合规与扫码方案），不阻塞首版发布。
+
 ---
 
 ## 14. 风险与未决
@@ -773,12 +984,16 @@ ffprobe -v error -select_streams v:0 \
 | 网络源（SMB）WAL 不可用 | 中 | 中 | DB 永远本地；网络源只读+定时刷新 |
 | 缩放 + 高 DPI 下文本模糊 | 低 | 中 | CSS `zoom` 而非 transform；按 DPR 取图 |
 | 评论/点赞与未来采集器 schema 冲突 | 中 | 中 | `origin` 字段 + 版本化 `ingest` 协议 |
+| 抖音登录为非官方接口，可能触发风控/失效 | 高 | 中 | 默认只读、低频同步、明确风险提示、适配器可替换、提供纯本地模式 |
+| 账号数据合规与隐私 | 中 | 高 | 本地存储、显式授权、可一键删除、不出本机、日志脱敏 |
 
 **待评审拍板**：
 
 1. 是否接受 Electron 的体积/内存代价换取渲染一致性与纹理合成（本文建议接受）。
 2. L2 关键帧索引默认覆盖范围：仅「播放过 + >2 GB」，还是全库后台补全（建议前者）。
 3. 小窗是否复用同一 mpv 实例（建议复用，切换输出目标而不是新建实例）。
+4. 是否接受「官方网页扫码 + 会话复用」作为登录方式；若否，只接官方开放平台，功能范围会缩小。
+5. 补点赞/补评论的写权限是否默认关闭（本文建议默认关闭，用户显式开启）。
 
 ---
 

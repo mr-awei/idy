@@ -1,11 +1,11 @@
-# IDY — 抖音作者作品本地播放器 PRD v4.0
+# IDY — 抖音作者作品本地播放器 PRD v4.1
 
 | 项 | 内容 |
 |---|---|
-| 版本 | v4.0（第四版：按用户决策收敛范围 —— 移除 5 个无数据入口、小窗与本地评论进首版、安装目录自由选择、取消长辈模式） |
+| 版本 | v4.1（在 v4.0 上新增「登录与个人数据」数据层/UI 预留，V1 不启用；功能范围不变） |
 | 日期 | 2026-12-04 |
 | 基线版本 | 抖音电脑版 **v8.8.0**（2026-11-16 发布，开发 M5 前复核一次） |
-| 原型现状 | `E:\idy\prototype`（v0.2.1 交付，仅用于设计验证，不进入产品） |
+| 原型现状 | `E:\idy\prototype-v2`（第二版单页原型，仅设计验证，不进入产品） |
 | 开发目录 | `E:\idy`（源码、构建、开发期数据在此；不污染素材） |
 | 素材目录 | `F:\抖音工具x64\作品\作者作品`（**只读**，零写入） |
 | 安装与数据 | 安装目录用户自选；运行数据默认 `%LOCALAPPDATA%\IDY\data`，首启可改 |
@@ -17,7 +17,7 @@
 
 1. 原型只完成了「6 个静态页面 + 少量交互」，共发现 **37 项问题**，其中 **12 项阻断级**（缺图集页、缺合集页、播放器无连播/快捷键/小窗、瀑布流顺序错乱、卡片裁切、数据假值、搜索无索引、无键盘操作等）。
 2. 与官方 v8.8.0 逐项比对 **37 项**（见 §4）：保留或本地映射 **23 项**，**明确不做 14 项**；其中按你的决策，**直播、放映厅、短剧、热点、游戏 5 个导航入口直接移除**，不置灰、不保留图标。
-3. 需求拆成 **F-001 ~ F-058**，分 P0（首版必须）/P1（首版后一迭代）/P2（增强）/P3（评估）；验收编号统一为 **AC-001 ~ AC-034**。相比 v3，**小窗播放（F-025）与本地评论（F-026）从 P1 提升为 P0**，取消长辈模式与本地热点榜。
+3. 需求拆成 **F-001 ~ F-060**，分 P0（首版必须）/P1（首版后一迭代）/P2（增强）/P3（评估）；验收编号统一为 **AC-001 ~ AC-034**。相比 v3，**小窗播放（F-025）与本地评论（F-026）从 P1 提升为 P0**，取消长辈模式与本地热点榜。F-059/F-060 为登录与个人数据预留，**V1 不交付**。
 4. 播放器从「能用」升级为「像抖音一样刷」：上下滑切换、自动连播、边看边评、小窗、长按倍速、右键 0.5–4x、全套快捷键、进度记忆。
 5. 数据从「演示假值」升级为「真实可核对」：点赞/评论以 `作品列表*.xlsx` 导入为准，缺失显示 `--`，不再伪造作者粉丝数。
 6. 视觉按 v8.8.0 重标：导航收敛为 **7 个可用入口**（精选、推荐、关注、我的、收藏、观看历史、设置），首页补「编辑精选」分区，详情页右侧互动栏回到「竖排悬浮」形态，评论抽屉改为底部浮层。
@@ -368,10 +368,13 @@
 - 顶部统计：观看过 / 收藏 / 待看 / 累计时长（真实统计）。
 - Tab：观看历史（继续观看、清空、按作者筛）、收藏（视频/作者/合集三类）、待看（队列，可拖动排序）。
 - 历史清空二次确认；支持单条删除。
+- **账号卡（预留，V1 不启用）**：未登录显示「登录抖音」卡片与说明；登录后显示昵称、头像、抖音号、最近同步时间、「同步点赞/收藏/关注」与「退出」。登录不阻断任何本地功能。
+- **云端 Tab（预留）**：点赞 / 收藏 / 关注三类，未登录显示空态；登录后与本地合并展示，用角标区分「本地 / 云端」，云端有本地无的条目显示「未下载」。
 
 ### 7.10 收藏（P0）
 
 - 独立入口，三类内容分 Tab；支持取消收藏、批量管理。
+- 预留来源切换：`全部 / 本地 / 云端`；未登录时只显示「本地」，不出现空壳 Tab。
 
 ### 7.11 数据源（P0）
 
@@ -386,6 +389,7 @@
 - 缓存：缩略图上限（0.5–5GB）、清理、重建。
 - 快捷键：查看/修改/恢复默认。
 - 素材：根目录管理、只读校验。
+- 账号与安全（预留，V1 不启用）：登录/退出、切换账号、同步频率、写权限开关（默认关）、清空云端缓存。
 - 数据与安装：显示当前安装目录与数据目录（只读展示），数据目录「迁移」按钮（复制→校验→切换，旧目录保留）；「打开数据目录」。
 - 关于：版本、schema 版本、日志导出、开源许可。
 
@@ -464,7 +468,7 @@
 
 ---
 
-## 8. 功能需求清单（F-001 ~ F-058）
+## 8. 功能需求清单（F-001 ~ F-060）
 
 ### 8.1 P0（首版必须，含小窗与本地评论）
 
@@ -543,6 +547,8 @@
 | F-056 | 动态壁纸（视频桌面） |
 | F-057 | 采集器事件流实时推送（HTTP 本机，默认关闭） |
 | F-058 | 多窗口（每个作者独立窗口） |
+| F-059 | **抖音登录（预留，V1 不交付）**：扫码登录、会话保管、账号切换、退出清理；数据层与 UI 先预留 |
+| F-060 | **个人数据同步（预留）**：拉取本账号点赞/收藏/关注，映射本地作品；默认只读，补点赞/补评论需显式开启写权限 |
 
 > 验收编号见附录 E（AC-001 ~ AC-034）。
 
@@ -707,6 +713,36 @@ CREATE TABLE comment(
 );
 
 CREATE TABLE favorite(kind TEXT, target_id TEXT, created_at INTEGER, PRIMARY KEY(kind,target_id));
+
+-- 以下为账号预留表：V1 不创建；启用登录时在独立 profile.db 中迁移创建
+CREATE TABLE account(
+  account_id TEXT PRIMARY KEY, platform TEXT NOT NULL DEFAULT 'douyin',
+  platform_uid TEXT, nickname TEXT, avatar_url TEXT,
+  secret_ref TEXT,                       -- 凭据管理器键名，不存明文
+  scopes TEXT, status TEXT NOT NULL,     -- logged_out/logging_in/online/expired/error
+  is_default INTEGER DEFAULT 0, last_sync_at INTEGER, created_at INTEGER,
+  UNIQUE(platform, platform_uid)
+);
+CREATE TABLE social_item(
+  account_id TEXT, kind TEXT, aweme_id TEXT,   -- like/fav/follow
+  sec_uid TEXT, title TEXT, author_name TEXT, cover_url TEXT,
+  collected_at INTEGER, remote_state TEXT,
+  PRIMARY KEY(account_id, kind, aweme_id)
+);
+CREATE TABLE social_link(
+  account_id TEXT, source_id TEXT, aweme_id TEXT, aweme_local_id TEXT,
+  PRIMARY KEY(account_id, source_id, aweme_id)
+);
+CREATE TABLE sync_state(
+  account_id TEXT, kind TEXT, cursor TEXT,
+  last_full_at INTEGER, last_delta_at INTEGER, status TEXT, error_code TEXT,
+  PRIMARY KEY(account_id, kind)
+);
+CREATE TABLE action_outbox(                 -- 补点赞/补评论，串行执行
+  id TEXT PRIMARY KEY, account_id TEXT, kind TEXT, target_id TEXT,
+  payload TEXT, state TEXT, attempts INTEGER, next_at INTEGER, created_at INTEGER
+);
+
 CREATE TABLE history(aweme_id TEXT PRIMARY KEY, position_ms INTEGER, duration_ms INTEGER,
   play_count INTEGER, last_play_at INTEGER, finished INTEGER);
 CREATE TABLE watchlist(aweme_id TEXT PRIMARY KEY, added_at INTEGER, sort_order INTEGER);
@@ -740,6 +776,8 @@ CREATE VIRTUAL TABLE aweme_fts USING fts5(
 ```
 
 迁移：`migrations/001_init.sql`（v0.2 已有内容）；`002_comments_favorites.sql`（v3 新增）；`003_comment_soft_delete.sql`（v4 新增 `deleted_at`）；启动比对 `schema_version`，只升不降，升级前自动备份 `index.db.bak`。
+
+账号迁移预留：`004_account.sql` 暂不执行；启用登录时，账号表建在**独立 `profiles/<account-uuid>/profile.db`**，不并入源库。源库只保留 `aweme_id` 供匹配，账号库通过 `social_link` 做映射缓存；因此首版不建表也不影响后续升级。技术细节见 `docs/TECH-DESIGN.md` §5.8。
 
 ---
 
@@ -861,6 +899,7 @@ CREATE VIRTUAL TABLE aweme_fts USING fts5(
 | 主进程 | Node 20 + better-sqlite3 | 索引、缩略图、协议、Provider |
 | 媒体协议 | `idy-media://aweme/<id>` | Range 1MB 分块，支持 seek |
 | 缩略图 | ffmpeg 副本 `E:\idy\tools\ffmpeg.exe` | 抽帧 320px JPEG q80，并发 4 |
+| 账号（预留） | 主进程独立 session + ProfileStore | 扫码登录、凭据管理器、`profiles/<uuid>/profile.db`；V1 关闭 |
 | 打包 | electron-builder + NSIS | 安装目录用户自选；程序与数据分离 |
 | 图标 | 自绘 SVG + 系统字体 | 不携带官方资源 |
 
@@ -873,6 +912,7 @@ CREATE VIRTUAL TABLE aweme_fts USING fts5(
 | 缓存 | `<数据目录>\cache\thumbs` | 设置页可改上限，位置随数据目录 |
 | 日志 | `<数据目录>\logs` | 只读展示，「打开日志目录」 |
 | 配置 | `%APPDATA%\IDY\config.json` | 仅记录数据目录指针与窗口状态 |
+| 账号数据（预留） | `<数据目录>\profiles\<account-uuid>\profile.db` | 与源库分离；退出登录可单独删除 |
 | 卸载 | 保留数据（默认） | 卸载时可勾选一并删除 |
 
 ### 13.1 进程与 IPC（通道清单）
@@ -891,6 +931,9 @@ CREATE VIRTUAL TABLE aweme_fts USING fts5(
 | `provider:list/import` | R↔M | 数据源 |
 | `dialog:pickFolder/file` | R→M | 选择路径 |
 | `data:locate/migrate` | R↔M | 显示路径、迁移数据目录 |
+| `account:beginLogin/pollLogin` | R↔M | 扫码登录（预留；只回二维码与状态，不回 cookie） |
+| `account:logout/switch/sync` | R↔M | 退出、切号、触发同步（预留） |
+| `social:page` | R→M | 云端点赞/收藏/关注分页（预留，≤50/页） |
 | `window:min/max/close` | R→M | 窗口控制 |
 | `mini:toggle` | R→M | 小窗 |
 | `log:export` | R→M | 日志导出 |
@@ -935,7 +978,10 @@ E:\idy\                      ← 仅开发目录
 ## 15. 安全与隐私
 
 - 素材只读：写入 API 白名单仅「安装目录 + 数据目录 + 日志目录」；启动与退出记录素材文件数基线，异常变化报警。
-- 无网络请求（除本机回环可选接口，默认关闭）；不收集任何数据。
+- 默认无网络请求；仅当用户在设置中开启「账号同步」后才联网，且只访问抖音官方域名；关闭即停。
+- 账号令牌只存 Windows 凭据管理器，不写 DB、不进日志、不回传 renderer；退出登录必须删除令牌。
+- 登录只扫码，不收账号密码、不代过验证码；默认只读权限，补点赞/补评论需单独开启并限速。
+- 账号数据不出本机，不做云同步、不上传诊断包；支持一键删除该账号全部离线数据。
 - 日志脱敏：不记录完整用户目录以外的敏感信息；日志 7 天滚动。
 - 路径校验：拒绝 `..`、非法盘符、非配置根目录的媒体打开请求。
 - 卸载不删数据，重装可续用。
@@ -1101,12 +1147,15 @@ E:\idy\                      ← 仅开发目录
 | 3 | 小窗播放 **首版必须有**（P0，并入 M2） | F-025、§9.7、§18 |
 | 4 | 安装目录像普通软件一样 **用户自由选择**；数据目录首启可选、支持迁移 | §7.1、§13.0、F-001 |
 | 5 | **不做长辈模式** | §1.3、§4.2；该条目已从功能表删除 |
+| 6 | **登录与个人数据只预留**：V1 不上线，数据层与 UI 先留好入口/表/通道；登录不阻断本地功能 | F-059/F-060、§7.9、§10、§13 |
 
 ### 20.2 剩余待确认（不影响开工，可并行）
 
 1. 安装包是否自签名（避免 SmartScreen 提示）；默认不自签，README 说明。
 2. 数据目录默认放 `%LOCALAPPDATA%` 是否接受（C 盘）；若要默认放 E 盘，M0 前定。
 3. 本地评论是否需要「导入评论也可点赞」；默认只读。
+4. 登录方式是否接受「官方网页扫码 + 会话复用」（非官方接口，有风控风险）；不接受则只接官方开放平台，功能范围缩小。
+5. 补点赞/补评论写权限是否默认关闭；建议默认关闭，用户显式开启。
 
 ---
 
