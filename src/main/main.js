@@ -138,10 +138,11 @@ async function syncAll(sender) {
 
 const BLOCK_LOG = path.join(DATA_DIR, 'nav-block.log');
 const OK_SCHEME = /^(https?|file|idy|data|blob|about|devtools|chrome-extension):/i;
+let blockCount = 0;
 app.on('web-contents-created', (_e, wc) => {
   const deny = (url, kind) => {
     if (!url || OK_SCHEME.test(url)) return false;
-    try { fs.appendFileSync(BLOCK_LOG, `${new Date().toISOString()} ${kind} ${url} from ${wc.getURL().slice(0, 120)}\n`); } catch (e) { }
+    if (blockCount++ < 400) { try { fs.appendFileSync(BLOCK_LOG, `${new Date().toISOString()} ${kind} ${url} from ${wc.getURL().slice(0, 120)}\n`); } catch (e) { } }
     return true;
   };
   wc.on('will-navigate', (e, url) => { if (deny(url, 'will-navigate')) e.preventDefault(); });
