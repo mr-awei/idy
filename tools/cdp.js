@@ -13,7 +13,8 @@ function getJson(url) {
 
 (async () => {
   const targets = await getJson(`http://127.0.0.1:${process.env.CDP_PORT || 9222}/json`);
-  const page = targets.find((t) => t.type === 'page');
+  const page = targets.find((t) => t.type === 'page' && /index\.html/.test(t.url))
+    || targets.find((t) => t.type === 'page' && !/^https?:/.test(t.url));
   if (!page) throw new Error('no page');
   const ws = new WebSocket(page.webSocketDebuggerUrl);
   let id = 0;

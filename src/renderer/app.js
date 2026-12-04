@@ -58,16 +58,18 @@ function authorAvatar(authorId) {
 
 function cardHTML(w) {
   const badge = w.kind === 'album' ? '<span class="badge album">图集</span>' : (w.mixId ? '<span class="badge mix">合集</span>' : '');
-  return `<div class="card" data-work="${w.id}">
+  const text = w.desc || w.title || '无文案';
+  const likes = w.likes > 0 ? `<span class="lk">♥ ${fmtCount(w.likes)}</span>` : '';
+  return `<div class="card" data-work="${w.id}" data-dy="${w.dyId || ''}">
     <div class="cover">
       <div class="ph">▶</div>
       <img src="idy://thumb/${w.id}" loading="lazy" decoding="async" onload="this.previousElementSibling.style.display='none'" onerror="this.style.display='none'">
       <div class="cov-top">${badge}</div>
-      <div class="cov-bot"><span class="lk">♥ ${fmtCount(0)}</span>${w.durationMs ? `<span class="dur">${fmtDur(w.durationMs)}</span>` : ''}</div>
+      <div class="cov-bot">${likes}${w.durationMs ? `<span class="dur">${fmtDur(w.durationMs)}</span>` : ''}</div>
     </div>
     <div class="card-info">
-      <div class="card-desc">${esc(w.title || '无文案')}</div>
-      <div class="card-author"><span class="avatar" style="width:20px;height:20px;font-size:9px">${esc((w.author || '?')[0])}</span><span data-author="${w.authorId}">${esc(w.author)}</span><span class="date">${fmtDate(w.createdAt)}</span></div>
+      <div class="card-desc">${esc(text)}</div>
+      <div class="card-author"><span class="avatar" style="width:20px;height:20px;font-size:9px"><img src="idy://avatar/${w.authorId}" loading="lazy" onerror="this.remove()">${esc((w.author || '?')[0])}</span><span data-author="${w.authorId}">${esc(w.author)}</span><span class="date">${fmtDate(w.createdAt)}</span></div>
     </div>
   </div>`;
 }
@@ -193,14 +195,29 @@ async function renderAuthor(id) {
     <div class="banner">${a.avatar ? `<img src="idy://avatar/${a.id}" onerror="this.remove()">` : ''}</div>
     <div class="author-head">
       <div class="author-row">${avatarHTML(a.name, 'big-avatar', a.id)}
-        <div style="flex:1"><div class="author-name">${esc(a.name)}</div>
-          <div class="author-sub">抖音号：${esc(a.douyin_id || '--')} · UID：${esc(a.uid || '--')}</div>
-          <div class="mini-stats"><span><b>${fmtCount(a.workCount)}</b> 本地作品</span><span><b>${fmtCount(a.likeCount)}</b> 获赞</span><span><b>${fmtCount(a.followerCount)}</b> 粉丝</span></div>
-        </div><button class="btn" onclick="toast('已关注（本地）')">关注</button></div>
+        <div style="flex:1"><div class="author-name">${esc(a.localName || a.name)}</div>
+          <div class="author-sub">抖音号：${esc(a.douyin_id || '--')} · UID：${esc(a.uid || '--')}${a.secUid ? ` · SEC_UID：${esc(a.secUid.slice(0, 18))}…` : ''}</div>
+          <div class="mini-stats">
+            <span><b>${fmtCount(a.dyWorkCount || a.workCount)}</b> 抖音作品</span>
+            <span><b>${fmtCount(a.dyLikeCount || a.likeCount)}</b> 获赞</span>
+            <span><b>${fmtCount(a.dyFollowerCount || a.followerCount)}</b> 粉丝</span>
+            <span><b>${fmtCount(a.dyFollowingCount || a.followingCount)}</b> 关注</span>
+            <span class="muted">本地 ${fmtCount(a.workCount)} 条</span>
+          </div>
+        </div><button class="btn sm ghost" id="dySyncOne">${a.syncedAt ? '刷新抖音数据' : '同步抖音数据'}</button></div>
       ${a.signature ? `<div class="muted" style="margin-top:10px;font-size:12px;white-space:pre-line">${esc(a.signature)}</div>` : ''}
+      ${a.syncedAt ? `<div class="muted" style="margin-top:6px;font-size:11px">抖音数据同步于 ${new Date(a.syncedAt).toLocaleString()}</div>` : ''}
     </div>
-    <div class="author-tabs"><div class="t on" data-atab="works">作品 ${a.workCount}</div><div class="t" data-atab="mixes">合集 ${a.mixes.length}</div></div>
+    <div class="author-tabs"><div class="t on" data-atab="works">本地作品 ${a.workCount}</div><div class="t" data-atab="mixes">合集 ${a.mixes.length}</div></div>
     <div id="authorBody"></div>`;
+
+  $('#dySyncOne').onclick = async () => {
+    const btn = $('#dySyncOne');
+    btn.textContent = '同步中…'; btn.disabled = true;
+    await window.idy.dySyncAuthor(a.id);
+    toast('抖音数据已同步');
+    renderAuthor(id);
+  };
 
   const body = $('#authorBody');
   const showWorks = () => {
@@ -244,13 +261,17 @@ async function renderMe() {
   const stats = STATE.stats;
   const his = await window.idy.history();
   const favs = await window.idy.favs();
+  const dy = await window.idy.dyStatus().catch(() => ({ loggedIn: false, syncedAt: 0 }));
   $('#page').innerHTML = `<div class="me-wrap">
-    <div class="me-head">${avatarHTML('我', '')}<div><div style="font-size:22px;font-weight:600">本地用户</div><div class="muted" style="font-size:12px">未登录 · 数据仅保存在本机</div></div></div>
-    <div class="login-card">${avatarHTML('抖', '')}<div><div class="lc-t">登录抖音，同步点赞 · 收藏 · 关注</div><div class="lc-d">功能已预留，V1 暂未开放；登录不阻断任何本地功能</div></div><button class="btn" onclick="toast('登录功能已预留，V1 暂未开放')">了解</button></div>
-    <div class="stat-grid"><div class="stat-cell"><b>${fmtCount(his.length)}</div><span>观看过</span></div><div class="stat-cell"><b>${fmtCount(favs.length)}</b><span>收藏</span></div><div class="stat-cell"><b>${fmtCount(stats.works)}</b><span>本地视频</span></div><div class="stat-cell"><b>${fmtCount(stats.authors)}</b><span>作者</span></div></div>
-    <div class="panel" style="margin-top:20px"><div class="panel-row"><span class="k">继续观看</span><span class="v">${his.length ? esc(his[0].title) : '暂无记录'}</span>${his.length ? `<button class="btn sm" data-work="${his[0].id}">继续</button>` : ''}</div>
+    <div class="me-head">${avatarHTML('我', '')}<div><div style="font-size:22px;font-weight:600">本地用户</div><div class="muted" style="font-size:12px">${dy.loggedIn ? '抖音已登录' : '未登录 · 数据仅保存在本机'}</div></div></div>
+    <div class="login-card">${avatarHTML('抖', '')}<div><div class="lc-t">${dy.loggedIn ? '抖音账号已登录' : '登录抖音，同步点赞 · 收藏 · 关注'}</div><div class="lc-d">${dy.loggedIn ? '个人数据接口已打通，拉取列表在后续版本开放' : '登录入口已预留；不登录也能同步作者公开数据'}</div></div><button class="btn" id="meLogin">${dy.loggedIn ? '管理' : '登录'}</button></div>
+    <div class="stat-grid"><div class="stat-cell"><b>${fmtCount(his.length)}</b><span>观看过</span></div><div class="stat-cell"><b>${fmtCount(favs.length)}</b><span>收藏</span></div><div class="stat-cell"><b>${fmtCount(stats.works)}</b><span>本地视频</span></div><div class="stat-cell"><b>${fmtCount(stats.authors)}</b><span>作者</span></div></div>
+    <div class="panel" style="margin-top:20px"><div class="panel-row"><span class="k">抖音数据同步</span><span class="v" id="dySyncVal">${dy.syncedAt ? '上次 ' + new Date(dy.syncedAt).toLocaleString() : '尚未同步'} · ${dy.authors} 位作者可用</span><button class="btn sm" id="meDySync">同步</button></div>
+    <div class="panel-row"><span class="k">继续观看</span><span class="v">${his.length ? esc(his[0].title) : '暂无记录'}</span>${his.length ? `<button class="btn sm" data-work="${his[0].id}">继续</button>` : ''}</div>
     <div class="panel-row"><span class="k">最近收藏</span><span class="v">${favs.length ? esc(favs[0].title) : '暂无收藏'}</span>${favs.length ? `<button class="btn sm ghost" data-work="${favs[0].id}">查看</button>` : ''}</div></div>
   </div>`;
+  $('#meLogin').onclick = () => toast(dy.loggedIn ? '账号管理待 V2 开放' : '登录入口已预留，V1 暂未开放');
+  $('#meDySync').onclick = async () => { $('#meDySync').disabled = true; $('#meDySync').textContent = '同步中…'; await window.idy.dySync(); toast('已开始同步抖音数据'); };
 }
 
 async function renderFavs() {
@@ -271,6 +292,7 @@ async function renderHistory() {
 
 async function renderSettings() {
   const s = STATE.stats;
+  const dy = await window.idy.dyStatus().catch(() => ({ loggedIn: false, syncedAt: 0, authors: 0 }));
   $('#page').innerHTML = `<div class="me-wrap" style="max-width:900px">
     <div class="feed-title"><h2>设置</h2></div>
     <div class="panel" style="margin-top:18px">
@@ -281,7 +303,8 @@ async function renderSettings() {
       <div class="panel-row"><span class="k">素材体积</span><span class="v">${fmtBytes((s.bytes || 0))}</span></div>
       <div class="panel-row"><span class="k">数据库</span><span class="v">${esc(s.dbPath || '')}</span></div>
       <div class="panel-row"><span class="k">索引</span><span class="v">${s.authors} 作者 / ${fmtCount(s.works)} 视频 / ${fmtCount(s.albums)} 图集 / ${s.mixes} 合集</span><button class="btn sm" id="rebuildBtn">重建索引</button></div>
-      <div class="panel-row"><span class="k">账号与安全</span><span class="v">未登录（功能预留）</span><button class="btn sm ghost" onclick="toast('登录功能已预留，V1 暂未开放')">登录</button></div>
+      <div class="panel-row"><span class="k">抖音数据</span><span class="v" id="setDyVal">${dy.syncedAt ? '已同步 · ' + new Date(dy.syncedAt).toLocaleString() : '未同步'} · ${dy.authors} 位作者有 SEC_UID</span><button class="btn sm" id="dySyncAll">同步全部</button></div>
+      <div class="panel-row"><span class="k">账号与安全</span><span class="v">${dy.loggedIn ? '抖音已登录' : '未登录（登录入口已预留）'}</span><button class="btn sm ghost" onclick="toast('登录入口已预留，V1 暂未开放')">登录</button></div>
     </div>
     <div class="panel"><div class="panel-row"><span class="k">播放内核</span><span class="v">Chromium 原生 video（临时）；libmpv 将在 M0 接入</span></div>
     <div class="panel-row"><span class="k">版本</span><span class="v">0.1.0-dev · schema v1</span></div></div>
@@ -292,8 +315,13 @@ async function renderSettings() {
   apply();
   $('#scaleUp').onclick = () => { scale = Math.min(2, scale + 0.1); apply(); };
   $('#scaleDown').onclick = () => { scale = Math.max(0.6, scale - 0.1); apply(); };
-  $('#rebuildBtn').onclick = async () => {
-    if (!confirm('重建索引会重新扫描素材目录，期间可继续浏览。继续？')) return;
+  $('#dySyncAll').onclick = async () => {
+    $('#dySyncAll').disabled = true;
+    $('#dySyncAll').textContent = '同步中…';
+    await window.idy.dySync();
+    toast('已开始同步抖音数据，可在后台运行');
+  };
+  $('#rebuildBtn').onclick = async () => {    if (!confirm('重建索引会重新扫描素材目录，期间可继续浏览。继续？')) return;
     await window.idy.scan();
     toast('已开始重建索引');
   };
@@ -351,7 +379,8 @@ function openPlayer(w) {
   playerWork = w;
   playerQueue = playerQueue.length ? playerQueue : [w];
   $('#player').classList.remove('hidden');
-  $('#pTitle').textContent = w.title || '';
+  document.body.classList.add('playing');
+  $('#pTitle').textContent = w.desc || w.title || '';
   $('#pAuthorName').textContent = w.author;
   $('#pAvatar').innerHTML = w.author ? `<img src="idy://avatar/${w.authorId}" onerror="this.textContent='${esc(w.author[0] || 'A')}'">` : 'A';
   $('#pAvatar').onclick = () => { closePlayer(); location.hash = '#/author/' + w.authorId; };
@@ -366,7 +395,8 @@ function openPlayer(w) {
   $('#prevBtn').classList.toggle('hidden', w.kind !== 'album');
   $('#nextBtn').classList.toggle('hidden', w.kind !== 'album');
   $('.p-controls').style.display = w.kind === 'album' ? 'none' : 'flex';
-  $('#pTitle').textContent = w.title || '';
+  $('#pTitle').textContent = w.desc || w.title || '';
+  $('#likeCount').textContent = w.likes ? fmtCount(w.likes) : '--';
 
   if (w.kind === 'album') {
     albumIndex = 0;
@@ -409,6 +439,7 @@ function closePlayer() {
   v.pause();
   if (playerWork && playerWork.kind === 'video') saveProgress(true);
   $('#player').classList.add('hidden');
+  document.body.classList.remove('playing');
   playerWork = null;
   playerQueue = [];
   $('#vid').removeAttribute('src');
@@ -467,6 +498,8 @@ document.addEventListener('click', (e) => {
 });
 
 $('#backBtn').onclick = closePlayer;
+// 兜底：万一 click 被别的层吞掉，按下就退出
+$('#backBtn').addEventListener('pointerdown', (e) => { e.stopPropagation(); closePlayer(); });
 $('#playBtn').onclick = () => { const v = $('#vid'); v.paused ? v.play() : v.pause(); };
 $('#vid').onclick = () => { const v = $('#vid'); v.paused ? v.play() : v.pause(); };
 $('#vid').onplay = () => { $('#playBtn').textContent = '❚❚'; };
@@ -555,6 +588,34 @@ window.idy.onScan((p) => {
   }
   if (p.phase === 'error') toast('扫描失败：' + p.message);
 });
+
+window.idy.onDyProgress((p) => {
+  if (p.phase === 'progress') {
+    const lc = $('.login-card .lc-d');
+    if (lc) lc.textContent = `同步中 ${p.done}/${p.total} · ${p.current}`;
+    const sv = $('#dySyncVal');
+    if (sv) sv.textContent = `同步中 ${p.done}/${p.total} · 已回填 ${p.works} 条作品`;
+  }
+  if (p.phase === 'done') toast(`抖音同步完成：${p.authors} 位作者资料 / ${p.works} 条作品数据`);
+  if (p.phase === 'error') toast('抖音同步失败：' + p.message);
+});
+
+// 封面懒加载时顺带拿回的抖音互动数，直接补到卡片和播放器上
+window.idy.onWorkDy((p) => {
+  if (!p) return;
+  $$('.card').forEach((c) => { if (c.dataset.dy === p.awemeId) applyDy(c, p); });
+  if (playerWork && playerWork.dyId === p.awemeId && p.likes) $('#likeCount').textContent = fmtCount(p.likes);
+});
+function applyDy(card, p) {
+  const bot = $('.cov-bot', card);
+  if (bot && p.likes && !$('.lk', bot)) {
+    const s = document.createElement('span');
+    s.className = 'lk';
+    s.textContent = '♥ ' + fmtCount(p.likes);
+    bot.insertBefore(s, bot.firstChild);
+  }
+  if (p.desc) $('.card-desc', card).textContent = p.desc;
+}
 
 (async function boot() {
   const saved = localStorage.getItem('idy-theme');

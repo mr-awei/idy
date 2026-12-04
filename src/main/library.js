@@ -7,6 +7,9 @@ const crypto = require('node:crypto');
 const { execFile } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
 
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+function electronNet() { try { return require('electron').net; } catch { return null; } }
+
 const VIDEO_EXT = new Set(['.mp4', '.mkv', '.mov', '.avi', '.webm', '.flv', '.ts', '.m2ts', '.m4v']);
 const IMAGE_EXT = new Set(['.jpg', '.jpeg', '.png', '.webp', '.avif', '.heic']);
 const SOURCE_ROOT = 'F:\\抖音工具x64\\作品\\作者作品';
@@ -23,13 +26,23 @@ class Library {
   constructor(dataDir) {
     this.dataDir = dataDir;
     this.thumbDir = path.join(dataDir, 'cache', 'thumbs');
+    this.avatarDir = path.join(dataDir, 'cache', 'avatars');
     this.dbPath = path.join(dataDir, 'library.db');
     fs.mkdirSync(this.thumbDir, { recursive: true });
+    fs.mkdirSync(this.avatarDir, { recursive: true });
     this.db = new DatabaseSync(this.dbPath);
     this.thumbQueue = [];
     this.thumbRunning = 0;
     this.thumbWaiters = new Map();
     this.initSchema();
+  }
+
+  // 老库平滑升级：补列，不重建
+  ensureColumns(table, cols) {
+    const have = new Set(this.db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name));
+    for (const [name, type] of cols) {
+      if (!have.has(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+    }
   }
 
   initSchema() {
@@ -97,6 +110,21 @@ class Library {
         finished_at INTEGER, files INTEGER, works INTEGER, authors INTEGER, status TEXT
       );
     `);
+
+    this.ensureColumns('author', [
+      ['sec_uid', 'TEXT'], ['dy_nickname', 'TEXT'], ['dy_signature', 'TEXT'],
+      ['dy_work_count', 'INTEGER DEFAULT 0'], ['dy_like_count', 'INTEGER DEFAULT 0'],
+      ['dy_follower_count', 'INTEGER DEFAULT 0'], ['dy_following_count', 'INTEGER DEFAULT 0'],
+      ['avatar_url', 'TEXT'], ['last_aweme_id', 'TEXT'], ['dy_synced_at', 'INTEGER']
+    ]);
+    this.ensureColumns('work', [
+      ['dy_desc', 'TEXT'], ['dy_likes', 'INTEGER DEFAULT 0'], ['dy_comments', 'INTEGER DEFAULT 0'],
+      ['dy_collects', 'INTEGER DEFAULT 0'], ['dy_shares', 'INTEGER DEFAULT 0'], ['dy_plays', 'INTEGER DEFAULT 0'],
+      ['dy_cover_url', 'TEXT'], ['dy_duration_ms', 'INTEGER DEFAULT 0'], ['dy_synced_at', 'INTEGER'],
+      ['cover_from', 'TEXT'], ['dy_checked', 'INTEGER']
+    ]);
+    // 纯数字文件名标题没有意义，清掉（一次性，代价很小）
+    this.db.exec("UPDATE work SET title='' WHERE length(title)>0 AND title NOT GLOB '*[^0-9]*'");
   }
 
   meta(key, value) {
@@ -255,6 +283,8 @@ class Library {
           uid: info['作者UID'] || '', douyin_id: info['作者抖音号'] || '', signature: info['签名'] || '',
           work_count: 0, like_count: Number(info['获赞数'] || 0),
           follower_count: Number(info['粉丝数'] || 0), following_count: Number(info['关注数'] || 0),
+          sec_uid: info['作者SEC_UID'] || '', avatar_url: info['头像地址'] || '',
+          dy_work_count: Number(info['作品数'] || 0), last_aweme_id: info['最后作品ID'] || '',
           last_at: authorLastAt
         });
         onProgress({ phase: 'scan', authors: authors.length, works: works.length, current: authorName });
@@ -296,9 +326,9 @@ class Library {
     try {
       db.exec("INSERT INTO work_fts(work_fts) VALUES('delete-all')");
       db.exec('DELETE FROM work_image; DELETE FROM work; DELETE FROM mix; DELETE FROM author;');
-      const insA = db.prepare(`INSERT INTO author(id,name,dir_rel,avatar_path,uid,douyin_id,signature,work_count,like_count,follower_count,following_count,last_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`);
-      for (const a of authors) insA.run(a.id, a.name, a.dir_rel, a.avatar_path, a.uid, a.douyin_id, a.signature, 0, a.like_count, a.follower_count, a.following_count, a.last_at);
+      const insA = db.prepare(`INSERT INTO author(id,name,dir_rel,avatar_path,uid,douyin_id,signature,work_count,like_count,follower_count,following_count,sec_uid,avatar_url,dy_work_count,last_aweme_id,last_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+      for (const a of authors) insA.run(a.id, a.name, a.dir_rel, a.avatar_path, a.uid, a.douyin_id, a.signature, 0, a.like_count, a.follower_count, a.following_count, a.sec_uid, a.avatar_url, a.dy_work_count, a.last_aweme_id, a.last_at);
 
       const insW = db.prepare(`INSERT INTO work(id,author_id,author_name,douyin_id,kind,title,filename,rel_path,abs_path,size,mtime,duration_ms,width,height,cover_path,mix_id,year,quarter,created_at,status)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
@@ -381,20 +411,14 @@ class Library {
   }
 
   listAuthors({ offset = 0, limit = 80 } = {}) {
-    return this.db.prepare('SELECT * FROM author ORDER BY last_at DESC LIMIT ? OFFSET ?').all(limit, offset).map((a) => ({
-      id: a.id, name: a.name, avatar: a.avatar_path, uid: a.uid, douyin_id: a.douyin_id,
-      signature: a.signature, workCount: a.work_count, likeCount: a.like_count,
-      followerCount: a.follower_count, followingCount: a.following_count, lastAt: a.last_at
-    }));
+    return this.db.prepare('SELECT * FROM author ORDER BY last_at DESC LIMIT ? OFFSET ?').all(limit, offset).map(mapAuthor);
   }
 
   getAuthor(id) {
     const a = this.db.prepare('SELECT * FROM author WHERE id=?').get(id);
     if (!a) return null;
     return {
-      id: a.id, name: a.name, avatar: a.avatar_path, uid: a.uid, douyin_id: a.douyin_id,
-      signature: a.signature, workCount: a.work_count, likeCount: a.like_count,
-      followerCount: a.follower_count, followingCount: a.following_count, lastAt: a.last_at,
+      ...mapAuthor(a),
       mixes: this.db.prepare('SELECT * FROM mix WHERE author_id=? ORDER BY item_count DESC').all(id).map((m) => ({
         id: m.id, authorId: m.author_id, title: m.title, itemCount: m.item_count, cover: m.cover_path
       }))
@@ -484,16 +508,28 @@ class Library {
   }
 
   async ensureThumb(workId) {
-    const row = this.db.prepare('SELECT id,kind,abs_path,cover_path FROM work WHERE id=?').get(workId);
+    const row = this.db.prepare('SELECT id,kind,abs_path,cover_path,cover_from,dy_cover_url,douyin_id,dy_checked FROM work WHERE id=?').get(workId);
     if (!row) return null;
-    if (row.cover_path && fs.existsSync(row.cover_path)) return row.cover_path;
+    if (row.cover_path && fs.existsSync(row.cover_path) && row.cover_from === 'dy') return row.cover_path;
     if (row.kind === 'album') {
-      this.db.prepare('UPDATE work SET cover_path=? WHERE id=?').run(row.abs_path, workId);
+      this.db.prepare('UPDATE work SET cover_path=?,cover_from=? WHERE id=?').run(row.abs_path, 'album', workId);
       return row.abs_path;
     }
     const out = path.join(this.thumbDir, workId + '.jpg');
-    if (fs.existsSync(out)) {
-      this.db.prepare('UPDATE work SET cover_path=? WHERE id=?').run(out, workId);
+    // 抖音原封面优先；没有就详情接口补一次，失败才退回视频抽帧
+    let coverUrl = row.dy_cover_url;
+    if (!coverUrl && row.douyin_id && !row.dy_checked) {
+      const detail = await this.fetchDetail(row.douyin_id);
+      if (detail) coverUrl = detail.coverUrl;
+      this.db.prepare('UPDATE work SET dy_checked=? WHERE id=?').run(1, workId);
+    }
+    if (coverUrl && await this.download(coverUrl, out)) {
+      this.db.prepare('UPDATE work SET cover_path=?,cover_from=?,dy_cover_url=? WHERE id=?').run(out, 'dy', coverUrl, workId);
+      return out;
+    }
+    // 旧版抓帧（固定第 1 秒）视为过期，重抓
+    if (fs.existsSync(out) && row.cover_from === 'auto') {
+      this.db.prepare('UPDATE work SET cover_path=?,cover_from=? WHERE id=?').run(out, 'auto', workId);
       return out;
     }
     if (this.thumbWaiters.has(workId)) return this.thumbWaiters.get(workId);
@@ -505,23 +541,151 @@ class Library {
     return p;
   }
 
+  // 单条作品详情补数据（封面/文案/互动数/SEC_UID），结果落库
+  async fetchDetail(awemeId) {
+    try {
+      const dy = require('./douyin').default;
+      const d = await dy.detail(awemeId);
+      if (!d) return null;
+      this.db.prepare(`UPDATE work SET dy_desc=CASE WHEN length(?)>0 THEN ? ELSE dy_desc END,
+        dy_likes=?, dy_comments=?, dy_collects=?, dy_shares=?, dy_plays=?, dy_cover_url=?, dy_duration_ms=?, dy_synced_at=?
+        WHERE douyin_id=?`)
+        .run(d.desc, d.desc, d.likes, d.comments, d.collects, d.shares, d.plays, d.coverUrl || '', d.durationMs || 0, Date.now(), awemeId);
+      if (d.secUid) {
+        this.db.prepare("UPDATE author SET sec_uid=?, dy_nickname=CASE WHEN length(?)>0 THEN ? ELSE dy_nickname END WHERE id=(SELECT author_id FROM work WHERE douyin_id=? LIMIT 1)")
+          .run(d.secUid, d.nickname, d.nickname, awemeId);
+      }
+      try {
+        const { BrowserWindow } = require('electron');
+        for (const w of BrowserWindow.getAllWindows()) {
+          if (!w.isDestroyed()) w.webContents.send('work:dy', { awemeId, likes: d.likes, desc: d.desc });
+        }
+      } catch { }
+      return d;
+    } catch { return null; }
+  }
+
+  async download(url, out) {
+    const net = electronNet();
+    if (!net) return false;
+    try {
+      const res = await net.fetch(url, { headers: { 'User-Agent': UA, Referer: 'https://www.douyin.com/' } });
+      if (!res.ok) return false;
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (!buf.length) return false;
+      fs.writeFileSync(out, buf);
+      return true;
+    } catch { return false; }
+  }
+
+  async ensureAvatar(authorId) {
+    const row = this.db.prepare('SELECT id,avatar_path,avatar_url FROM author WHERE id=?').get(authorId);
+    if (!row) return null;
+    if (row.avatar_path && fs.existsSync(row.avatar_path)) return row.avatar_path;
+    if (!row.avatar_url) return null;
+    const out = path.join(this.avatarDir, authorId + '.jpg');
+    if (fs.existsSync(out) || await this.download(row.avatar_url, out)) {
+      this.db.prepare('UPDATE author SET avatar_path=? WHERE id=?').run(out, authorId);
+      return out;
+    }
+    return null;
+  }
+
   pumpThumbs() {
     while (this.thumbRunning < 3 && this.thumbQueue.length) {
       const job = this.thumbQueue.shift();
       this.thumbRunning++;
-      const args = ['-y', '-ss', '1', '-i', job.src, '-frames:v', '1', '-vf', 'scale=360:-2', '-q:v', '4', job.out];
-      execFile('ffmpeg', args, { timeout: 30000, windowsHide: true }, (err) => {
+      // thumbnail 滤镜在前 10 秒里挑最具代表性的一帧，避开黑场/转场
+      const args = ['-y', '-v', 'error', '-ss', '2', '-t', '10', '-i', job.src, '-map', '0:v:0',
+        '-vf', 'thumbnail=100,scale=360:-2', '-frames:v', '1', '-q:v', '4', job.out];
+      const retry = ['-y', '-v', 'error', '-i', job.src, '-map', '0:v:0', '-frames:v', '1', '-vf', 'scale=360:-2', '-q:v', '4', job.out];
+      const run = (a, next) => execFile('ffmpeg', a, { timeout: 30000, windowsHide: true }, (err) => {
+        if (!err && fs.existsSync(job.out)) return finish(true);
+        if (next) return run(next, null);
+        finish(false);
+      });
+      const finish = (ok) => {
         this.thumbRunning--;
         this.thumbWaiters.delete(job.workId);
-        if (!err && fs.existsSync(job.out)) {
-          try { this.db.prepare('UPDATE work SET cover_path=? WHERE id=?').run(job.out, job.workId); } catch { }
+        if (ok) {
+          try { this.db.prepare('UPDATE work SET cover_path=?,cover_from=? WHERE id=?').run(job.out, 'auto', job.workId); } catch { }
           job.resolve(job.out);
         } else {
           job.resolve(null);
         }
         this.pumpThumbs();
-      });
+      };
+      run(args, retry);
     }
+  }
+
+  // 老库回填作者资料（作者信息.txt 里的 SEC_UID / 头像地址 / 抖音作品数）
+  async backfillAuthors() {
+    const rows = this.db.prepare("SELECT id,dir_rel,sec_uid,avatar_url,avatar_path FROM author WHERE sec_uid IS NULL OR sec_uid='' OR avatar_url IS NULL OR avatar_path IS NULL").all();
+    let n = 0;
+    for (const a of rows) {
+      const dir = path.join(SOURCE_ROOT, a.dir_rel);
+      const info = await this.readAuthorInfo(path.join(dir, '作者信息.txt'));
+      const avatar = a.avatar_path || await this.pickFile(dir, ['作者头像.jpg', '作者头像.png', 'avatar.jpg']);
+      if (!Object.keys(info).length) continue;
+      this.db.prepare(`UPDATE author SET sec_uid=?, avatar_url=?, dy_work_count=?, last_aweme_id=?, avatar_path=?,
+        signature=CASE WHEN length(signature)>0 THEN signature ELSE ? END WHERE id=?`)
+        .run(info['作者SEC_UID'] || a.sec_uid || '', info['头像地址'] || a.avatar_url || '',
+          Number(info['作品数'] || 0), info['最后作品ID'] || '', avatar, info['签名'] || '', a.id);
+      n++;
+    }
+    if (n) this.meta('author_backfill', new Date().toISOString());
+    return n;
+  }
+
+  authorsForSync() {
+    return this.db.prepare('SELECT id,name,sec_uid FROM author ORDER BY last_at DESC').all();
+  }
+
+  // 拉一位作者的抖音资料 + 最近若干页作品，并回填到本地同名作品上
+  async syncAuthor(authorId, dy, pages = 2) {
+    const a = this.db.prepare('SELECT id,name,sec_uid,avatar_url FROM author WHERE id=?').get(authorId);
+    if (!a) return { skipped: 'no-author' };
+    const out = { author: 0, works: 0 };
+    let sec = a.sec_uid;
+    // 没有 作者信息.txt 的作者：用最近一条本地作品的 aweme id 反查 SEC_UID
+    if (!sec) {
+      const lw = this.db.prepare("SELECT douyin_id FROM work WHERE author_id=? AND kind='video' AND douyin_id<>'' ORDER BY mtime DESC LIMIT 1").get(authorId);
+      if (!lw) return { skipped: 'no-work-id' };
+      const d = await dy.detail(lw.douyin_id).catch(() => null);
+      if (!d || !d.secUid) return { skipped: 'detail-miss' };
+      sec = d.secUid;
+      this.db.prepare('UPDATE author SET sec_uid=?, dy_nickname=?, avatar_url=? WHERE id=?').run(d.secUid, d.nickname || '', d.avatar || a.avatar_url || '', a.id);
+      out.author++;
+    }
+    const p = await dy.profile(sec).catch(() => null);
+    if (p) {
+      this.db.prepare(`UPDATE author SET dy_nickname=?, dy_signature=?, dy_work_count=?, dy_like_count=?,
+        dy_follower_count=?, dy_following_count=?, avatar_url=?, dy_synced_at=?,
+        douyin_id=CASE WHEN length(douyin_id)>0 THEN douyin_id ELSE ? END,
+        uid=CASE WHEN length(uid)>0 THEN uid ELSE ? END
+        WHERE id=?`)
+        .run(p.nickname || '', p.signature || '', p.workCount || 0, p.likeCount || 0,
+          p.followerCount || 0, p.followingCount || 0, p.avatar || a.avatar_url || '', Date.now(),
+          p.douyinId || '', String(p.uid || ''), a.id);
+      out.author++;
+    }
+    let cursor = 0;
+    for (let i = 0; i < pages; i++) {
+      const page = await dy.posts(sec, cursor).catch(() => null);
+      if (!page || !page.items.length) break;
+      const upd = this.db.prepare(`UPDATE work SET dy_desc=?, dy_likes=?, dy_comments=?, dy_collects=?,
+        dy_shares=?, dy_plays=?, dy_cover_url=?, dy_duration_ms=?, dy_synced_at=?
+        WHERE author_id=? AND douyin_id=?`);
+      for (const w of page.items) {
+        const r = upd.run(w.desc, w.likes, w.comments, w.collects, w.shares, w.plays,
+          w.coverUrl || '', w.durationMs || 0, Date.now(), a.id, w.awemeId);
+        if (r.changes) out.works += r.changes;
+      }
+      if (!page.hasMore) break;
+      cursor = page.cursor;
+    }
+    return out;
   }
 
   close() { try { this.db.close(); } catch { } }
@@ -542,11 +706,24 @@ function cleanTitle(name) {
   return name.replace(/^(\d{8,})/, '').trim() || name;
 }
 
+function mapAuthor(a) {
+  return {
+    id: a.id, name: a.dy_nickname || a.name, localName: a.name, avatar: a.avatar_path,
+    uid: a.uid, douyin_id: a.douyin_id, secUid: a.sec_uid, signature: a.dy_signature || a.signature,
+    workCount: a.work_count, likeCount: a.like_count, followerCount: a.follower_count, followingCount: a.following_count,
+    dyWorkCount: a.dy_work_count, dyLikeCount: a.dy_like_count, dyFollowerCount: a.dy_follower_count,
+    dyFollowingCount: a.dy_following_count, avatarUrl: a.avatar_url, syncedAt: a.dy_synced_at, lastAt: a.last_at
+  };
+}
+
 function mapWork(w) {
   return {
     id: w.id, authorId: w.author_id, author: w.author_name, douyinId: w.douyin_id,
-    kind: w.kind, title: w.title, filename: w.filename, relPath: w.rel_path, absPath: w.abs_path,
-    size: w.size, mtime: w.mtime, durationMs: w.duration_ms, width: w.width, height: w.height,
+    kind: w.kind, title: w.title, desc: w.dy_desc || '', dyId: w.douyin_id,
+    filename: w.filename, relPath: w.rel_path, absPath: w.abs_path,
+    size: w.size, mtime: w.mtime, durationMs: w.duration_ms || w.dy_duration_ms || 0, width: w.width, height: w.height,
+    likes: w.dy_likes || 0, commentsCount: w.dy_comments || 0, collects: w.dy_collects || 0,
+    shares: w.dy_shares || 0, plays: w.dy_plays || 0, syncedAt: w.dy_synced_at,
     mixId: w.mix_id, year: w.year, quarter: w.quarter, createdAt: w.created_at,
     cover: 'idy://thumb/' + w.id, media: 'idy://media/' + w.id
   };

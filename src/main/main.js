@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { Readable } = require('node:stream');
 const { Library, SOURCE_ROOT } = require('./library');
+const dy = require('./douyin').default;
 
 const isDev = !app.isPackaged;
 const DATA_DIR = process.env.IDY_DATA_DIR || (isDev ? path.join(__dirname, '..', '..', 'data') : path.join(app.getPath('userData'), 'data'));
@@ -13,6 +14,7 @@ let win = null;
 let miniWin = null;
 let lib = null;
 let scanning = false;
+let syncing = false;
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'idy', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, bypassCSP: true } }
@@ -46,6 +48,11 @@ function createWindow() {
   win.once('ready-to-show', () => win.show());
   win.on('maximize', () => win.webContents.send('win:state', { maximized: true }));
   win.on('unmaximize', () => win.webContents.send('win:state', { maximized: false }));
+  win.on('closed', () => {
+    win = null;
+    dy.destroy();
+    if (process.platform !== 'darwin') app.quit();
+  });
 }
 
 function mimeOf(file) {
@@ -94,10 +101,38 @@ async function startScan(sender) {
   scanning = true;
   try {
     await lib.scan((p) => { if (sender && !sender.isDestroyed()) sender.send('scan:progress', p); });
+    const n = await lib.backfillAuthors().catch(() => 0);
+    if (n && sender && !sender.isDestroyed()) sender.send('scan:progress', { phase: 'backfill', authors: n });
   } catch (e) {
     if (sender && !sender.isDestroyed()) sender.send('scan:progress', { phase: 'error', message: e.message });
   } finally {
     scanning = false;
+  }
+}
+
+async function syncAll(sender) {
+  if (syncing) return;
+  syncing = true;
+  const authors = lib.authorsForSync();
+  const sum = { authors: 0, works: 0 };
+  const send = (p) => { if (sender && !sender.isDestroyed()) sender.send('dy:progress', p); };
+  try {
+    send({ phase: 'start', total: authors.length, done: 0 });
+    for (let i = 0; i < authors.length; i++) {
+      const a = authors[i];
+      try {
+        const r = await lib.syncAuthor(a.id, dy, 2);
+        sum.authors += r.author || 0;
+        sum.works += r.works || 0;
+      } catch (e) { send({ phase: 'item-error', name: a.name, message: e.message }); }
+      send({ phase: 'progress', total: authors.length, done: i + 1, current: a.name, works: sum.works });
+    }
+    lib.meta('dy_synced_at', Date.now());
+    send({ phase: 'done', ...sum });
+  } catch (e) {
+    send({ phase: 'error', message: e.message });
+  } finally {
+    syncing = false;
   }
 }
 
@@ -127,9 +162,9 @@ app.whenReady().then(async () => {
         return serveFile(row.abs_path, request.headers.get('range'));
       }
       if (u.host === 'avatar') {
-        const row = lib.db.prepare('SELECT avatar_path FROM author WHERE id=?').get(id);
-        if (!row || !row.avatar_path || !fs.existsSync(row.avatar_path)) return new Response('not found', { status: 404 });
-        return serveFile(row.avatar_path, request.headers.get('range'));
+        const file = await lib.ensureAvatar(id);
+        if (!file || !fs.existsSync(file)) return new Response('not found', { status: 404 });
+        return serveFile(file, request.headers.get('range'));
       }
       return new Response('bad request', { status: 400 });
     } catch (e) {
@@ -156,6 +191,12 @@ app.whenReady().then(async () => {
   ipcMain.handle('history:list', () => lib.listHistory());
   ipcMain.handle('scan:start', (e) => { startScan(e.sender); return true; });
   ipcMain.handle('scan:status', () => ({ scanning, stats: lib.stats() }));
+  ipcMain.handle('dy:status', async () => {
+    const s = await dy.loginState().catch(() => ({ loggedIn: false }));
+    return { ...s, syncing, syncedAt: Number(lib.meta('dy_synced_at') || 0), authors: lib.authorsForSync().length };
+  });
+  ipcMain.handle('dy:sync', (e) => { syncAll(e.sender); return true; });
+  ipcMain.handle('dy:syncAuthor', async (_e, id) => lib.syncAuthor(id, dy, 2));
   ipcMain.handle('shell:reveal', (_e, p) => {
     if (!p || !fs.existsSync(p)) return;
     if (fs.statSync(p).isDirectory()) shell.openPath(p); else shell.showItemInFolder(p);
@@ -174,11 +215,15 @@ app.whenReady().then(async () => {
 
   const st = lib.stats();
   if (!st.works || !st.lastScan) setTimeout(() => startScan(win.webContents), 300);
+  else setTimeout(() => lib.backfillAuthors().catch(() => 0), 800);
 
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 
 app.on('window-all-closed', () => {
+  dy.destroy();
   if (lib) lib.close();
   if (process.platform !== 'darwin') app.quit();
 });
+app.on('before-quit', () => dy.destroy());
+
