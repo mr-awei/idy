@@ -32,6 +32,8 @@ contextBridge.exposeInMainWorld('idy', {
   dyMine: () => ipcRenderer.invoke('dy:mine'),
   dyComments: (id) => ipcRenderer.invoke('dy:comments', id),
   reveal: (p) => ipcRenderer.invoke('shell:reveal', p),
+  openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
+  dyRefreshWork: (id) => ipcRenderer.invoke('work:dyRefresh', id),
   miniOpen: (id) => ipcRenderer.invoke('mini:open', id),
   onMiniExpand: (cb) => ipcRenderer.on('mini:expand', (_e, id) => cb(id)),
   onScan: (cb) => ipcRenderer.on('scan:progress', (_e, p) => cb(p)),

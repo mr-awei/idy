@@ -224,6 +224,18 @@ app.whenReady().then(async () => {
     if (!p || !fs.existsSync(p)) return;
     if (fs.statSync(p).isDirectory()) shell.openPath(p); else shell.showItemInFolder(p);
   });
+  ipcMain.handle('shell:openExternal', (_e, url) => {
+    if (!/^https?:/i.test(String(url || ''))) return false;
+    shell.openExternal(url);
+    return true;
+  });
+  ipcMain.handle('work:dyRefresh', async (_e, id) => {
+    const row = lib.db.prepare('SELECT douyin_id FROM work WHERE id=?').get(id);
+    if (!row || !row.douyin_id) return null;
+    const d = await lib.fetchDetail(row.douyin_id).catch(() => null);
+    if (!d) return null;
+    return { likes: d.likes, desc: d.desc, title: d.desc };
+  });
   ipcMain.handle('mini:open', (_e, id) => { createMini(id); return true; });
   ipcMain.on('mini:close', () => { if (miniWin) miniWin.close(); });
   ipcMain.on('mini:expand', (_e, id) => {

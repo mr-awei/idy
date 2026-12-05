@@ -444,7 +444,13 @@ function bumpStage(dir) {
   setTimeout(() => st.classList.remove('sw-up', 'sw-down'), 280);
 }
 
-function openPlayer(w, keepPos = false) {
+function openPlayer(w, keepPos = false, refetched = false) {
+  if (w.kind === 'album' && !(w.images || []).length && !refetched) {
+    return window.idy.work(w.id).then((full) => {
+      if (full) openPlayer(full, keepPos, true);
+      else toast('图集数据缺失');
+    });
+  }
   if (playerWork && playerWork.id !== w.id) saveProgress(true);
   playerWork = w;
   if (!keepPos) playerQueue = playerQueue.length ? playerQueue : [w];
@@ -566,6 +572,53 @@ document.addEventListener('click', (e) => {
   if (author) { e.preventDefault(); location.hash = '#/author/' + (author.dataset.author || author.closest('[data-author]').dataset.author); return; }
   if (work) { e.preventDefault(); openWork(work.dataset.work); return; }
   if (e.target.id === 'backBtn') closePlayer();
+});
+
+/* 右键菜单 */
+let ctxEl = null;
+function closeCtx() { if (ctxEl) { ctxEl.remove(); ctxEl = null; } }
+function showCtx(x, y, items) {
+  closeCtx();
+  const el = document.createElement('div');
+  el.className = 'ctx-menu';
+  el.innerHTML = items.map((it, i) => it.sep ? '<div class="ctx-sep"></div>' : `<button class="ctx-item" data-i="${i}">${esc(it.label)}${it.hint ? `<span class="ctx-hint">${esc(it.hint)}</span>` : ''}</button>`).join('');
+  document.body.appendChild(el);
+  el.style.left = Math.min(x, window.innerWidth - el.offsetWidth - 8) + 'px';
+  el.style.top = Math.min(y, window.innerHeight - el.offsetHeight - 8) + 'px';
+  el.querySelectorAll('.ctx-item').forEach((b) => { b.onclick = () => { const it = items[Number(b.dataset.i)]; closeCtx(); if (it.run) it.run(); }; });
+  ctxEl = el;
+}
+document.addEventListener('pointerdown', (e) => { if (ctxEl && !e.target.closest('.ctx-menu')) closeCtx(); }, true);
+window.addEventListener('blur', closeCtx);
+window.addEventListener('resize', closeCtx);
+
+$('#player').addEventListener('contextmenu', (e) => {
+  if (!playerWork) return;
+  e.preventDefault();
+  const w = playerWork;
+  showCtx(e.clientX, e.clientY, [
+    { label: '打开文件所在位置', run: () => window.idy.reveal(w.absPath) },
+    { label: '复制完整路径', run: () => navigator.clipboard.writeText(w.absPath).then(() => toast('已复制路径')) },
+    { sep: true },
+    { label: '复制作品文案', run: () => navigator.clipboard.writeText(w.desc || w.title || '').then(() => toast('已复制文案')) },
+    { label: '复制抖音链接', run: () => navigator.clipboard.writeText('https://www.douyin.com/video/' + w.dyId).then(() => toast('已复制链接')) },
+    { label: '用浏览器打开抖音原视频', run: () => window.idy.openExternal('https://www.douyin.com/video/' + w.dyId) },
+    { sep: true },
+    {
+      label: '重新抓取抖音数据', run: async () => {
+        toast('抓取中…');
+        const r = await window.idy.dyRefreshWork(w.id);
+        if (r) {
+          playerWork = { ...playerWork, ...r };
+          $('#pTitle').textContent = r.desc || r.title || $('#pTitle').textContent;
+          $('#likeCount').textContent = r.likes ? fmtCount(r.likes) : $('#likeCount').textContent;
+          toast('已更新：' + fmtCount(r.likes || 0) + ' 赞');
+        } else toast('该作品无抖音数据（私密或已删）');
+      }
+    },
+    { label: '切到小窗播放', run: () => $('#miniBtn').click() },
+    { label: '去作者主页', run: () => { closePlayer(); location.hash = '#/author/' + w.authorId; } }
+  ]);
 });
 
 $('#backBtn').onclick = closePlayer;

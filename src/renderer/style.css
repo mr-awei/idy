@@ -407,3 +407,11 @@ button,.btn,.chip,.t,.tab,.seg button,.card,.cover,.avatar,.rail-item,.tb-btn,.p
 .stage.sw-down{animation:swDown .26s cubic-bezier(.2,.7,.3,1)}
 @keyframes swUp{from{transform:translateY(26px);opacity:.55}to{transform:none;opacity:1}}
 @keyframes swDown{from{transform:translateY(-26px);opacity:.55}to{transform:none;opacity:1}}
+
+/* 右键菜单 */
+.ctx-menu{position:fixed;z-index:9999;min-width:190px;padding:6px;border-radius:10px;background:rgba(28,28,30,.96);backdrop-filter:blur(18px);border:1px solid rgba(255,255,255,.12);box-shadow:0 16px 40px rgba(0,0,0,.45);animation:ctxIn .12s ease}
+@keyframes ctxIn{from{opacity:0;transform:scale(.96)}to{opacity:1;transform:none}}
+.ctx-item{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;padding:8px 10px;border:0;border-radius:6px;background:transparent;color:#eee;font-size:12.5px;text-align:left;cursor:pointer}
+.ctx-item:hover{background:rgba(255,255,255,.1)}
+.ctx-hint{color:rgba(255,255,255,.45);font-size:11px}
+.ctx-sep{height:1px;margin:5px 4px;background:rgba(255,255,255,.1)}
