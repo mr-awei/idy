@@ -398,15 +398,56 @@ async function renderRoute() {
 }
 
 /* ---------- player ---------- */
+const VOL_KEY = 'idy-volume';
+function savedVolume() {
+  const raw = localStorage.getItem(VOL_KEY);
+  const v = Number(raw);
+  if (raw === null || !Number.isFinite(v)) return 0.3;
+  return Math.min(1, Math.max(0, v));
+}
+function setVolume(v) {
+  const n = Math.min(1, Math.max(0, Number(v) || 0));
+  localStorage.setItem(VOL_KEY, String(n));
+  const vid = $('#vid');
+  if (vid) vid.volume = n;
+  const slider = $('#vol');
+  if (slider) slider.value = n;
+  const mb = $('#muteBtn');
+  if (mb) mb.textContent = n === 0 ? '🔇' : '🔊';
+}
+
 function openWork(id) {
+  playerQueue = feed && feed.items.length && feed.items.some((x) => x.id === id) ? feed.items : [];
   const w = playerQueue.find((x) => x.id === id);
   if (w) return openPlayer(w);
   window.idy.work(id).then((full) => full && openPlayer(full));
 }
 
-function openPlayer(w) {
+function switchWork(dir) {
+  if (!playerWork) return;
+  if (feed && feed.items.length) playerQueue = feed.items;
+  const i = playerQueue.findIndex((x) => x.id === playerWork.id);
+  if (i >= 0 && playerQueue[i + dir]) { bumpStage(dir); return openPlayer(playerQueue[i + dir], true); }
+  if (dir > 0 && feed && !feed.done) {
+    feed.loadMore().then(() => { playerQueue = feed.items; switchWork(dir); });
+    return;
+  }
+  toast(dir > 0 ? '已经是最后一条了' : '已经是第一条了');
+}
+
+function bumpStage(dir) {
+  const st = $('#stage');
+  if (!st) return;
+  st.classList.remove('sw-up', 'sw-down');
+  void st.offsetWidth;
+  st.classList.add(dir > 0 ? 'sw-up' : 'sw-down');
+  setTimeout(() => st.classList.remove('sw-up', 'sw-down'), 280);
+}
+
+function openPlayer(w, keepPos = false) {
+  if (playerWork && playerWork.id !== w.id) saveProgress(true);
   playerWork = w;
-  playerQueue = playerQueue.length ? playerQueue : [w];
+  if (!keepPos) playerQueue = playerQueue.length ? playerQueue : [w];
   $('#player').classList.remove('hidden');
   document.body.classList.add('playing');
   $('#pTitle').textContent = w.desc || w.title || '';
@@ -437,6 +478,7 @@ function openPlayer(w) {
   } else {
     $('#vid').src = w.media;
     $('#vid').currentTime = 0;
+    setVolume(savedVolume());
     window.idy.watch(w.id).then((st) => {
       if (st && st.pos_ms && !st.finished) {
         $('#vid').addEventListener('loadedmetadata', () => { try { $('#vid').currentTime = st.pos_ms / 1000; } catch { } }, { once: true });
@@ -527,6 +569,29 @@ document.addEventListener('click', (e) => {
 });
 
 $('#backBtn').onclick = closePlayer;
+/* 滚轮切换：上下滑动看下一条，和抖音一致 */
+let wheelAcc = 0, wheelAt = 0, wheelLock = 0;
+$('#player').addEventListener('wheel', (e) => {
+  if (!playerWork) return;
+  if (e.target.closest('.p-drawer,.p-controls')) return;
+  e.preventDefault();
+  const now = Date.now();
+  if (now < wheelLock) return;
+  if (now - wheelAt > 420) wheelAcc = 0;
+  wheelAt = now;
+  wheelAcc += e.deltaY;
+  if (Math.abs(wheelAcc) < 70) return;
+  const dir = wheelAcc > 0 ? 1 : -1;
+  wheelAcc = 0;
+  wheelLock = now + 480;
+  if (playerWork.kind === 'album') {
+    const n = (playerWork.images || []).length;
+    if (!n) return;
+    albumIndex = (albumIndex + dir + n) % n;
+    showAlbumImage();
+  } else switchWork(dir);
+}, { passive: false });
+setVolume(savedVolume());
 // 兜底：万一 click 被别的层吞掉，按下就退出
 $('#backBtn').addEventListener('pointerdown', (e) => { e.stopPropagation(); closePlayer(); });
 $('#playBtn').onclick = () => { const v = $('#vid'); v.paused ? v.play() : v.pause(); };
@@ -547,7 +612,7 @@ $('#seek').oninput = () => {
   if (Number.isFinite(v.duration)) v.currentTime = Number($('#seek').value) / 1000 * v.duration;
 };
 $('#muteBtn').onclick = () => { const v = $('#vid'); v.muted = !v.muted; $('#muteBtn').textContent = v.muted ? '🔇' : '🔊'; };
-$('#vol').oninput = () => { $('#vid').volume = Number($('#vol').value); };
+$('#vol').oninput = () => setVolume($('#vol').value);
 $('#speedBtn').onclick = () => {
   const rates = [1, 1.25, 1.5, 2, 0.5];
   const cur = $('#vid').playbackRate || 1;
@@ -597,8 +662,10 @@ document.addEventListener('keydown', (e) => {
   if (e.key === ' ') { e.preventDefault(); $('#playBtn').click(); }
   if (e.key === 'ArrowLeft') $('#vid').currentTime -= 5;
   if (e.key === 'ArrowRight') $('#vid').currentTime += 5;
-  if (e.key === 'ArrowUp') { $('#vid').volume = Math.min(1, $('#vid').volume + 0.05); $('#vol').value = $('#vid').volume; }
-  if (e.key === 'ArrowDown') { $('#vid').volume = Math.max(0, $('#vid').volume - 0.05); $('#vol').value = $('#vid').volume; }
+  if (e.key === 'ArrowUp') setVolume(savedVolume() + 0.05);
+  if (e.key === 'ArrowDown') setVolume(savedVolume() - 0.05);
+  if (e.key === 'PageDown') switchWork(1);
+  if (e.key === 'PageUp') switchWork(-1);
 });
 
 window.addEventListener('hashchange', renderRoute);
