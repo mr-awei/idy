@@ -156,12 +156,12 @@
 
   <div class="hero">
     <div>
-      <h2>8 项修复已落地，<em>8 项新功能</em>可用；<br>播放器改成抖音同款。</h2>
+      <h2>8 项修复已落地，<em>10 项新功能</em>可用；<br>播放器改成抖音同款。</h2>
       <p>基于 <b>E:\idy</b> 源码与实机数据（5.7 万作品 / 102 作者）逐项验证。凡需登录或依赖抖音数据的项目，标注了「待登录验证」，不冒充已完成。</p>
     </div>
     <div class="kpis">
       <div class="kpi red"><b>8</b><span>修复项（Bug / 体验）</span></div>
-      <div class="kpi"><b>8</b><span>新增功能</span></div>
+      <div class="kpi"><b>10</b><span>新增功能（含追加两项）</span></div>
       <div class="kpi"><b>5.7万</b><span>本地作品索引</span></div>
       <div class="kpi"><b>0.1.0</b><span>安装包本轮重建</span></div>
     </div>
@@ -281,7 +281,7 @@
 
   <!-- ===== 新增 ===== -->
   <section id="feat">
-    <div class="sec-head"><h3>二、新增功能</h3><span class="count">8 项</span></div>
+    <div class="sec-head"><h3>二、新增功能</h3><span class="count">10 项</span></div>
     <p class="sec-desc">都在现有界面上留有入口，不改变原有浏览习惯。</p>
     <div class="list">
 
@@ -381,6 +381,30 @@
         <div class="state ok">SHIP</div>
       </div>
 
+      <div class="item" data-k="n9">
+        <div class="box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3"><path d="M4 12l5 5L20 6"/></svg></div>
+        <div>
+          <div class="num">NEW 09</div>
+          <p class="title">作者页搜索只搜该作者</p>
+          <p class="desc">在作者主页顶部搜索框回车，会自动带上作者限定，结果全部来自这位作者；搜索页显示「仅在 XX 的作品中搜索」，可一键取消限定回到全库搜索。选项栏也随之隐藏“作者”标签。</p>
+          <div class="tags"><span class="tag ok">已实现</span><span class="tag info">实测：限定后 60 条结果全属同一作者</span></div>
+          <div class="ev">#/search?q=…&amp;author=&lt;id&gt; · search(authorId)</div>
+        </div>
+        <div class="state ok">SHIP</div>
+      </div>
+
+      <div class="item" data-k="n10">
+        <div class="box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3"><path d="M4 12l5 5L20 6"/></svg></div>
+        <div>
+          <div class="num">NEW 10</div>
+          <p class="title">全作者置顶批量补齐</p>
+          <p class="desc">设置页新增「补齐置顶」：逐位作者拉取首页作品，按抖音置顶标记重写本地置顶；没有 SEC_UID 的作者先用最新作品反查补齐身份。每完成一位作者实时回显进度。</p>
+          <div class="tags"><span class="tag ok">已实现</span><span class="tag wait">抖音触发滑块验证，需人工过一次</span><span class="tag info">存量已覆盖 56 / 102 位作者</span></div>
+          <div class="ev">author:syncPins · pins:progress</div>
+        </div>
+        <div class="state wait">VERIFY</div>
+      </div>
+
     </div>
   </section>
 
@@ -409,9 +433,9 @@
     <div class="sec-head"><h3>四、仍待验证 / 客观限制</h3><span class="count">不粉饰</span></div>
     <div class="risk">
       <div class="card">
-        <div class="k">DEPENDS ON LOGIN</div>
-        <h4>抖音扫码后才能全通</h4>
-        <p>点赞 / 收藏 / 关注、订阅更新、置顶同步依赖登录态。cookie 持久化已做，但需要你扫码一次复验。</p>
+        <div class="k">DEPENDS ON VERIFY</div>
+        <h4>抖音滑块拦住了批量抓取</h4>
+        <p>补齐置顶时需要抖音通过人机验证。窗口已弹出，完成一次滑块后，设置页再点「补齐置顶」即可跑完剩余作者；登录后同样受益。</p>
       </div>
       <div class="card">
         <div class="k">DATA BACKFILL</div>

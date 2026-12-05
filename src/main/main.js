@@ -300,10 +300,17 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle('dy:sync', (e) => { syncAll(e.sender); return true; });
   ipcMain.handle('dy:syncStop', () => { syncStop = true; return true; });
+  let pinsStop = false;
   ipcMain.handle('author:syncPins', async (e) => {
-    const r = await lib.syncPins(dy, (p) => { try { e.sender.send('pins:progress', p); } catch { } });
+    pinsStop = false;
+    const r = await lib.syncPins(dy, {
+      delay: 5000,
+      onProgress: (p) => { try { e.sender.send('pins:progress', p); } catch { } },
+      shouldStop: () => pinsStop,
+    });
     return r;
   });
+  ipcMain.handle('author:pinsStop', () => { pinsStop = true; return true; });
   ipcMain.handle('dy:showWindow', async () => {
     try {
       await dy.ensure();

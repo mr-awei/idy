@@ -30,6 +30,7 @@ contextBridge.exposeInMainWorld('idy', {
   dyStatus: () => ipcRenderer.invoke('dy:status'),
   dySync: () => ipcRenderer.invoke('dy:sync'),
   dySyncPins: () => ipcRenderer.invoke('author:syncPins'),
+  dyPinsStop: () => ipcRenderer.invoke('author:pinsStop'),
   dyShowWindow: () => ipcRenderer.invoke('dy:showWindow'),
   onPinsProgress: (cb) => ipcRenderer.on('pins:progress', (_e, p) => cb(p)),
   dySyncAuthor: (id) => ipcRenderer.invoke('dy:syncAuthor', id),

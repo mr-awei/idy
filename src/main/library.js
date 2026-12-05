@@ -130,7 +130,8 @@ class Library {
       ['dy_work_count', 'INTEGER DEFAULT 0'], ['dy_like_count', 'INTEGER DEFAULT 0'],
       ['dy_follower_count', 'INTEGER DEFAULT 0'], ['dy_following_count', 'INTEGER DEFAULT 0'],
       ['avatar_url', 'TEXT'], ['last_aweme_id', 'TEXT'], ['dy_synced_at', 'INTEGER'],
-      ['subscribed', 'INTEGER DEFAULT 0'], ['dy_new_count', 'INTEGER DEFAULT 0'], ['pin_work_id', 'TEXT']
+      ['subscribed', 'INTEGER DEFAULT 0'], ['dy_new_count', 'INTEGER DEFAULT 0'], ['pin_work_id', 'TEXT'],
+      ['pin_synced_at', 'INTEGER']
     ]);
     this.ensureColumns('work', [
       ['dy_desc', 'TEXT'], ['dy_likes', 'INTEGER DEFAULT 0'], ['dy_comments', 'INTEGER DEFAULT 0'],
@@ -980,34 +981,90 @@ class Library {
   }
 
   // 只补齐所有作者的置顶标记：每位作者拉第一页作品，按 isTop 重写 dy_top
-  async syncPins(dy, onProgress = () => { }) {
-    const authors = this.db.prepare("SELECT id,name,sec_uid FROM author ORDER BY name").all();
-    let done = 0, ok = 0, tops = 0, failed = 0;
+  // 慢速补齐所有作者置顶：每位作者单独记录失败原因，支持中断续跑
+  async syncPins(dy, { delay = 4000, onProgress = () => { }, shouldStop = () => false, force = false } = {}) {
+    const authors = this.db.prepare("SELECT id,name,sec_uid,pin_synced_at FROM author ORDER BY pin_synced_at IS NOT NULL, name").all();
+    const failures = [];
+    let done = 0, ok = 0, tops = 0, failed = 0, skipped = 0, blockedStreak = 0;
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const withT = (p, ms = 20000) => Promise.race([
+      Promise.resolve(p).catch((e) => ({ __err: e.message })),
+      new Promise((r) => setTimeout(() => r({ __timeout: true }), ms)),
+    ]);
     for (const a of authors) {
+      if (shouldStop()) { failures.push({ name: a.name, reason: '手动停止' }); break; }
+      if (a.pin_synced_at && !force) { skipped++; continue; }
       let sec = a.sec_uid;
+      let reason = '';
       if (!sec) {
-        // 本地作者没有 SEC_UID：取最新作品反查，拿到后写回作者表
         const lw = this.db.prepare("SELECT douyin_id FROM work WHERE author_id=? AND douyin_id<>'' ORDER BY mtime DESC LIMIT 1").get(a.id);
-        if (lw) {
-          const d = await dy.detail(lw.douyin_id).catch(() => null);
-          if (d && d.secUid) {
-            sec = d.secUid;
-            this.db.prepare('UPDATE author SET sec_uid=? WHERE id=?').run(sec, a.id);
+        if (!lw) reason = '本地没有抖音作品 ID，无法定位账号';
+        else {
+          // 最新作品可能已删，逐个往前试 5 条
+          const cands = this.db.prepare("SELECT douyin_id FROM work WHERE author_id=? AND douyin_id<>'' ORDER BY mtime DESC LIMIT 5").all(a.id);
+          for (const c of cands) {
+            const got = await withT(dy.secFromVideo(c.douyin_id), 15000);
+            sec = typeof got === 'string' ? got : '';
+            if (sec) break;
+            await sleep(800);
+          }
+          if (sec) this.db.prepare('UPDATE author SET sec_uid=? WHERE id=?').run(sec, a.id);
+          else reason = '5 条作品页都取不到 SEC_UID（作品可能已删）';
+        }
+        await sleep(delay);
+      }
+      let page = null;
+      if (sec) {
+        const gotPage = await withT(dy.posts(sec, 0), 20000);
+        page = gotPage && !gotPage.__timeout && !gotPage.__err ? gotPage : null;
+        if (gotPage && gotPage.__timeout) reason = '列表请求超时（20 秒）';
+        if (!page || !page.items || !page.items.length) {
+          // 签名接口空响应时用页面内无签名兜底
+          const gotRaw = await withT(dy.postsRaw(sec, 0), 20000);
+          let raw = gotRaw && !gotRaw.__timeout && !gotRaw.__err ? gotRaw : null;
+          if (raw && raw.items && raw.items.length) { page = raw; reason = ''; }
+          else {
+            // 命中验证时先冷却 30 秒再试一次，仍空则记为风控
+            reason = reason || '作品列表为空（疑似触发验证/风控）';
+            await sleep(30000);
+            const got2 = await withT(dy.postsRaw(sec, 0), 20000);
+            raw = got2 && !got2.__timeout && !got2.__err ? got2 : null;
+            if (raw && raw.items && raw.items.length) { page = raw; reason = ''; }
           }
         }
+        if (page && page.error) reason = '作品列表请求失败：' + page.error;
       }
-      const page = sec ? await dy.posts(sec, 0).catch(() => null) : null;
       if (page && page.items && page.items.length) {
         this.db.prepare('UPDATE work SET dy_top=0 WHERE author_id=? AND dy_top=1').run(a.id);
         const upd = this.db.prepare('UPDATE work SET dy_top=1 WHERE author_id=? AND douyin_id=?');
-        for (const w of page.items) if (w.isTop && upd.run(a.id, w.awemeId).changes) tops++;
-        ok++;
-      } else failed++;
+        const updDate = this.db.prepare('UPDATE work SET dy_create_time=? WHERE author_id=? AND douyin_id=? AND dy_create_time=0');
+        let got = 0;
+        for (const w of page.items) {
+          if (w.isTop && upd.run(a.id, w.awemeId).changes) { tops++; got++; }
+          if (w.createTime) updDate.run(w.createTime, a.id, w.awemeId);
+        }
+        ok++; blockedStreak = 0;
+        this.db.prepare('UPDATE author SET pin_synced_at=? WHERE id=?').run(Date.now(), a.id);
+        reason = '';
+        if (got) reason = '';
+      } else {
+        failed++;
+        const apiBlocked = /列表为空|请求失败|风控/.test(reason);
+        blockedStreak = apiBlocked ? blockedStreak + 1 : 0;
+        if (!reason) reason = '未取到作品列表';
+        // 连续 3 位作者都被平台拦截就提前结束，等冷却后再续跑
+        if (blockedStreak >= 3) {
+          failures.push({ name: a.name, reason });
+          onProgress({ done: done + 1, total: authors.length, ok, failed, tops, name: a.name, reason, blocked: true });
+          break;
+        }
+      }
+      if (reason) failures.push({ name: a.name, reason });
       done++;
-      onProgress({ done, total: authors.length, ok, failed, tops, name: a.name });
-      await new Promise((r) => setTimeout(r, 150));
+      onProgress({ done, total: authors.length, ok, failed, tops, name: a.name, reason });
+      await sleep(delay);
     }
-    return { total: authors.length, ok, failed, tops };
+    return { total: authors.length, ok, failed, tops, skipped, failures, stopped: done < authors.length };
   }
 
   // ---------- 合集 / 标签 ----------

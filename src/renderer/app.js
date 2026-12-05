@@ -548,7 +548,7 @@ async function renderSettings() {
       <div class="panel-row"><span class="k">索引</span><span class="v">${s.authors} 作者 / ${fmtCount(s.works)} 视频 / ${fmtCount(s.albums)} 图集 / ${s.mixes} 合集</span><button class="btn sm" id="rebuildBtn">重建索引</button></div>
       <div class="panel-row"><span class="k">作者资料采集</span><span class="v" id="setDyVal">${dy.syncedAt ? '上次采集 ' + new Date(dy.syncedAt).toLocaleString() : '尚未采集'} · 头像/简介/抖音号按需补齐，作者姓名保持本地名不变</span><button class="btn sm" id="dySyncAll">采集/更新</button><button class="btn sm ghost hidden" id="dyStop" style="margin-left:6px">停止</button></div>
       <div class="panel-row"><span class="k">图集背景音乐</span><span class="v" id="musicVal">--</span><button class="btn sm" id="musicBtn">采集音乐</button></div>
-      <div class="panel-row"><span class="k">作者置顶补齐</span><span class="v" id="pinsVal">逐位作者拉取首页作品，识别抖音置顶</span><button class="btn sm" id="pinsBtn">补齐置顶</button></div>
+      <div class="panel-row"><span class="k">作者置顶补齐</span><span class="v" id="pinsVal">慢速逐位作者拉取，失败会给出原因</span><button class="btn sm" id="pinsBtn">补齐置顶</button><button class="btn sm ghost hidden" id="pinsStop" style="margin-left:6px">停止</button></div>
       <div class="panel-row"><span class="k">账号与安全</span><span class="v">${dy.loggedIn ? '抖音已登录（可拉取我的点赞/收藏/关注）' : '未登录'}</span><button class="btn sm ghost" id="setLogin">${dy.loggedIn ? '退出登录' : '登录抖音'}</button></div>
       <div class="panel-row"><span class="k">自动重扫</span><span class="v" id="autoVal">--</span><button class="btn sm ghost" id="autoBtn">切换</button></div>
       <div class="panel-row"><span class="k">缩略图预热</span><span class="v" id="thumbVal">未运行</span><button class="btn sm" id="thumbBtn">开始预热</button></div>
@@ -620,18 +620,22 @@ async function renderSettings() {
   $('#pinsBtn').onclick = async () => {
     const btn = $('#pinsBtn');
     btn.disabled = true; btn.textContent = '补齐中…';
-    $('#pinsVal').textContent = '准备中…';
+    $('#pinsStop').classList.remove('hidden');
+    $('#pinsVal').textContent = '准备中…（每位作者间隔 5 秒，已完成的自动跳过）';
     window.idy.onPinsProgress((p) => {
-      $('#pinsVal').textContent = `${p.done}/${p.total} · ${p.name || ''} · 已补 ${p.tops} 条置顶${p.failed ? ' · 失败 ' + p.failed : ''}`;
+      $('#pinsVal').textContent = `${p.done}/${p.total} · ${p.name || ''}${p.reason ? ' · ' + p.reason : ''} · 已补 ${p.tops} 条置顶${p.failed ? ' · 失败 ' + p.failed : ''}`;
     });
     const r = await window.idy.dySyncPins().catch((e) => ({ error: e.message }));
     btn.disabled = false; btn.textContent = '补齐置顶';
+    $('#pinsStop').classList.add('hidden');
     if (!r || r.error) return toast('补齐失败：' + ((r && r.error) || ''));
-    $('#pinsVal').textContent = `完成：${r.ok}/${r.total} 位作者，补齐 ${r.tops} 条置顶${r.failed ? '，失败 ' + r.failed : ''}`;
-    toast('作者置顶已补齐');
+    const fails = (r.failures || []).slice(0, 4).map((f) => f.name + '：' + f.reason).join('；');
+    $('#pinsVal').textContent = `完成 ${r.ok}/${r.total} 位作者，共 ${r.tops} 条置顶${r.failed ? `；失败 ${r.failed} 位` : ''}${fails ? '。原因：' + fails : ''}`;
+    toast(r.failed ? `有 ${r.failed} 位作者失败，详情见设置页` : '作者置顶已补齐');
     STATE = await window.idy.state();
     renderRoute();
   };
+  $('#pinsStop').onclick = async () => { await window.idy.dyPinsStop(); toast('已请求停止，当前作者处理完即停'); };
   $('#rebuildBtn').onclick = async () => {    if (!confirm('重建索引会重新扫描素材目录，期间可继续浏览。继续？')) return;
     await window.idy.scan();
     toast('已开始重建索引');

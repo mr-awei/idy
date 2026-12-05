@@ -170,6 +170,53 @@ class Douyin {
     return { loggedIn: has, cookies: cookies.length };
   }
 
+  // 无签名的兜底抓取：直接在抖音页面里 fetch，只回传精简字段，避开签名参数导致的空响应
+  async postsRaw(secUid, cursor = 0, count = 18) {
+    try {
+      const out = await this.evaluate(`(async () => {
+        const u = '/aweme/v1/web/aweme/post/?sec_user_id=' + encodeURIComponent(${JSON.stringify(secUid)}) +
+          '&max_cursor=' + ${Number(cursor)} + '&count=' + ${Number(count)} + '&aid=6383';
+        const r = await fetch(u, { credentials: 'include', headers: { referer: location.href } });
+        const t = await r.text();
+        if (!t || t[0] !== '{') return { items: [], hasMore: false, bad: r.status };
+        const j = JSON.parse(t);
+        const items = (j.aweme_list || []).map((a) => ({
+          awemeId: a.aweme_id, desc: a.desc || '', isTop: a.is_top === 1 || a.is_top === true,
+          createTime: (a.create_time || 0) * 1000,
+          likes: a.statistics && a.statistics.digg_count || 0,
+          comments: a.statistics && a.statistics.comment_count || 0,
+          collects: a.statistics && a.statistics.collect_count || 0,
+          shares: a.statistics && a.statistics.share_count || 0,
+          plays: a.statistics && a.statistics.play_count || 0,
+          coverUrl: a.video && a.video.cover && a.video.cover.url_list && a.video.cover.url_list[0] || '',
+          durationMs: a.video && a.video.duration || 0,
+          isAlbum: !!(a.images && a.images.length),
+          imageCount: a.images ? a.images.length : 0,
+          secUid: a.author && a.author.sec_uid || '',
+          musicUrl: a.music && a.music.play_url && a.music.play_url.url_list && a.music.play_url.url_list[0] || ''
+        }));
+        return { items, hasMore: !!j.has_more, cursor: j.max_cursor || 0 };
+      })()`);
+      if (!out || !out.items) return null;
+      return { items: out.items, hasMore: out.hasMore, cursor: out.cursor };
+    } catch { return null; }
+  }
+
+  // 从作品页 SSR 里提取作者 SEC_UID（详情 API 需要签名，页面 HTML 不需要）
+  async secFromVideo(awemeId) {
+    try {
+      const sec = await this.evaluate(`(async () => {
+        const r = await fetch('/video/' + encodeURIComponent(${JSON.stringify(String(awemeId))}), { credentials: 'include' });
+        const t = await r.text();
+        let m = t.match(/secUid%22%3A%22(MS4wLjABAAAA[^%]+)%22/);
+        if (m) return decodeURIComponent(m[1]);
+        m = t.match(/\\\\"secUid\\\\":\\\\"(MS4wLjABAAAA[^\\\\]+)\\\\"/);
+        return m ? m[1] : '';
+      })()`);
+      return sec || '';
+    } catch { return ''; }
+  }
+
   commentList(awemeId, cursor = 0, count = 20) {
     return this.enqueue(() => this.api('/aweme/v1/web/comment/list/', { aweme_id: awemeId, item_id: awemeId, cursor, count }))
       .then((r) => (r ? {
