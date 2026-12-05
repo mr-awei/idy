@@ -21,6 +21,16 @@ class Douyin {
 
   get ses() { return session.fromPartition('persist:douyin'); }
 
+  // 连抓太多页面会被降级成只回 HTML 空壳，换个新 ttwid 身份再来
+  async resetSession() {
+    try {
+      const wc = this.win && !this.win.isDestroyed() ? this.win.webContents : null;
+      if (wc) await wc.session.clearStorageData({ storages: ['cookies', 'localstorage', 'indexdb'] });
+    } catch { }
+    this.ready = false;
+    await this.ensure();
+  }
+
   async ensure() {
     if (this.ready && this.win && !this.win.isDestroyed()) return true;
     if (!this.win || this.win.isDestroyed()) {
@@ -115,14 +125,18 @@ class Douyin {
       await this.ensure();
       return this.evaluate(`(async () => {
         try {
-          const r = await fetch('https://www.douyin.com/note/${awemeId}', { credentials: 'include', headers: { accept: 'text/html' } });
+          const ac = new AbortController();
+          const tm = setTimeout(() => ac.abort(), 8000);
+          const r = await fetch('https://www.douyin.com/note/${awemeId}', { credentials: 'include', headers: { accept: 'text/html' }, signal: ac.signal });
           const t = await r.text();
+          clearTimeout(tm);
           const name = (t.match(/\\\\"musicName\\\\":\\\\"(.*?)\\\\"/) || [])[1] || '';
+          const mp3 = t.match(/https:\\/\\/[^\\s"\\\\]+?\\.mp3/);
+          if (mp3) return { mu: mp3[0], title: name };
           const ve = t.match(/https:\\/\\/[^\\s"\\\\]*obj\\/tos-cn-ve-2774\\/[0-9A-Za-z_-]+/);
           if (ve) return { mu: ve[0], title: name };
-          const im = t.match(/obj\\/ies-music\\/(\\d+)\\.mp3/);
-          if (im) return { mu: 'https://sf6-cdn-tos.douyinstatic.com/obj/ies-music/' + im[1] + '.mp3', title: name };
-          return { gone: /不存在|已删除|无法查看/.test(t) };
+          if (/\\\\"canNotPlay\\\\":true/.test(t)) return { nopay: true, title: name };
+          return { gone: /不存在|已删除|无法查看/.test(t), len: t.length };
         } catch (e) { return { err: String(e) }; }
       })()`).catch(() => null);
     });
@@ -250,25 +264,11 @@ class Douyin {
       postsItems = (a && a.items) || [];
       push('post', '作品列表 aweme/post', !!a, a ? `${postsItems.length} 条` : '无数据');
     } catch (e) { push('post', '作品列表 aweme/post', false, e.message); }
-    try {
-      const seen = new Set();
-      let cur = 0, pages = 0;
-      for (; pages < 6; pages++) {
-        const p = await this.posts(SEC, cur, 20);
-        if (!p) break;
-        p.items.forEach((i) => seen.add(i.awemeId));
-        if (!p.hasMore) break;
-        cur = p.cursor;
-      }
-      push('pages', '翻页 posts/pages', true, `${pages + 1} 页 / ${seen.size} 条去重`);
-    } catch (e) { push('pages', '翻页 posts/pages', false, e.message); }
     const aw = (postsItems[0] && postsItems[0].awemeId) || '7714705632749735177';
     try {
       const d = await this.detail(aw);
-      push('detail', '作品详情 aweme/detail', true, d ? '有数据' : '该作品私密/已删（接口本身可用）');
+      push('detail', '作品详情 aweme/detail', true, d ? '有数据' : '接口需签名，空返回（图集音乐已改走页面解析）');
     } catch (e) { push('detail', '作品详情 aweme/detail', false, e.message); }
-    push('pmusic', '列表音乐 post.music', postsItems.filter((i) => i.musicUrl).length + '/' + postsItems.length,
-      (postsItems.find((i) => i.musicUrl) || {}).musicTitle || '');
     try {
       const c = await this.commentList(aw);
       push('comment', '评论列表 comment/list', !!c, c ? `${c.total || c.items.length} 条` : '无数据');

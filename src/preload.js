@@ -37,7 +37,7 @@ contextBridge.exposeInMainWorld('idy', {
   albumMusic: (id) => ipcRenderer.invoke('music:get', id),
   musicStats: () => ipcRenderer.invoke('music:stats'),
   musicCollect: () => ipcRenderer.invoke('music:collect'),
-  onMusicProgress: (cb) => ipcRenderer.on('music:progress', (_e, p) => cb(p)),
+  onMusicProgress: (cb) => { ipcRenderer.removeAllListeners('music:progress'); ipcRenderer.on('music:progress', (_e, p) => cb(p)); },
   miniOpen: (id) => ipcRenderer.invoke('mini:open', id),
   onMiniExpand: (cb) => ipcRenderer.on('mini:expand', (_e, id) => cb(id)),
   onScan: (cb) => ipcRenderer.on('scan:progress', (_e, p) => cb(p)),

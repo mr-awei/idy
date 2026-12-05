@@ -251,7 +251,9 @@ app.whenReady().then(async () => {
   ipcMain.handle('music:stats', () => ({
     album: lib.db.prepare("SELECT count(*) n FROM work WHERE kind='album'").get().n,
     withId: lib.db.prepare("SELECT count(*) n FROM work WHERE kind='album' AND length(douyin_id)>0").get().n,
-    ok: lib.db.prepare('SELECT count(*) n FROM work WHERE music_path IS NOT NULL').get().n
+    ok: lib.db.prepare('SELECT count(*) n FROM work WHERE music_path IS NOT NULL').get().n,
+    nopay: lib.db.prepare("SELECT count(*) n FROM work WHERE music_state='nopay'").get().n,
+    gone: lib.db.prepare("SELECT count(*) n FROM work WHERE music_state='gone'").get().n
   }));
   ipcMain.handle('music:collect', async (e) => {
     if (musicCollecting) return { running: true };

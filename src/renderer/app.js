@@ -354,7 +354,7 @@ async function renderSettings() {
   const showMusicStats = async () => {
     const st = await window.idy.musicStats().catch(() => null);
     if (!st) return;
-    $('#musicVal').textContent = `${st.ok} / ${st.withId} 个图集已有音乐（共 ${st.album} 个图集，${st.album - st.withId} 个无抖音 ID）`;
+    $('#musicVal').textContent = `${st.ok} / ${st.withId} 个图集已有音乐（${st.nopay} 个原声版权受限、${st.gone} 个已删，${st.album - st.withId} 个无抖音 ID）`;
   };
   showMusicStats();
   $('#musicBtn').onclick = async () => {
@@ -465,7 +465,22 @@ function bumpStage(dir) {
 
 /* 图集背景音乐 */
 let bgmOn = true;
+let albumTimer = 0;
+function stopAlbumAuto() {
+  if (albumTimer) { clearInterval(albumTimer); albumTimer = 0; }
+}
+function startAlbumAuto() {
+  stopAlbumAuto();
+  albumTimer = setInterval(() => {
+    const imgs = (playerWork && playerWork.images) || [];
+    if (playerWork && playerWork.kind === 'album' && imgs.length > 1) {
+      albumIndex = (albumIndex + 1) % imgs.length;
+      showAlbumImage();
+    }
+  }, 4000);
+}
 function stopBgm() {
+  stopAlbumAuto();
   const a = $('#bgm');
   if (!a) return;
   a.pause();
@@ -535,6 +550,7 @@ function openPlayer(w, keepPos = false, refetched = false) {
     $('#albumImg').classList.remove('hidden');
     showAlbumImage();
     playAlbumBgm(w);
+    startAlbumAuto();
   } else {
     $('#vid').src = w.media;
     $('#vid').currentTime = 0;
@@ -756,8 +772,8 @@ $('#miniBtn').onclick = () => {
   toast('已切换到小窗播放');
 };
 window.idy.onMiniExpand((id) => { window.idy.work(id).then((w) => w && openPlayer(w)); });
-$('#prevBtn').onclick = () => { if (playerWork && playerWork.images && playerWork.images.length) { albumIndex = (albumIndex - 1 + playerWork.images.length) % playerWork.images.length; showAlbumImage(); } };
-$('#nextBtn').onclick = () => { if (playerWork && playerWork.images && playerWork.images.length) { albumIndex = (albumIndex + 1) % playerWork.images.length; showAlbumImage(); } };
+$('#prevBtn').onclick = () => { if (playerWork && playerWork.images && playerWork.images.length) { albumIndex = (albumIndex - 1 + playerWork.images.length) % playerWork.images.length; showAlbumImage(); startAlbumAuto(); } };
+$('#nextBtn').onclick = () => { if (playerWork && playerWork.images && playerWork.images.length) { albumIndex = (albumIndex + 1) % playerWork.images.length; showAlbumImage(); startAlbumAuto(); } };
 
 document.addEventListener('keydown', (e) => {
   if (!playerWork) return;

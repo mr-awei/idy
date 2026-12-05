@@ -576,7 +576,10 @@ class Library {
     const net = electronNet();
     if (!net) return false;
     try {
-      const res = await net.fetch(url, { headers: { 'User-Agent': UA, Referer: 'https://www.douyin.com/' } });
+      const res = await net.fetch(url, {
+        headers: { 'User-Agent': UA, Referer: 'https://www.douyin.com/' },
+        signal: AbortSignal.timeout(20000)
+      });
       if (!res.ok) return false;
       const buf = Buffer.from(await res.arrayBuffer());
       if (!buf.length) return false;
@@ -585,9 +588,16 @@ class Library {
     } catch { return false; }
   }
 
+  // 没写进库的图集，抖音 id 就在文件夹名里（"图集<awemeId>"）
+  dyIdOf(row) {
+    if (row.douyin_id) return row.douyin_id;
+    const m = String(path.basename(path.dirname(row.abs_path))).match(/\d{15,}/);
+    return m ? m[0] : '';
+  }
+
   musicFile(row) {
     const dir = path.dirname(row.abs_path);
-    return path.join(dir, 'bgm_' + (row.douyin_id || row.id) + '.mp3');
+    return path.join(dir, 'bgm_' + (this.dyIdOf(row) || row.id) + '.mp3');
   }
 
   // 图集背景音乐：从图文页 SSR 里取 mp3，存到图集目录里，之后离线也能响
@@ -597,10 +607,11 @@ class Library {
     if (row.music_path && fs.existsSync(row.music_path)) {
       return { file: row.music_path, title: row.music_title || '', author: row.music_author || '', durationMs: row.music_duration_ms || 0 };
     }
+    if (!row.douyin_id) { row.douyin_id = this.dyIdOf(row); if (row.douyin_id) this.db.prepare('UPDATE work SET douyin_id=? WHERE id=?').run(row.douyin_id, row.id); }
     if (!row.douyin_id) return null;
     const res = await require('./douyin').default.noteMusic(row.douyin_id).catch(() => null);
     if (!res || !res.mu) {
-      this.markMusic(row.id, res && res.gone ? 'gone' : 'fail');
+      this.markMusic(row.id, res && res.gone ? 'gone' : res && res.nopay ? 'nopay' : 'fail');
       return null;
     }
     const out = this.musicFile(row);
@@ -609,18 +620,6 @@ class Library {
       music_at=?, music_state='ok' WHERE id=?`)
       .run(out, res.title || '', '', 0, Date.now(), row.id);
     return { file: out, title: res.title || '', author: '', durationMs: 0 };
-  }
-
-  copyMusicInto(row, srcFile, info) {
-    const out = this.musicFile(row);
-    if (!isInside(SOURCE_ROOT, out)) return null;
-    try {
-      if (!fs.existsSync(out)) fs.copyFileSync(srcFile, out);
-    } catch { return null; }
-    this.db.prepare(`UPDATE work SET music_path=?, music_title=?, music_author=?, music_duration_ms=?,
-      music_at=?, music_state='ok' WHERE id=?`)
-      .run(out, info.title || '', info.author || '', info.durationMs || 0, Date.now(), row.id);
-    return out;
   }
 
   markMusic(rowId, state) {
@@ -632,16 +631,29 @@ class Library {
   async collectAlbumMusic(onProgress) {
     const dy = require('./douyin').default;
     const rows = this.db.prepare(`SELECT id, abs_path, douyin_id FROM work
-      WHERE kind='album' AND length(douyin_id)>0 AND music_state IS NULL`).all();
+      WHERE kind='album' AND (music_state IS NULL OR music_state='fail')`).all();
     const total = rows.length;
-    let done = 0, ok = 0, fail = 0;
+    let done = 0, ok = 0, fail = 0, shells = 0;
     for (const r of rows) {
+      if (!r.douyin_id) {
+        r.douyin_id = this.dyIdOf(r);
+        if (r.douyin_id) this.db.prepare('UPDATE work SET douyin_id=? WHERE id=?').run(r.douyin_id, r.id);
+      }
+      if (!r.douyin_id) { this.markMusic(r.id, 'noid'); continue; }
       done++;
-      const res = await dy.noteMusic(r.douyin_id).catch(() => null);
+      const res = await Promise.race([
+        dy.noteMusic(r.douyin_id).catch(() => null),
+        new Promise((resolve) => setTimeout(() => resolve({ timeout: true }), 25000))
+      ]);
       if (!res || !res.mu) {
-        this.markMusic(r.id, res && res.gone ? 'gone' : 'fail');
+        this.markMusic(r.id, res && res.gone ? 'gone' : res && res.nopay ? 'nopay' : 'fail');
         fail++;
+        // 返回的只是几百 KB 的页面空壳，说明被限速了，歇一会儿再重建页面
+        if (res && res.len && res.len < 300000) {
+          if (++shells >= 3) { shells = 0; await dy.resetSession().catch(() => { }); }
+        }
       } else {
+        shells = 0;
         const out = this.musicFile(r);
         if (isInside(SOURCE_ROOT, out) && await this.download(res.mu, out)) {
           this.db.prepare(`UPDATE work SET music_path=?, music_title=?, music_duration_ms=?, music_at=?,
