@@ -398,9 +398,10 @@
         <div>
           <div class="num">NEW 10</div>
           <p class="title">全作者置顶批量补齐</p>
-          <p class="desc">设置页新增「补齐置顶」：逐位作者拉取首页作品，按抖音置顶标记重写本地置顶；没有 SEC_UID 的作者先用最新作品反查补齐身份。每完成一位作者实时回显进度。</p>
-          <div class="tags"><span class="tag ok">已实现</span><span class="tag wait">抖音人机验证拦截，需人工过一次滑块</span><span class="tag info">已写入 47/102 位作者 · 132 条置顶</span></div>
-          <div class="ev">author:syncPins · pins:progress</div>
+          <p class="desc">设置页新增「补齐置顶」：逐位作者拉取首页作品，按抖音置顶标记重写本地置顶；没有 SEC_UID 的作者先用最新作品反查补齐身份。每位作者间隔 8 秒、单请求 20 秒超时，进度实时回显，失败的作者不标记、下次只重试剩下的。抖音作品详情接口被风控时不再反复重试，直接记原因并快速跳过。</p>
+          <div class="tags"><span class="tag ok">已实现</span><span class="tag info">已写入 66/102 位作者 · 153 条置顶</span><span class="tag wait">剩 36 位缺 SEC_UID：详情接口被风控空返回，搜索页 502</span></div>
+          <div class="ev">author:syncPins · pins:progress · data/pins-log.json</div>
+          <div class="ev">备用方案：作者页「粘主页链接补置顶」单人补；设置页「批量粘链接」一次粘多行主页链接，按抖音昵称自动认领</div>
         </div>
         <div class="state wait">VERIFY</div>
       </div>
