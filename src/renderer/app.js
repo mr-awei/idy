@@ -620,8 +620,10 @@ async function renderStats() {
         <div class="cell"><b>${Math.round((s.totalMs || 0) / 60000)}</b><span>累计分钟</span></div>
         <div class="cell"><b>${days.length}</b><span>最近天数</span></div>
       </div>
-      <div class="panel"><div class="panel-row"><span class="k">近 14 天观看数</span></div>
-        <div class="days">${days.map((d) => `<div class="d" title="${new Date(d.day).toLocaleDateString()} · ${d.n} 条"><i style="height:${Math.round(d.n / maxN * 100)}%"></i></div>`).join('') || '<div class="muted">暂无记录</div>'}</div>
+      <div class="panel"><div class="panel-row"><span class="k">按天观看</span><span class="v">${days.length ? '最近 ' + days.length + ' 天有记录' : ''}</span></div>
+        <div class="bars" style="padding:0 18px 14px">
+          ${days.slice(-10).map((d) => `<div class="bar-row"><span>${new Date(d.day).toLocaleDateString()}</span><div class="bar-track"><div class="bar-fill" style="width:${Math.round(d.n / maxN * 100)}%"></div></div><span>${d.n} 条</span></div>`).join('') || '<div class="muted">暂无记录</div>'}
+        </div>
       </div>
       <div class="panel"><div class="panel-row"><span class="k">类型分布</span></div><div class="bars" style="padding:0 18px 14px">
         ${['video', 'album'].map((k) => `<div class="bar-row"><span>${k === 'video' ? '视频' : '图集'}</span><div class="bar-track"><div class="bar-fill" style="width:${Math.round((kinds[k] || 0) / kN * 100)}%"></div></div><span>${kinds[k] || 0}</span></div>`).join('')}
