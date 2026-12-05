@@ -11,6 +11,14 @@ let playerWork = null;
 let playerQueue = [];
 let albumIndex = 0;
 let saveAt = 0;
+let autoScan = false;
+
+const DENSITY_KEY = 'idy-density';
+function density() { return localStorage.getItem(DENSITY_KEY) || 'std'; }
+function setDensity(v) { localStorage.setItem(DENSITY_KEY, v); }
+function setDensityUI() {
+  $$('[data-density]').forEach((b) => b.classList.toggle('on', b.dataset.density === density()));
+}
 
 function fmtCount(n) {
   n = Number(n || 0);
@@ -122,7 +130,11 @@ class VirtualFeed {
     const vgrid = $('#vgrid');
     if (!vspace || !vgrid) return;
     const width = vspace.clientWidth || 900;
-    this.cols = width >= 1500 ? 5 : width >= 1180 ? 4 : width >= 900 ? 3 : 2;
+    let cols = width >= 1500 ? 5 : width >= 1180 ? 4 : width >= 900 ? 3 : 2;
+    const d = density();
+    if (d === 'dense') cols += 1;
+    if (d === 'loose') cols = Math.max(2, cols - 1);
+    this.cols = cols;
     const gap = 16;
     this.cellW = (width - gap * (this.cols - 1)) / this.cols;
     this.coverH = this.cellW * 4 / 3;
@@ -164,7 +176,9 @@ function feedPage(mode) {
   const title = mode === 'featured' ? '精选' : '推荐';
   const sub = mode === 'featured' ? '每位作者取最新 4 条，每次进入重新洗牌' : '每次进入重新洗牌 · 没看过的优先 · 看完的降权';
   return `<div class="feed-head"><div class="feed-title"><h2>${title}</h2><div class="desc">${sub}</div>
-    <div class="right-tools"><span class="muted" id="feedCount"></span><button class="btn sm" id="feedRefresh" title="换一批">↻ 刷新</button></div></div>
+    <div class="right-tools"><span class="muted" id="feedCount"></span>
+      <div class="seg"><button data-density="dense">密</button><button data-density="std">标准</button><button data-density="loose">疏</button></div>
+      <button class="btn sm" id="feedRefresh" title="换一批">↻ 刷新</button></div></div>
     <div class="chips"><div class="chip active" data-kind="">全部</div><div class="chip" data-kind="video">视频</div><div class="chip" data-kind="album">图集</div></div></div>
     <div class="vwrap"><div class="vspace" id="vspace"><div class="vgrid" id="vgrid"></div></div></div>`;
 }
@@ -182,6 +196,12 @@ function startFeed(mode) {
   });
   const rf = $('#feedRefresh');
   if (rf) rf.onclick = () => build();
+  $$('[data-density]').forEach((b) => b.onclick = () => {
+    setDensity(b.dataset.density); setDensityUI();
+    if (feed) feed.layout();
+  });
+  setDensityUI();
+  build();
   const c = $('#feedCount');
   if (c) c.textContent = `${fmtCount(STATE.stats.works || 0)} 条本地作品`;
 }
@@ -189,6 +209,15 @@ function startFeed(mode) {
 async function renderHome(mode) {
   $('#page').innerHTML = feedPage(mode);
   startFeed(mode);
+  if (mode !== 'featured') {
+    const ups = await window.idy.subUpdates().catch(() => []);
+    if (ups.length) {
+      const bar = document.createElement('div');
+      bar.innerHTML = `<div class="sub-bar"><b>${ups.length} 位关注作者有新作品</b><span>${ups.slice(0, 4).map((u) => esc(u.name) + ' +' + u.dy_new_count).join(' · ')}</span><button class="btn sm" id="subGo">去看</button></div>`;
+      $('.feed-head').prepend(bar.firstChild);
+      $('#subGo').onclick = () => { window.idy.clearUpdates().catch(() => {}); location.hash = '#/authors'; };
+    }
+  }
 }
 
 async function renderAuthors() {
@@ -221,13 +250,19 @@ async function renderAuthor(id) {
             <span><b>${fmtCount(a.dyFollowingCount || a.followingCount)}</b> 关注</span>
             <span class="muted">本地 ${fmtCount(a.workCount)} 条</span>
           </div>
-        </div><button class="btn sm ghost" id="dySyncOne">${a.syncedAt ? '刷新抖音数据' : '同步抖音数据'}</button></div>
+        </div><button class="btn sm ghost" id="dySyncOne">${a.syncedAt ? '刷新抖音数据' : '同步抖音数据'}</button>
+        <button class="btn sm ${a.subscribed ? '' : 'ghost'}" id="subBtn" style="margin-left:8px">${a.subscribed ? '已订阅更新' : '订阅更新'}</button></div>
       ${a.signature ? `<div class="muted" style="margin-top:10px;font-size:12px;white-space:pre-line">${esc(a.signature)}</div>` : ''}
       ${a.syncedAt ? `<div class="muted" style="margin-top:6px;font-size:11px">抖音数据同步于 ${new Date(a.syncedAt).toLocaleString()}</div>` : ''}
     </div>
     <div class="author-tabs"><div class="t on" data-atab="works">本地作品 ${a.workCount}</div><div class="t" data-atab="mixes">合集 ${a.mixes.length}</div></div>
     <div id="authorBody"></div>`;
 
+  $('#subBtn').onclick = async () => {
+    const v = await window.idy.subAuthor(a.id);
+    toast(v ? '已订阅，首页会提示该作者新作品' : '已取消订阅');
+    renderAuthor(id);
+  };
   $('#dySyncOne').onclick = async () => {
     const btn = $('#dySyncOne');
     btn.textContent = '同步中…'; btn.disabled = true;
@@ -269,9 +304,11 @@ async function renderSearch(query, tab = 'all') {
     <div class="search-head">“${esc(query)}” · 找到 ${res.total} 条作品${res.authors.length ? `、${res.authors.length} 位作者` : ''}${res.error ? ' · ' + esc(res.error) : ''}</div>
     <div class="search-tabs">${[['all', '综合'], ['video', '视频'], ['album', '图集'], ['author', '作者']].map(([k, v]) => `<div class="t ${tab === k ? 'on' : ''}" data-stab="${k}">${v}</div>`).join('')}</div>
     ${tab === 'author' || tab === 'all' ? `<div class="author-list">${res.authors.map((a) => `<div class="author-row-card" data-author="${a.id}">${avatarHTML(a.name, '', a.id)}<div><div style="font-weight:600">${esc(a.name)}</div><div class="muted" style="font-size:11px">${a.workCount} 作品</div></div></div>`).join('')}</div>` : ''}
+    ${(res.collections || []).length && tab === 'all' ? `<div class="tag-row" style="margin:8px 0">${res.collections.map((c) => `<span class="tag-pill" data-col="${c.id}">⊞ ${esc(c.name)} ${c.count}</span>`).join('')}</div>` : ''}
     ${tab !== 'author' ? (works.length ? `<div class="grid">${works.map(cardHTML).join('')}</div>` : `<div class="empty"><div class="big">⌕</div>没有匹配的作品</div>`) : ''}
   </div>`;
   $$('[data-stab]', page).forEach((t) => t.onclick = () => renderSearch(query, t.dataset.stab));
+  $$('[data-col]', page).forEach((t) => t.onclick = () => location.hash = '#/col/' + t.dataset.col);
 }
 
 async function renderMe() {
@@ -401,9 +438,14 @@ async function renderSettings() {
       <div class="panel-row"><span class="k">素材体积</span><span class="v">${fmtBytes((s.bytes || 0))}</span></div>
       <div class="panel-row"><span class="k">数据库</span><span class="v">${esc(s.dbPath || '')}</span></div>
       <div class="panel-row"><span class="k">索引</span><span class="v">${s.authors} 作者 / ${fmtCount(s.works)} 视频 / ${fmtCount(s.albums)} 图集 / ${s.mixes} 合集</span><button class="btn sm" id="rebuildBtn">重建索引</button></div>
-      <div class="panel-row"><span class="k">作者资料采集</span><span class="v" id="setDyVal">${dy.syncedAt ? '上次采集 ' + new Date(dy.syncedAt).toLocaleString() : '尚未采集'} · 头像/简介/抖音号按需补齐，作者姓名保持本地名不变</span><button class="btn sm" id="dySyncAll">采集/更新</button></div>
+      <div class="panel-row"><span class="k">作者资料采集</span><span class="v" id="setDyVal">${dy.syncedAt ? '上次采集 ' + new Date(dy.syncedAt).toLocaleString() : '尚未采集'} · 头像/简介/抖音号按需补齐，作者姓名保持本地名不变</span><button class="btn sm" id="dySyncAll">采集/更新</button><button class="btn sm ghost hidden" id="dyStop" style="margin-left:6px">停止</button></div>
       <div class="panel-row"><span class="k">图集背景音乐</span><span class="v" id="musicVal">--</span><button class="btn sm" id="musicBtn">采集音乐</button></div>
       <div class="panel-row"><span class="k">账号与安全</span><span class="v">${dy.loggedIn ? '抖音已登录（可拉取我的点赞/收藏/关注）' : '未登录'}</span><button class="btn sm ghost" id="setLogin">${dy.loggedIn ? '退出登录' : '登录抖音'}</button></div>
+      <div class="panel-row"><span class="k">自动重扫</span><span class="v" id="autoVal">--</span><button class="btn sm ghost" id="autoBtn">切换</button></div>
+      <div class="panel-row"><span class="k">缩略图预热</span><span class="v" id="thumbVal">未运行</span><button class="btn sm" id="thumbBtn">开始预热</button></div>
+      <div class="panel-row"><span class="k">导出 CSV</span><span class="v">作品 / 作者 / 观看记录</span><button class="btn sm ghost" data-csv="works">作品</button><button class="btn sm ghost" data-csv="authors">作者</button><button class="btn sm ghost" data-csv="watch">观看</button></div>
+      <div class="panel-row"><span class="k">运行错误</span><span class="v" id="errVal">--</span><button class="btn sm ghost" id="errBtn">刷新</button></div>
+      <div id="errList" style="padding:0 18px 12px"></div>
     </div>
     <div class="panel"><div class="panel-row"><span class="k">播放内核</span><span class="v">Chromium 原生 video（临时）；libmpv 将在 M0 接入</span></div>
     <div class="panel-row"><span class="k">版本</span><span class="v">0.1.0-dev · schema v1</span></div></div>
@@ -441,8 +483,14 @@ async function renderSettings() {
   $('#dySyncAll').onclick = async () => {
     $('#dySyncAll').disabled = true;
     $('#dySyncAll').textContent = '同步中…';
+    $('#dyStop').classList.remove('hidden');
     await window.idy.dySync();
     toast('已开始同步抖音数据，可在后台运行');
+  };
+  $('#dyStop').onclick = async () => {
+    await window.idy.dySyncStop();
+    $('#dyStop').classList.add('hidden');
+    toast('已请求停止，处理完当前作者即停');
   };
   const showMusicStats = async () => {
     const st = await window.idy.musicStats().catch(() => null);
@@ -464,6 +512,35 @@ async function renderSettings() {
     await window.idy.scan();
     toast('已开始重建索引');
   };
+  const showAuto = async () => {
+    const r = await window.idy.autoScan().catch(() => null);
+    autoScan = !!(r && r.on);
+    $('#autoVal').textContent = autoScan ? '每 30 分钟自动扫一次新文件' : '关闭';
+  };
+  showAuto();
+  $('#autoBtn').onclick = async () => {
+    autoScan = await window.idy.setAutoScan(!autoScan);
+    await showAuto();
+    toast(autoScan ? '已开启自动重扫' : '已关闭自动重扫');
+  };
+  $('#thumbBtn').onclick = async () => {
+    $('#thumbVal').textContent = '预热中…';
+    window.idy.onThumbs((p) => { $('#thumbVal').textContent = `${p.done} / ${p.total}`; });
+    await window.idy.prewarmThumbs().catch(() => null);
+  };
+  $$('[data-csv]').forEach((b) => b.onclick = async () => {
+    const r = await window.idy.exportCsv(b.dataset.csv);
+    toast(!r ? '已取消导出' : '已导出 ' + r.n + ' 条：' + r.path);
+  });
+  const showErrs = async () => {
+    const e = await window.idy.errorsRecent().catch(() => ({ last: [], blocked: 0 }));
+    const last = (e.last || []).slice(-6).reverse();
+    $('#errVal').textContent = `主进程错误 ${e.runtime || '0 条'} · 深链拦截 ${e.blocked || 0} 次`;
+    $('#errList').innerHTML = last.length ? last.map((m) => `<div class="probe-row"><span class="probe-dot bad"></span>
+      <span style="flex:1;word-break:break-all" class="muted">${esc(m).slice(0, 240)}</span></div>`).join('') : '<div class="muted" style="padding:6px 0">没有崩溃或异常记录</div>';
+  };
+  showErrs();
+  $('#errBtn').onclick = showErrs;
 }
 
 async function renderSource() {
@@ -475,6 +552,85 @@ async function renderSource() {
     <div class="panel-row"><span class="k">统计</span><span class="v">${s.authors} 作者 / ${fmtCount(s.works)} 视频 / ${fmtCount(s.albums)} 图集 / ${s.mixes} 合集 / ${fmtBytes(s.bytes)}</span></div>
     <div class="panel-row"><span class="k">操作</span><button class="btn sm" id="scanNow">立即扫描</button></div></div></div>`;
   $('#scanNow').onclick = async () => { await window.idy.scan(); toast('已开始扫描'); };
+}
+
+/* ---------- 合集 / 标签 ---------- */
+async function renderCollections() {
+  const list = await window.idy.colList();
+  const cols = list.filter((c) => c.kind !== 'tag');
+  const tags = list.filter((c) => c.kind === 'tag');
+  $('#page').innerHTML = pageShell('合集', '本地整理 · 合集给整本，标签给单条', `<button class="btn sm" id="colNew">＋ 新建合集</button><button class="btn sm ghost" id="tagNew">＋ 新建标签</button>`) +
+    `<div class="vwrap"><div class="col-sec"><h3>合集 ${cols.length}</h3><div class="mix-row" style="flex-wrap:wrap">${cols.map((c) => `
+      <div class="mix-card" data-col="${c.id}" style="flex:0 0 200px"><div class="cover"><div class="ph">⊞</div></div>
+      <div class="mt">${esc(c.name)} · ${c.count}</div></div>`).join('') || '<div class="muted">还没有合集</div>'}</div></div>
+    <div class="col-sec"><h3>标签 ${tags.length}</h3><div class="tag-row">${tags.map((c) => `<span class="tag-pill" data-col="${c.id}">${esc(c.name)} ${c.count}</span>`).join('') || '<div class="muted">还没有标签</div>'}</div></div></div>`;
+  $('#colNew').onclick = async () => {
+    const name = prompt('合集名称');
+    if (!name) return;
+    await window.idy.colSave(name, null, 'collection');
+    renderCollections();
+  };
+  $('#tagNew').onclick = async () => {
+    const name = prompt('标签名称（可给单条作品打）');
+    if (!name) return;
+    await window.idy.colSave(name, null, 'tag');
+    renderCollections();
+  };
+  $$('[data-col]').forEach((el) => el.onclick = () => location.hash = '#/col/' + el.dataset.col);
+}
+
+async function renderCol(id) {
+  const list = await window.idy.colList();
+  const c = list.find((x) => x.id === id);
+  if (!c) { toast('合集不存在'); return location.hash = '#/collections'; }
+  if (feed) { feed.destroy(); feed = null; }
+  const works = await window.idy.colWorks(id, 0, 300);
+  $('#page').innerHTML = pageShell(c.name, `${c.count} 条作品`, `<button class="btn sm ghost" id="colRename">重命名</button><button class="btn sm ghost" id="colDel">删除</button><button class="btn sm ghost" onclick="history.back()">返回</button>`) +
+    (works.length ? `<div class="vwrap"><div class="grid">${works.map(cardHTML).join('')}</div></div>` : `<div class="empty"><div class="big">⊞</div>空合集</div>`);
+  $('#colRename').onclick = async () => { const name = prompt('新名称', c.name); if (name) { await window.idy.colSave(name, id); renderCol(id); } };
+  $('#colDel').onclick = async () => { if (!confirm(`删除合集「${c.name}」？（作品文件不受影响）`)) return; await window.idy.colDel(id); location.hash = '#/collections'; };
+}
+
+async function openCollectionPicker(workId) {
+  const list = await window.idy.colList();
+  const hasRows = await window.idy.colOfWork(workId) || [];
+  const has = hasRows.map((x) => x.id);
+  showCtx(Math.round(window.innerWidth / 2 - 100), 180, [
+    ...list.map((c) => ({
+      label: (has.includes(c.id) ? '✓ ' : '') + c.name, hint: c.kind === 'tag' ? '标签' : `${c.count} 条`,
+      run: async () => { has.includes(c.id) ? await window.idy.colRemove(c.id, workId) : await window.idy.colAdd(c.id, workId); toast('已更新合集'); }
+    })),
+    { sep: true },
+    { label: '＋ 新建合集', run: async () => { const name = prompt('合集名称'); if (name) { const r = await window.idy.colSave(name, null); if (r) await window.idy.colAdd(r.id, workId); toast('已加入新合集'); } } }
+  ]);
+}
+
+/* ---------- 统计 ---------- */
+async function renderStats() {
+  const s = await window.idy.statsOverview();
+  const days = (s.days || []).slice().reverse();
+  const maxN = Math.max(1, ...days.map((d) => d.n));
+  const kinds = s.kinds || {};
+  const kN = Math.max(1, ...Object.values(kinds));
+  $('#page').innerHTML = pageShell('观看统计', '本地累计 · 记录来自实际播放', `<button class="btn sm ghost" id="stCsv">导出 CSV</button>`) +
+    `<div class="me-wrap" style="max-width:960px">
+      <div class="stat-grid-lg">
+        <div class="cell"><b>${fmtCount(s.watched)}</b><span>看过作品</span></div>
+        <div class="cell"><b>${fmtCount(s.finished)}</b><span>完整看完</span></div>
+        <div class="cell"><b>${Math.round((s.totalMs || 0) / 60000)}</b><span>累计分钟</span></div>
+        <div class="cell"><b>${days.length}</b><span>最近天数</span></div>
+      </div>
+      <div class="panel"><div class="panel-row"><span class="k">近 14 天观看数</span></div>
+        <div class="days">${days.map((d) => `<div class="d" title="${new Date(d.day).toLocaleDateString()} · ${d.n} 条"><i style="height:${Math.round(d.n / maxN * 100)}%"></i></div>`).join('') || '<div class="muted">暂无记录</div>'}</div>
+      </div>
+      <div class="panel"><div class="panel-row"><span class="k">类型分布</span></div><div class="bars" style="padding:0 18px 14px">
+        ${['video', 'album'].map((k) => `<div class="bar-row"><span>${k === 'video' ? '视频' : '图集'}</span><div class="bar-track"><div class="bar-fill" style="width:${Math.round((kinds[k] || 0) / kN * 100)}%"></div></div><span>${kinds[k] || 0}</span></div>`).join('')}
+      </div></div>
+      <div class="panel"><div class="panel-row"><span class="k">看得最多的作者</span></div><div class="bars" style="padding:0 18px 14px">
+        ${(s.topAuthors || []).map((a) => `<div class="bar-row"><span data-author-link="${1}" class="muted" style="overflow:hidden;text-overflow:ellipsis">${esc(a.name)}</span><div class="bar-track"><div class="bar-fill" style="width:${Math.round(a.n / Math.max(1, s.topAuthors[0].n) * 100)}%"></div></div><span>${a.n}</span></div>`).join('') || '<div class="muted">暂无</div>'}
+      </div></div>
+    </div>`;
+  $('#stCsv').onclick = async () => { const r = await window.idy.exportCsv('watch'); toast(!r ? '已取消导出' : '已导出 ' + r.n + ' 条：' + r.path); };
 }
 
 async function renderRoute() {
@@ -498,6 +654,9 @@ async function renderRoute() {
   else if (route === '#/fav') fn = renderFavs;
   else if (route === '#/history') fn = renderHistory;
   else if (route === '#/settings') fn = renderSettings;
+  else if (route === '#/collections') fn = renderCollections;
+  else if (route.startsWith('#/col/')) fn = () => renderCol(decodeURIComponent(route.split('/')[2]));
+  else if (route === '#/stats') fn = renderStats;
   else if (route === '#/source') fn = renderSource;
   else fn = () => renderHome('new');
   try {
@@ -561,6 +720,7 @@ function bumpStage(dir) {
 let bgmOn = true;
 let albumTimer = 0;
 let albumPaused = false;
+let transcoding = false;
 function stopAlbumAuto() {
   if (albumTimer) { clearInterval(albumTimer); albumTimer = 0; }
 }
@@ -628,6 +788,48 @@ $('#bgmBtn').onclick = () => {
   if (bgmOn) a.play().catch(() => { });
 };
 
+/* 队列可视化 */
+function renderQueue() {
+  const list = $('#pqList');
+  if (!list) return;
+  const q = playerQueue || [];
+  $('#pqCount').textContent = q.length ? `第 ${q.findIndex((x) => x.id === playerWork?.id) + 1} / ${q.length}` : '空';
+  list.innerHTML = q.slice(0, 120).map((x) => `<div class="pq-item ${playerWork && x.id === playerWork.id ? 'on' : ''}" data-qi="${x.id}">
+    <img src="idy://thumb/${x.id}" loading="lazy" onerror="this.style.visibility='hidden'">
+    <span>${esc(x.desc || x.title || x.filename || '无文案')}</span></div>`).join('');
+  list.querySelectorAll('[data-qi]').forEach((el) => el.onclick = () => {
+    const it = playerQueue.find((x) => x.id === el.dataset.qi);
+    if (it) openPlayer(it, true);
+  });
+}
+$('#queueBtn').onclick = () => {
+  const qp = $('#queuePanel');
+  qp.classList.toggle('hidden');
+  if (!qp.classList.contains('hidden')) renderQueue();
+};
+$('#colBtn').onclick = () => playerWork && openCollectionPicker(playerWork.id);
+$('#dyJumpBtn').onclick = () => playerWork && playerWork.dyId && window.idy.openExternal('https://www.douyin.com/video/' + playerWork.dyId);
+$('#shotBtn').onclick = async () => {
+  if (!playerWork) return;
+  if (playerWork.kind === 'album') {
+    const r = await window.idy.saveAlbumImage(playerWork.id, albumIndex);
+    return toast(!r ? '已取消' : (r.path ? '已保存原图：' + r.path : '保存失败'));
+  }
+  const v = $('#vid');
+  if (!v.videoWidth) return toast('画面还没就绪');
+  const c = document.createElement('canvas');
+  c.width = v.videoWidth; c.height = v.videoHeight;
+  c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+  const r = await window.idy.saveFrame(`${playerWork.id}-${Math.round((v.currentTime || 0) * 1000)}`, c.toDataURL('image/png'));
+  toast(!r ? '已取消' : '已保存截帧：' + r.path);
+};
+$('#gifBtn').onclick = async () => {
+  if (!playerWork || playerWork.kind === 'album') return;
+  toast('正在生成 2 秒 GIF…');
+  const r = await window.idy.makeGif(playerWork.id, $('#vid').currentTime || 0);
+  toast(!r ? '已取消' : (r.path ? '已生成：' + r.path : 'GIF 失败：' + (r.error || '')));
+};
+
 function openPlayer(w, keepPos = false, refetched = false) {
   if (w.kind === 'album' && !(w.images || []).length && !refetched) {
     return window.idy.work(w.id).then((full) => {
@@ -641,6 +843,11 @@ function openPlayer(w, keepPos = false, refetched = false) {
   if (!keepPos) playerQueue = playerQueue.length ? playerQueue : [w];
   $('#player').classList.remove('hidden');
   document.body.classList.add('playing');
+  $('#queuePanel').classList.add('hidden');
+  $('#dyJumpBtn').classList.toggle('hidden', !w.dyId);
+  $('#gifBtn').classList.toggle('hidden', w.kind === 'album');
+  $('#vid').playbackRate = 1;
+  renderQueue();
   $('#pTitle').textContent = w.desc || w.title || '';
   $('#pAuthorName').textContent = w.author;
   $('#pAvatar').innerHTML = w.author ? `<img src="idy://avatar/${w.authorId}" onerror="this.textContent='${esc(w.author[0] || 'A')}'">` : 'A';
@@ -684,7 +891,22 @@ function openPlayer(w, keepPos = false, refetched = false) {
     });
     $('#vid').play().catch(() => toast('点击播放开始'));
   }
-  $('#vid').onerror = () => toast('该文件编码无法由内置播放器解码，M0 接入 libmpv 后支持');
+  $('#vid').onerror = async () => {
+    if (!playerWork || playerWork.kind !== 'video' || transcoding) return;
+    const w = playerWork;
+    transcoding = true;
+    toast('该编码内置播放器不支持，正在用 ffmpeg 转码…');
+    const r = await window.idy.transcode(w.id).catch((e) => ({ error: e.message }));
+    transcoding = false;
+    if (!r || !r.url) return toast('转码失败：' + ((r && r.error) || '未找到 ffmpeg'));
+    if (!playerWork || playerWork.id !== w.id) return;
+    const v = $('#vid');
+    const pos = v.currentTime || 0;
+    v.src = r.url;
+    v.addEventListener('loadedmetadata', () => { try { v.currentTime = pos; } catch { } }, { once: true });
+    v.play().catch(() => { });
+    toast('已转码为 H.264，可正常播放');
+  };
   loadComments(w.id);
   window.idy.isFav(w.id).then((v) => $('#favBtn').classList.toggle('on', v));
 }
@@ -708,6 +930,7 @@ function closePlayer() {
   v.pause();
   if (playerWork && playerWork.kind === 'video') saveProgress(true);
   $('#player').classList.add('hidden');
+  $('#queuePanel').classList.add('hidden');
   document.body.classList.remove('playing');
   playerWork = null;
   playerQueue = [];
@@ -751,7 +974,7 @@ $('#loginBtn').onclick = async () => {
 $('#winMin').onclick = () => window.idy.winMin();
 $('#winMax').onclick = () => window.idy.winMax();
 $('#winClose').onclick = () => window.idy.winClose();
-$$('.rail-item').forEach((r) => r.onclick = () => { location.hash = r.dataset.route; });
+$$('.rail-item').forEach((r) => r.onclick = () => { if (playerWork) closePlayer(); location.hash = r.dataset.route; });
 
 function toggleTheme() {
   const html = document.documentElement;
@@ -815,6 +1038,7 @@ $('#player').addEventListener('contextmenu', (e) => {
       }
     },
     { label: '切到小窗播放', run: () => $('#miniBtn').click() },
+    ...(w.kind === 'album' ? [{ label: '导出整本图集', run: async () => { toast('正在导出…'); const r = await window.idy.albumExport(w.id); toast(!r ? '已取消导出' : (r.dir ? '已导出 ' + r.n + ' 张到 ' + r.dir : '导出失败：' + (r.error || ''))); } }] : []),
     { label: '去作者主页', run: () => { closePlayer(); location.hash = '#/author/' + w.authorId; } }
   ]);
 });
@@ -859,13 +1083,15 @@ $('#seek').oninput = () => {
 };
 $('#muteBtn').onclick = () => { const v = $('#vid'); v.muted = !v.muted; $('#muteBtn').textContent = v.muted ? '🔇' : '🔊'; };
 $('#vol').oninput = () => setVolume($('#vol').value);
-$('#speedBtn').onclick = () => {
-  const rates = [1, 1.25, 1.5, 2, 0.5];
+function cycleSpeed() {
+  const rates = [1, 1.25, 1.5, 2, 3, 0.75, 0.5];
   const cur = $('#vid').playbackRate || 1;
   const next = rates[(rates.indexOf(cur) + 1) % rates.length] || 1;
   $('#vid').playbackRate = next;
-  $('#speedBtn').textContent = next.toFixed(2).replace(/0$/, '') + 'x';
-};
+  $('#speedBtn').textContent = String(next).replace(/0$/, '') + 'x';
+  toast('倍速 ' + next + 'x');
+}
+$('#speedBtn').onclick = cycleSpeed;
 $('#fullBtn').onclick = () => { if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen(); };
 $('#commentBtn').onclick = () => $('#drawer').classList.toggle('half');
 $('#dwFold').onclick = () => $('#drawer').classList.remove('half');
@@ -903,6 +1129,9 @@ $('#prevBtn').onclick = () => { if (playerWork && playerWork.images && playerWor
 $('#nextBtn').onclick = () => { if (playerWork && playerWork.images && playerWork.images.length) { albumIndex = (albumIndex + 1) % playerWork.images.length; showAlbumImage(); startAlbumAuto(); } };
 
 document.addEventListener('keydown', (e) => {
+  const t = e.target;
+  if (t && t.matches && t.matches('input,textarea')) return;
+  if (e.key === '?' || (e.key === '/' && e.shiftKey)) { e.preventDefault(); showHelp(); return; }
   if (!playerWork) return;
   if (e.key === 'Escape') closePlayer();
   if (e.key === ' ') { e.preventDefault(); $('#playBtn').click(); }
@@ -914,11 +1143,44 @@ document.addEventListener('keydown', (e) => {
     if (playerWork.kind === 'album') $('#nextBtn').click();
     else $('#vid').currentTime += 5;
   }
+  if (e.key === ',') { e.preventDefault(); stepFrame(-1); }
+  if (e.key === '.') { e.preventDefault(); stepFrame(1); }
+  if (e.key === 's' || e.key === 'S') cycleSpeed();
+  if (e.key === 'c' || e.key === 'C') playerWork && openCollectionPicker(playerWork.id);
+  if (e.key === 'f' || e.key === 'F') $('#fullBtn').click();
+  if (e.key === 'm' || e.key === 'M') $('#muteBtn').click();
   if (e.key === 'ArrowUp') setVolume(savedVolume() + 0.05);
   if (e.key === 'ArrowDown') setVolume(savedVolume() - 0.05);
   if (e.key === 'PageDown') switchWork(1);
   if (e.key === 'PageUp') switchWork(-1);
 });
+
+/* 逐帧 */
+function stepFrame(n) {
+  if (!playerWork || playerWork.kind === 'album') return;
+  const v = $('#vid');
+  v.pause();
+  const step = 1 / 30;
+  v.currentTime = Math.max(0, Math.min(v.duration || 0, v.currentTime + n * step));
+  const ms = Math.round(v.currentTime * 1000);
+  $('#curTime').textContent = fmtTime(v.currentTime) + '.' + String(ms % 1000).padStart(3, '0');
+}
+
+/* 快捷键面板 */
+const KEYS = [
+  ['空格', '播放 / 暂停'], ['← / →', '后退 / 前进 5 秒'], [', / .', '逐帧后退 / 前进'],
+  ['↑ / ↓', '音量 ±5%'], ['m', '静音切换'], ['s', '循环倍速（0.5x–3x）'],
+  ['f', '全屏'], ['c', '加入合集 / 标签'], ['PgUp / PgDn', '上一条 / 下一条'],
+  ['Esc', '关闭播放器'], ['?', '本面板']
+];
+function showHelp() {
+  const list = $('#keyList');
+  if (!list.innerHTML) list.innerHTML = KEYS.map(([k, v]) => `<div class="key-row"><span>${esc(v)}</span><kbd>${esc(k)}</kbd></div>`).join('');
+  $('#helpModal').classList.remove('hidden');
+}
+$('#helpClose').onclick = () => $('#helpModal').classList.add('hidden');
+$('#helpBtn').onclick = showHelp;
+$('#helpModal').onclick = (e) => { if (e.target.id === 'helpModal') $('#helpModal').classList.add('hidden'); };
 
 window.addEventListener('hashchange', renderRoute);
 window.addEventListener('resize', () => { if (feed) feed.layout(); });
@@ -948,13 +1210,23 @@ window.idy.onScan((p) => {
 
 window.idy.onDyProgress((p) => {
   if (p.phase === 'progress') {
+    const left = Math.max(0, p.total - p.done);
+    const eta = left * 0.3 < 60 ? Math.round(left * 0.3) + ' 秒' : Math.round(left * 0.3 / 60) + ' 分钟';
     const lc = $('.login-card .lc-d');
-    if (lc) lc.textContent = `同步中 ${p.done}/${p.total} · ${p.current}`;
+    if (lc) lc.textContent = `同步中 ${p.done}/${p.total} · 预计还需 ${eta}`;
     const sv = $('#dySyncVal');
-    if (sv) sv.textContent = `同步中 ${p.done}/${p.total} · 已回填 ${p.works} 条作品`;
+    if (sv) sv.textContent = `同步中 ${p.done}/${p.total} · 已回填 ${p.works} 条 · 预计还需 ${eta}`;
+    const st = $('#dyStop');
+    if (st) st.classList.remove('hidden');
   }
   if (p.phase === 'done') toast(`抖音同步完成：${p.authors} 位作者资料 / ${p.works} 条作品数据`);
   if (p.phase === 'error') toast('抖音同步失败：' + p.message);
+  if (p.phase === 'done' || p.phase === 'error') {
+    const sb = $('#dySyncAll');
+    if (sb) { sb.disabled = false; sb.textContent = '采集/更新'; }
+    const st = $('#dyStop');
+    if (st) st.classList.add('hidden');
+  }
 });
 
 // 封面懒加载时顺带拿回的抖音互动数，直接补到卡片和播放器上
@@ -982,4 +1254,11 @@ function applyDy(card, p) {
   if (scale !== 1) document.documentElement.style.zoom = scale;
   if (!location.hash) location.hash = '#/home';
   else renderRoute();
+  // 后台静默预热缩略图，首屏滚动不再现算
+  window.idy.onThumbs((p) => {
+    const c = $('#feedCount');
+    if (c) c.textContent = `缩略图预热 ${p.done}/${p.total}`;
+    if (p.done >= p.total) window.idy.state().then((s) => { STATE = s; if (c) c.textContent = `${fmtCount(s.stats.works || 0)} 条本地作品`; }).catch(() => { });
+  });
+  setTimeout(() => window.idy.prewarmThumbs().catch(() => { }), 1500);
 })();

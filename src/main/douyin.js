@@ -61,7 +61,7 @@ class Douyin {
   // 串行 + 限速，避免触发风控
   enqueue(fn) {
     const p = this.chain.then(async () => {
-      const gap = 400 - (Date.now() - this.lastAt);
+      const gap = 260 - (Date.now() - this.lastAt);
       if (gap > 0) await new Promise((r) => setTimeout(r, gap));
       this.lastAt = Date.now();
       return fn();
@@ -321,7 +321,6 @@ class Douyin {
 
   async logout() {
     await this.ses.clearStorageData({ storages: ['cookies', 'localstorage', 'indexdb'] }).catch(() => { });
-    await session.fromPartition('persist:dylogin').clearStorageData({ storages: ['cookies'] }).catch(() => { });
     if (this.win && !this.win.isDestroyed()) { this.win.destroy(); this.win = null; this.ready = false; }
     await this.ensure().catch(() => { });
     return true;

@@ -115,13 +115,22 @@ class Library {
         id INTEGER PRIMARY KEY AUTOINCREMENT, root TEXT, started_at INTEGER,
         finished_at INTEGER, files INTEGER, works INTEGER, authors INTEGER, status TEXT
       );
+
+      CREATE TABLE IF NOT EXISTS collection(
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT DEFAULT 'collection', created_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS collection_item(
+        collection_id TEXT NOT NULL, work_id TEXT NOT NULL, added_at INTEGER,
+        PRIMARY KEY(collection_id, work_id)
+      );
     `);
 
     this.ensureColumns('author', [
       ['sec_uid', 'TEXT'], ['dy_nickname', 'TEXT'], ['dy_signature', 'TEXT'],
       ['dy_work_count', 'INTEGER DEFAULT 0'], ['dy_like_count', 'INTEGER DEFAULT 0'],
       ['dy_follower_count', 'INTEGER DEFAULT 0'], ['dy_following_count', 'INTEGER DEFAULT 0'],
-      ['avatar_url', 'TEXT'], ['last_aweme_id', 'TEXT'], ['dy_synced_at', 'INTEGER']
+      ['avatar_url', 'TEXT'], ['last_aweme_id', 'TEXT'], ['dy_synced_at', 'INTEGER'],
+      ['subscribed', 'INTEGER DEFAULT 0'], ['dy_new_count', 'INTEGER DEFAULT 0']
     ]);
     this.ensureColumns('work', [
       ['dy_desc', 'TEXT'], ['dy_likes', 'INTEGER DEFAULT 0'], ['dy_comments', 'INTEGER DEFAULT 0'],
@@ -331,6 +340,11 @@ class Library {
 
   writeAll(authors, works, images, mixes) {
     const db = this.db;
+    // 重扫会清表，订阅状态要保住；顺手算出本次新增量给订阅作者
+    const subs = new Map(db.prepare('SELECT id,subscribed,dy_new_count FROM author WHERE subscribed=1').all().map((a) => [a.id, a]));
+    const prevScan = Date.parse(this.meta('last_scan') || '') || 0;
+    const newBy = new Map();
+    if (prevScan) for (const w of works) if ((w.created_at || 0) > prevScan) newBy.set(w.author_id, (newBy.get(w.author_id) || 0) + 1);
     db.exec('BEGIN IMMEDIATE');
     try {
       db.exec("INSERT INTO work_fts(work_fts) VALUES('delete-all')");
@@ -348,6 +362,8 @@ class Library {
       }
       const updA = db.prepare('UPDATE author SET work_count=? WHERE id=?');
       for (const [id, n] of counts) updA.run(n, id);
+      const subA = db.prepare('UPDATE author SET subscribed=1, dy_new_count=? WHERE id=?');
+      for (const [id, a] of subs) if (counts.has(id)) subA.run((a.dy_new_count || 0) + (newBy.get(id) || 0), id);
 
       const insI = db.prepare('INSERT INTO work_image(work_id,idx,rel_path,abs_path) VALUES(?,?,?,?)');
       for (const i of images) insI.run(i.work_id, i.idx, i.rel_path, i.abs_path);
@@ -475,31 +491,30 @@ class Library {
     };
   }
 
-  search(text, { limit = 50, kind = null } = {}) {
+  search(text, { limit = 60, kind = null } = {}) {
     const s = String(text || '').trim();
-    if (!s) return { total: 0, items: [] };
-    const fence = q(s);
+    if (!s) return { total: 0, items: [], authors: [], collections: [] };
+    const like = '%' + s + '%';
     try {
-      let rows;
-      if ([...s].length >= 3) {
-        rows = this.db.prepare(`SELECT w.* FROM work_fts f JOIN work w ON w.rowid=f.rowid
-          WHERE work_fts MATCH ? ${kind ? 'AND w.kind=?' : ''} ORDER BY bm25(work_fts), w.created_at DESC LIMIT ?`)
-          .all(...(kind ? [fence, kind, limit] : [fence, limit]));
-      } else {
-        rows = this.db.prepare(`SELECT * FROM work w WHERE w.status='ok' AND (w.title LIKE ? OR w.author_name LIKE ?)
-          ${kind ? 'AND w.kind=?' : ''} ORDER BY w.created_at DESC LIMIT ?`)
-          .all(s + '%', s + '%', ...(kind ? [kind, limit] : [limit]));
-      }
-      if (!rows.length) {
-        rows = this.db.prepare(`SELECT * FROM work w WHERE w.status='ok' AND (w.title LIKE ? OR w.author_name LIKE ? OR w.filename LIKE ?) LIMIT ?`)
-          .all('%' + s + '%', '%' + s + '%', '%' + s + '%', limit);
-      }
-      const authors = this.db.prepare('SELECT * FROM author WHERE name LIKE ? LIMIT 12').all('%' + s + '%').map((a) => ({
-        id: a.id, name: a.name, avatar: a.avatar_path, workCount: a.work_count
-      }));
-      return { total: rows.length, items: rows.map(mapWork), authors };
+      // 标题 / 抖音文案 / 文件名 / 作者名 / 合集名 一起匹配，短词也能命中
+      const rows = this.db.prepare(`SELECT w.* FROM work w
+        LEFT JOIN collection_item ci ON ci.work_id=w.id
+        LEFT JOIN collection c ON c.id=ci.collection_id
+        WHERE w.status='ok' AND (w.title LIKE ? OR w.dy_desc LIKE ? OR w.filename LIKE ?
+          OR w.author_name LIKE ? OR c.name LIKE ?)
+        ${kind ? 'AND w.kind=?' : ''}
+        GROUP BY w.id ORDER BY w.created_at DESC LIMIT ?`)
+        .all(...(kind ? [like, like, like, like, like, kind, limit] : [like, like, like, like, like, limit]));
+      const authors = this.db.prepare('SELECT * FROM author WHERE name LIKE ? OR dy_nickname LIKE ? LIMIT 12')
+        .all(like, like).map((a) => ({ id: a.id, name: a.name, dyName: a.dy_nickname || '', avatar: a.avatar_path, workCount: a.work_count }));
+      const collections = this.db.prepare(`SELECT c.id,c.name,c.kind,(SELECT COUNT(*) FROM collection_item i WHERE i.collection_id=c.id) n
+        FROM collection c WHERE c.name LIKE ? LIMIT 12`).all(like)
+        .map((c) => ({ id: c.id, name: c.name, kind: c.kind, count: c.n }));
+      const total = this.db.prepare(`SELECT COUNT(*) n FROM work w WHERE w.status='ok' AND
+        (w.title LIKE ? OR w.dy_desc LIKE ? OR w.filename LIKE ? OR w.author_name LIKE ?)`).get(like, like, like, like).n;
+      return { total, items: rows.map(mapWork), authors, collections };
     } catch (e) {
-      return { total: 0, items: [], error: e.message, authors: [] };
+      return { total: 0, items: [], error: e.message, authors: [], collections: [] };
     }
   }
 
@@ -840,6 +855,105 @@ class Library {
     return out;
   }
 
+  // ---------- 合集 / 标签 ----------
+  listCollections() {
+    return this.db.prepare(`SELECT c.id, c.name, c.kind, c.created_at,
+      (SELECT COUNT(*) FROM collection_item i WHERE i.collection_id=c.id) n
+      FROM collection c ORDER BY c.created_at DESC`).all()
+      .map((c) => ({ id: c.id, name: c.name, kind: c.kind || 'collection', count: c.n, at: c.created_at }));
+  }
+
+  saveCollection(name, id = null, kind = 'collection') {
+    const text = String(name || '').trim();
+    if (!text) return null;
+    if (id) { this.db.prepare('UPDATE collection SET name=? WHERE id=?').run(text, id); return { id, name: text }; }
+    const nid = idOf('col:' + text + Date.now());
+    this.db.prepare('INSERT INTO collection(id, name, kind, created_at) VALUES(?,?,?,?)').run(nid, text, kind, Date.now());
+    return { id: nid, name: text, kind };
+  }
+
+  deleteCollection(id) {
+    this.db.prepare('DELETE FROM collection_item WHERE collection_id=?').run(id);
+    this.db.prepare('DELETE FROM collection WHERE id=?').run(id);
+    return true;
+  }
+
+  collectionAdd(colId, workId) {
+    this.db.prepare('INSERT INTO collection_item(collection_id, work_id, added_at) VALUES(?,?,?) ON CONFLICT DO NOTHING').run(colId, workId, Date.now());
+    return this.db.prepare('SELECT COUNT(*) n FROM collection_item WHERE collection_id=?').get(colId).n;
+  }
+
+  collectionRemove(colId, workId) {
+    this.db.prepare('DELETE FROM collection_item WHERE collection_id=? AND work_id=?').run(colId, workId);
+    return true;
+  }
+
+  collectionWorks(colId, offset = 0, limit = 60) {
+    const rows = this.db.prepare(`SELECT w.* FROM collection_item i JOIN work w ON w.id=i.work_id
+      WHERE i.collection_id=? ORDER BY i.added_at DESC LIMIT ? OFFSET ?`).all(colId, limit, offset);
+    return rows.map(mapWork);
+  }
+
+  collectionsOfWork(workId) {
+    return this.db.prepare(`SELECT c.id, c.name FROM collection_item i JOIN collection c ON c.id=i.collection_id
+      WHERE i.work_id=?`).all(workId);
+  }
+
+  // ---------- 订阅 ----------
+  toggleSubscribe(authorId) {
+    const a = this.db.prepare('SELECT subscribed FROM author WHERE id=?').get(authorId);
+    const v = a && a.subscribed ? 0 : 1;
+    this.db.prepare('UPDATE author SET subscribed=?, dy_new_count=? WHERE id=?').run(v, 0, authorId);
+    return !!v;
+  }
+
+  clearUpdates() {
+    this.db.prepare('UPDATE author SET dy_new_count=0').run();
+    return true;
+  }
+
+  subscribedUpdates() {
+    return this.db.prepare(`SELECT id,name,dy_new_count FROM author WHERE subscribed=1 AND dy_new_count>0 ORDER BY dy_new_count DESC`).all();
+  }
+
+  // ---------- 统计 ----------
+  statsOverview() {
+    const watch_rows = this.db.prepare('SELECT work_id, dur_ms, finished FROM watch').all();
+    const days = this.db.prepare(`SELECT CAST(updated_at/86400000 AS INTEGER) d, COUNT(*) n,
+      COALESCE(SUM(dur_ms),0) ms FROM watch WHERE updated_at>0 GROUP BY d ORDER BY d DESC LIMIT 14`).all();
+    const top = this.db.prepare(`SELECT w.author_name a, COUNT(*) n, AVG(w.dy_likes) likes
+      FROM watch h JOIN work w ON w.id=h.work_id GROUP BY a ORDER BY n DESC LIMIT 10`).all();
+    const kinds = this.db.prepare(`SELECT w.kind k, COUNT(*) n FROM watch h JOIN work w ON w.id=h.work_id GROUP BY k`).all();
+    const tot = watch_rows.length;
+    return {
+      watched: tot,
+      finished: watch_rows.filter((r) => r.finished).length,
+      totalMs: watch_rows.reduce((s, r) => s + (r.dur_ms || 0), 0),
+      days: days.map((d) => ({ day: d.d * 86400000, n: d.n, ms: d.ms })),
+      topAuthors: top.map((t) => ({ name: t.a, n: t.n, likes: Math.round(t.likes || 0) })),
+      kinds: kinds.reduce((o, k) => { o[k.k] = k.n; return o; }, {})
+    };
+  }
+
+  // ---------- 导出 ----------
+  exportRows(kind) {
+    if (kind === 'authors') {
+      return this.db.prepare('SELECT name, work_count, follower_count, sec_uid, dy_nickname FROM author ORDER BY last_at DESC').all();
+    }
+    if (kind === 'watch') {
+      return this.db.prepare(`SELECT w.author_name, w.title, w.kind, h.pos_ms, h.dur_ms, h.finished, h.updated_at
+        FROM watch h JOIN work w ON w.id=h.work_id ORDER BY h.updated_at DESC`).all();
+    }
+    return this.db.prepare(`SELECT author_name, kind, title, filename, douyin_id, size, created_at, dy_likes,
+      dy_desc FROM work WHERE status='ok' ORDER BY created_at DESC`).all();
+  }
+
+  // ---------- 缩略图预热 ----------
+  thumbPending(limit = 300) {
+    return this.db.prepare(`SELECT id FROM work WHERE kind='video' AND status='ok'
+      AND (cover_path IS NULL OR cover_path='') LIMIT ?`).all(limit).map((r) => r.id);
+  }
+
   close() { try { this.db.close(); } catch { } }
 }
 
@@ -864,7 +978,8 @@ function mapAuthor(a) {
     uid: a.uid, douyin_id: a.douyin_id, secUid: a.sec_uid, signature: a.dy_signature || a.signature,
     workCount: a.work_count, likeCount: a.like_count, followerCount: a.follower_count, followingCount: a.following_count,
     dyWorkCount: a.dy_work_count, dyLikeCount: a.dy_like_count, dyFollowerCount: a.dy_follower_count,
-    dyFollowingCount: a.dy_following_count, avatarUrl: a.avatar_url, syncedAt: a.dy_synced_at, lastAt: a.last_at
+    dyFollowingCount: a.dy_following_count, avatarUrl: a.avatar_url, syncedAt: a.dy_synced_at, lastAt: a.last_at,
+    subscribed: !!a.subscribed, dyNewCount: a.dy_new_count || 0
   };
 }
 

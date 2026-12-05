@@ -16,6 +16,33 @@ let lib = null;
 let scanning = false;
 let musicCollecting = false;
 let syncing = false;
+let thumbWarming = false;
+let autoScanTimer = 0;
+let syncStop = false;
+
+function ffmpegPath() {
+  const cands = ['ffmpeg', 'D:\\ffmpeg\\bin\\ffmpeg.exe', 'C:\\ffmpeg\\bin\\ffmpeg.exe'];
+  for (const c of cands) {
+    if (c === 'ffmpeg') {
+      const p = process.env.PATH || '';
+      if (p.toLowerCase().includes('ffmpeg')) return 'ffmpeg';
+      continue;
+    }
+    if (fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
+// 定时增量重扫（默认关，设置页开关）
+function armAutoScan() {
+  if (autoScanTimer) { clearInterval(autoScanTimer); autoScanTimer = 0; }
+  if (!lib || lib.meta('autoscan') !== '1') return;
+  autoScanTimer = setInterval(() => {
+    if (scanning || !win || win.isDestroyed()) return;
+    lib.meta('autoscan_at', Date.now());
+    startScan(win.webContents);
+  }, 30 * 60 * 1000);
+}
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'idy', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, bypassCSP: true } }
@@ -120,6 +147,7 @@ async function startScan(sender) {
 async function syncAll(sender) {
   if (syncing) return;
   syncing = true;
+  syncStop = false;
   const authors = lib.authorsForSync();
   const sum = { authors: 0, works: 0 };
   const send = (p) => { if (sender && !sender.isDestroyed()) sender.send('dy:progress', p); };
@@ -132,6 +160,7 @@ async function syncAll(sender) {
         sum.authors += r.author || 0;
         sum.works += r.works || 0;
       } catch (e) { send({ phase: 'item-error', name: a.name, message: e.message }); }
+      if (syncStop) { send({ phase: 'done', stopped: true, ...sum }); break; }
       send({ phase: 'progress', total: authors.length, done: i + 1, current: a.name, works: sum.works });
     }
     lib.meta('dy_synced_at', Date.now());
@@ -212,6 +241,12 @@ app.whenReady().then(async () => {
         if (!file || !fs.existsSync(file)) return new Response('not found', { status: 404 });
         return serveFile(file, request.headers.get('range'));
       }
+      if (u.host === 'cache') {
+        // 只放行 data/transcode 里的文件（HEVC/AV1 转码产物）
+        const file = path.join(DATA_DIR, 'transcode', id.replace(/[^\w.-]/g, ''));
+        if (!fs.existsSync(file)) return new Response('not found', { status: 404 });
+        return serveFile(file, request.headers.get('range'));
+      }
       return new Response('bad request', { status: 400 });
     } catch (e) {
       return new Response('error: ' + e.message, { status: 500 });
@@ -244,6 +279,7 @@ app.whenReady().then(async () => {
     return { ...s, syncing, syncedAt: Number(lib.meta('dy_synced_at') || 0), authors: lib.authorsForSync().length };
   });
   ipcMain.handle('dy:sync', (e) => { syncAll(e.sender); return true; });
+  ipcMain.handle('dy:syncStop', () => { syncStop = true; return true; });
   ipcMain.handle('dy:syncAuthor', async (_e, id) => lib.syncAuthor(id, dy, 2));
   ipcMain.handle('dy:login', async (e) => {
     const r = await dy.login().catch((err) => ({ loggedIn: false, error: err.message }));
@@ -312,6 +348,156 @@ app.whenReady().then(async () => {
     } finally { musicCollecting = false; }
   });
   ipcMain.handle('mini:open', (_e, id) => { createMini(id); return true; });
+
+  // ---------- 合集 / 标签 ----------
+  ipcMain.handle('col:list', () => lib.listCollections());
+  ipcMain.handle('col:save', (_e, name, id, kind) => lib.saveCollection(name, id, kind || 'collection'));
+  ipcMain.handle('col:del', (_e, id) => lib.deleteCollection(id));
+  ipcMain.handle('col:add', (_e, colId, workId) => lib.collectionAdd(colId, workId));
+  ipcMain.handle('col:remove', (_e, colId, workId) => lib.collectionRemove(colId, workId));
+  ipcMain.handle('col:works', (_e, id, offset, limit) => lib.collectionWorks(id, offset || 0, limit || 60));
+  ipcMain.handle('col:ofWork', (_e, workId) => lib.collectionsOfWork(workId));
+
+  // ---------- 订阅 / 统计 ----------
+  ipcMain.handle('author:sub', (_e, id) => lib.toggleSubscribe(id));
+  ipcMain.handle('author:updates', () => lib.subscribedUpdates());
+  ipcMain.handle('author:updatesClear', () => lib.clearUpdates());
+  ipcMain.handle('stats:overview', () => lib.statsOverview());
+
+  // ---------- 导出 ----------
+  ipcMain.handle('export:csv', async (_e, kind) => {
+    const { dialog } = require('electron');
+    const nameMap = { works: '作品列表', authors: '作者列表', watch: '观看记录' };
+    const r = await dialog.showSaveDialog(win, {
+      title: '导出 CSV', defaultPath: `IDY-${nameMap[kind] || kind}.csv`,
+      filters: [{ name: 'CSV', extensions: ['csv'] }]
+    });
+    if (r.canceled || !r.filePath) return null;
+    const rows = lib.exportRows(kind);
+    if (!rows.length) return { path: r.filePath, n: 0 };
+    const cols = Object.keys(rows[0]);
+    const esc = (v) => {
+      const s = v === null || v === undefined ? '' : String(v);
+      return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+    };
+    const csv = '\ufeff' + cols.join(',') + '\n' + rows.map((row) => cols.map((c) => esc(row[c])).join(',')).join('\n');
+    await require('node:fs/promises').writeFile(r.filePath, csv, 'utf8');
+    return { path: r.filePath, n: rows.length };
+  });
+
+  // ---------- 图集整本导出 ----------
+  ipcMain.handle('album:export', async (_e, id) => {
+    const { dialog } = require('electron');
+    const row = lib.db.prepare('SELECT title,douyin_id FROM work WHERE id=?').get(id);
+    const imgs = lib.db.prepare('SELECT abs_path,idx FROM work_image WHERE work_id=? ORDER BY idx').all(id);
+    if (!imgs.length) return { error: 'no-images' };
+    const r = await dialog.showOpenDialog(win, { title: '选择导出目录', properties: ['openDirectory', 'createDirectory'] });
+    if (r.canceled || !r.filePaths[0]) return null;
+    const base = path.join(r.filePaths[0], `IDY_${row.douyin_id || id}_${String(row.title || '').slice(0, 20).replace(/[\\/:*?"<>|]/g, '_')}`);
+    await require('node:fs/promises').mkdir(base, { recursive: true });
+    let n = 0;
+    for (const im of imgs) {
+      const ext = path.extname(im.abs_path) || '.jpg';
+      await require('node:fs/promises').copyFile(im.abs_path, path.join(base, String(im.idx + 1).padStart(3, '0') + ext)).then(() => n++).catch(() => { });
+    }
+    return { dir: base, n };
+  });
+
+  // ---------- 截帧 / GIF ----------
+  ipcMain.handle('frame:save', async (_e, name, dataUrl) => {
+    const { dialog } = require('electron');
+    const r = await dialog.showSaveDialog(win, { title: '保存这一帧', defaultPath: name + '.png', filters: [{ name: 'PNG', extensions: ['png'] }] });
+    if (r.canceled || !r.filePath) return null;
+    const buf = Buffer.from(String(dataUrl).split(',')[1] || '', 'base64');
+    await require('node:fs/promises').writeFile(r.filePath, buf);
+    return { path: r.filePath };
+  });
+  ipcMain.handle('frame:album', async (_e, id, idx) => {
+    const { dialog } = require('electron');
+    const row = lib.db.prepare('SELECT abs_path FROM work_image WHERE work_id=? AND idx=?').get(id, idx || 0);
+    if (!row) return null;
+    const ext = path.extname(row.abs_path) || '.jpg';
+    const r = await dialog.showSaveDialog(win, { title: '保存这张原图', defaultPath: `IDY_${id}_${idx + 1}${ext}`, filters: [{ name: '图片', extensions: [ext.replace('.', '')] }] });
+    if (r.canceled || !r.filePath) return null;
+    await require('node:fs/promises').copyFile(row.abs_path, r.filePath);
+    return { path: r.filePath };
+  });
+  ipcMain.handle('gif:make', async (_e, id, fromSec) => {
+    const row = lib.db.prepare('SELECT abs_path,title,douyin_id FROM work WHERE id=?').get(id);
+    if (!row) return null;
+    const { dialog } = require('electron');
+    const r = await dialog.showSaveDialog(win, { title: '导出 GIF', defaultPath: `IDY_${row.douyin_id || id}.gif`, filters: [{ name: 'GIF', extensions: ['gif'] }] });
+    if (r.canceled || !r.filePath) return null;
+    const ff = ffmpegPath();
+    if (!ff) return { error: 'no-ffmpeg' };
+    await new Promise((res) => {
+      require('node:child_process').execFile(ff, ['-y', '-v', 'error', '-ss', String(Math.max(0, fromSec || 0)), '-t', '2',
+        '-i', row.abs_path, '-vf', 'fps=10,scale=480:-1:flags=lanczos', '-loop', '0', r.filePath],
+      { timeout: 90000, windowsHide: true }, () => res());
+    });
+    return fs.existsSync(r.filePath) ? { path: r.filePath } : { error: 'failed' };
+  });
+
+  // ---------- HEVC / AV1 转码 ----------
+  ipcMain.handle('video:transcode', async (_e, id) => {
+    const row = lib.db.prepare('SELECT abs_path,douyin_id FROM work WHERE id=?').get(id);
+    if (!row || !fs.existsSync(row.abs_path)) return null;
+    const outDir = path.join(DATA_DIR, 'transcode');
+    fs.mkdirSync(outDir, { recursive: true });
+    const out = path.join(outDir, id + '.mp4');
+    if (fs.existsSync(out) && fs.statSync(out).size > 0) return { url: 'idy://cache/' + id + '.mp4' };
+    const ff = ffmpegPath();
+    if (!ff) return { error: 'no-ffmpeg' };
+    await new Promise((res) => {
+      require('node:child_process').execFile(ff, ['-y', '-v', 'error', '-i', row.abs_path,
+        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'aac', '-movflags', '+faststart', out],
+      { timeout: 600000, windowsHide: true }, () => res());
+    });
+    if (!fs.existsSync(out) || fs.statSync(out).size === 0) { try { fs.unlinkSync(out); } catch { } return { error: 'failed' }; }
+    return { url: 'idy://cache/' + id + '.mp4' };
+  });
+
+  // ---------- 缩略图预热 ----------
+  ipcMain.handle('thumbs:prewarm', async (e) => {
+    if (thumbWarming) return { running: true };
+    thumbWarming = true;
+    const sender = e.sender;
+    try {
+      const pendingAll = lib.db.prepare("SELECT COUNT(*) n FROM work WHERE kind='video' AND (cover_path IS NULL OR cover_path='')").get().n;
+      const total = Math.min(pendingAll, 600);
+      let done = 0;
+      while (true) {
+        const ids = lib.thumbPending(40);
+        if (!ids.length) break;
+        for (const id of ids) { await lib.ensureThumb(id).catch(() => null); done++; if (done >= total) break; }
+        try { if (!sender.isDestroyed()) sender.send('thumbs:progress', { done, total }); } catch { }
+        if (done >= total) break;
+      }
+      return { done, total };
+    } finally { thumbWarming = false; }
+  });
+
+  // ---------- 错误可视化 ----------
+  ipcMain.handle('errors:recent', () => {
+    const out = { runtime: '', blocked: 0, thumbs: 0, last: [] };
+    try {
+      const f = path.join(DATA_DIR, 'error.log');
+      if (fs.existsSync(f)) {
+        const all = fs.readFileSync(f, 'utf8').trim().split('\n');
+        out.last = all.slice(-40);
+        out.runtime = all.length + ' 条';
+      }
+    } catch { }
+    try {
+      const f = path.join(DATA_DIR, 'nav-block.log');
+      if (fs.existsSync(f)) out.blocked = fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).length;
+    } catch { }
+    return out;
+  });
+
+  // ---------- 定时自动重扫 ----------
+  ipcMain.handle('autoscan:get', () => ({ on: lib.meta('autoscan') === '1', at: Number(lib.meta('autoscan_at') || 0) }));
+  ipcMain.handle('autoscan:set', (_e, on) => { lib.meta('autoscan', on ? '1' : '0'); armAutoScan(); return !!on; });
   ipcMain.on('mini:close', () => { if (miniWin) miniWin.close(); });
   ipcMain.on('mini:expand', (_e, id) => {
     if (miniWin) miniWin.close();
@@ -322,6 +508,7 @@ app.whenReady().then(async () => {
   ipcMain.on('win:close', () => win && win.close());
 
   createWindow();
+  armAutoScan();
 
   const st = lib.stats();
   if (!st.works || !st.lastScan) setTimeout(() => startScan(win.webContents), 300);
