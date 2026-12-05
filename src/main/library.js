@@ -579,12 +579,24 @@ class Library {
   }
 
   async ensureAvatar(authorId) {
-    const row = this.db.prepare('SELECT id,avatar_path,avatar_url FROM author WHERE id=?').get(authorId);
+    const row = this.db.prepare('SELECT id,avatar_path,avatar_url,sec_uid FROM author WHERE id=?').get(authorId);
     if (!row) return null;
     if (row.avatar_path && fs.existsSync(row.avatar_path)) return row.avatar_path;
-    if (!row.avatar_url) return null;
+    let url = row.avatar_url;
+    if (!url && row.sec_uid) {
+      const p = await require('./douyin').default.profile(row.sec_uid).catch(() => null);
+      if (p) {
+        url = p.avatar || '';
+        if (url) this.db.prepare('UPDATE author SET avatar_url=? WHERE id=?').run(url, authorId);
+        if (p.signature || p.douyinId) this.db.prepare(`UPDATE author SET
+          dy_signature=CASE WHEN length(?)>0 THEN ? ELSE dy_signature END,
+          douyin_id=CASE WHEN length(douyin_id)>0 THEN douyin_id ELSE ? END WHERE id=?`)
+          .run(p.signature || '', p.signature || '', p.douyinId || '', authorId);
+      }
+    }
+    if (!url) return null;
     const out = path.join(this.avatarDir, authorId + '.jpg');
-    if (fs.existsSync(out) || await this.download(row.avatar_url, out)) {
+    if (fs.existsSync(out) || await this.download(url, out)) {
       this.db.prepare('UPDATE author SET avatar_path=? WHERE id=?').run(out, authorId);
       return out;
     }
@@ -648,27 +660,36 @@ class Library {
     if (!a) return { skipped: 'no-author' };
     const out = { author: 0, works: 0 };
     let sec = a.sec_uid;
-    // 没有 作者信息.txt 的作者：用最近一条本地作品的 aweme id 反查 SEC_UID
+    // 没有 SEC_UID 的作者：拿最近几条作品 id 逐条反查（私密作品会空，最多试 5 条）
     if (!sec) {
-      const lw = this.db.prepare("SELECT douyin_id FROM work WHERE author_id=? AND kind='video' AND douyin_id<>'' ORDER BY mtime DESC LIMIT 1").get(authorId);
-      if (!lw) return { skipped: 'no-work-id' };
-      const d = await dy.detail(lw.douyin_id).catch(() => null);
-      if (!d || !d.secUid) return { skipped: 'detail-miss' };
-      sec = d.secUid;
-      this.db.prepare('UPDATE author SET sec_uid=?, dy_nickname=?, avatar_url=? WHERE id=?').run(d.secUid, d.nickname || '', d.avatar || a.avatar_url || '', a.id);
-      out.author++;
+      const cands = this.db.prepare("SELECT douyin_id FROM work WHERE author_id=? AND douyin_id<>'' ORDER BY mtime DESC LIMIT 5").all(authorId);
+      for (const lw of cands) {
+        const d = await dy.detail(lw.douyin_id).catch(() => null);
+        if (d && d.secUid) {
+          sec = d.secUid;
+          this.db.prepare(`UPDATE author SET sec_uid=?,
+            dy_nickname=CASE WHEN length(?)>0 THEN ? ELSE dy_nickname END,
+            avatar_url=CASE WHEN length(?)>0 THEN ? ELSE avatar_url END WHERE id=?`)
+            .run(d.secUid, d.nickname || '', d.nickname || '', d.avatar || '', d.avatar || '', a.id);
+          out.author++;
+          break;
+        }
+      }
+      if (!sec) return { skipped: 'detail-miss' };
     }
     const p = await dy.profile(sec).catch(() => null);
     if (p) {
       this.db.prepare(`UPDATE author SET dy_nickname=?, dy_signature=?, dy_work_count=?, dy_like_count=?,
-        dy_follower_count=?, dy_following_count=?, avatar_url=?, dy_synced_at=?,
+        dy_follower_count=?, dy_following_count=?,
+        avatar_url=CASE WHEN length(?)>0 THEN ? ELSE avatar_url END, dy_synced_at=?,
         douyin_id=CASE WHEN length(douyin_id)>0 THEN douyin_id ELSE ? END,
         uid=CASE WHEN length(uid)>0 THEN uid ELSE ? END
         WHERE id=?`)
         .run(p.nickname || '', p.signature || '', p.workCount || 0, p.likeCount || 0,
-          p.followerCount || 0, p.followingCount || 0, p.avatar || a.avatar_url || '', Date.now(),
+          p.followerCount || 0, p.followingCount || 0, p.avatar || '', p.avatar || '', Date.now(),
           p.douyinId || '', String(p.uid || ''), a.id);
       out.author++;
+      await this.ensureAvatar(a.id).catch(() => null);
     }
     let cursor = 0;
     for (let i = 0; i < pages; i++) {
@@ -708,7 +729,7 @@ function cleanTitle(name) {
 
 function mapAuthor(a) {
   return {
-    id: a.id, name: a.dy_nickname || a.name, localName: a.name, avatar: a.avatar_path,
+    id: a.id, name: a.name, localName: a.name, dyName: a.dy_nickname || '', avatar: a.avatar_path,
     uid: a.uid, douyin_id: a.douyin_id, secUid: a.sec_uid, signature: a.dy_signature || a.signature,
     workCount: a.work_count, likeCount: a.like_count, followerCount: a.follower_count, followingCount: a.following_count,
     dyWorkCount: a.dy_work_count, dyLikeCount: a.dy_like_count, dyFollowerCount: a.dy_follower_count,

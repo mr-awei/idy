@@ -196,7 +196,7 @@ async function renderAuthor(id) {
     <div class="author-head">
       <div class="author-row">${avatarHTML(a.name, 'big-avatar', a.id)}
         <div style="flex:1"><div class="author-name">${esc(a.name)}</div>
-          <div class="author-sub">抖音号：${esc(a.douyin_id || '--')} · UID：${esc(a.uid || '--')}${a.secUid ? ` · SEC_UID：${esc(a.secUid.slice(0, 18))}…` : ''}${a.localName && a.localName !== a.name ? ` · 本地目录：${esc(a.localName)}` : ''}</div>
+          <div class="author-sub">${a.dyName && a.dyName !== a.name ? `抖音当前昵称：${esc(a.dyName)} · ` : ''}抖音号：${esc(a.douyin_id || '--')} · UID：${esc(a.uid || '--')}${a.secUid ? ` · SEC_UID：${esc(a.secUid.slice(0, 18))}…` : ''}</div>
           <div class="mini-stats">
             <span><b>${fmtCount(a.dyWorkCount || a.workCount)}</b> 抖音作品</span>
             <span><b>${fmtCount(a.dyLikeCount || a.likeCount)}</b> 获赞</span>
@@ -316,7 +316,7 @@ async function renderSettings() {
       <div class="panel-row"><span class="k">素材体积</span><span class="v">${fmtBytes((s.bytes || 0))}</span></div>
       <div class="panel-row"><span class="k">数据库</span><span class="v">${esc(s.dbPath || '')}</span></div>
       <div class="panel-row"><span class="k">索引</span><span class="v">${s.authors} 作者 / ${fmtCount(s.works)} 视频 / ${fmtCount(s.albums)} 图集 / ${s.mixes} 合集</span><button class="btn sm" id="rebuildBtn">重建索引</button></div>
-      <div class="panel-row"><span class="k">抖音数据</span><span class="v" id="setDyVal">${dy.syncedAt ? '已同步 · ' + new Date(dy.syncedAt).toLocaleString() : '未同步'} · ${dy.authors} 位作者有 SEC_UID</span><button class="btn sm" id="dySyncAll">同步全部</button></div>
+      <div class="panel-row"><span class="k">作者资料采集</span><span class="v" id="setDyVal">${dy.syncedAt ? '上次采集 ' + new Date(dy.syncedAt).toLocaleString() : '尚未采集'} · 头像/简介/抖音号按需补齐，作者姓名保持本地名不变</span><button class="btn sm" id="dySyncAll">采集/更新</button></div>
       <div class="panel-row"><span class="k">账号与安全</span><span class="v">${dy.loggedIn ? '抖音已登录' : '未登录（登录入口已预留）'}</span><button class="btn sm ghost" onclick="toast('登录入口已预留，V1 暂未开放')">登录</button></div>
     </div>
     <div class="panel"><div class="panel-row"><span class="k">播放内核</span><span class="v">Chromium 原生 video（临时）；libmpv 将在 M0 接入</span></div>

@@ -75,3 +75,11 @@ npm run dist       # 生成 Windows 安装包到 release\
 抖音网页脚本会周期性把页面跳到 `bitbrowser://cc`（指纹浏览器探测/唤起）。普通 Chrome 静默丢弃，Electron 会转给 Windows ShellExecute，系统在无 handler 时弹出「获取打开此'bitbrowser'链接的应用」。
 
 修法：`main.js` 里对所有 webContents 拦截非 http(s)/file/idy 协议的 `will-navigate`、`will-frame-navigate`、`setWindowOpenHandler`，命中写 `data/nav-block.log`。系统侧可另加静默 handler（`tools/bbhook.vbs`）兜住其它程序，不需要时 `Remove-Item 'HKCU:\Software\Classes\bitbrowser' -Recurse` 删除。
+
+## 作者资料采集（2026-12-05）
+
+设置页「作者资料采集 · 采集/更新」会按 SEC_UID 拉 `user/profile/other`，补齐头像（下载缓存到 `data/cache/avatars`）、简介、抖音号、UID、作品数/获赞/粉丝/关注；缺失 SEC_UID 的作者用最近 5 条本地作品的 aweme id 逐条反查，私密/已删作品拿不到就跳过。
+
+作者姓名永远保持本地目录名：`author.name` 只由扫描写入，抖音改名只更新 `dy_nickname`，作者页标题显示原姓名，副行写「抖音当前昵称：xxx」。
+
+当前覆盖：99/102 位作者有头像文件、简介 96 位；剩下 3 位（49 / Sunshine / 奶瓶不ping）全部作品返回「因作品权限设置，暂时无法查看」，公开接口无法获得身份信息。
