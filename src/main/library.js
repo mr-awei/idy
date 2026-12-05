@@ -139,8 +139,11 @@ class Library {
       ['cover_from', 'TEXT'], ['dy_checked', 'INTEGER'],
       ['music_path', 'TEXT'], ['music_title', 'TEXT'], ['music_author', 'TEXT'],
       ['music_duration_ms', 'INTEGER DEFAULT 0'], ['music_at', 'INTEGER'], ['music_state', 'TEXT'],
-      ['shown_at', 'INTEGER'], ['shown_count', 'INTEGER DEFAULT 0'], ['dy_top', 'INTEGER DEFAULT 0']
+      ['shown_at', 'INTEGER'], ['shown_count', 'INTEGER DEFAULT 0'], ['dy_top', 'INTEGER DEFAULT 0'],
+      ['pin_at', 'INTEGER DEFAULT 0']
     ]);
+    // 旧的单条 pin_work_id 迁移成本地置顶标记（新逻辑用 work.pin_at，每位作者最多 10 条）
+    this.db.exec("UPDATE work SET pin_at=1 WHERE pin_at=0 AND id IN (SELECT pin_work_id FROM author WHERE pin_work_id IS NOT NULL AND pin_work_id<>'')");
     // 纯数字文件名标题没有意义，清掉（一次性，代价很小）
     this.db.exec("UPDATE work SET title='' WHERE length(title)>0 AND title NOT GLOB '*[^0-9]*'");
   }
@@ -347,7 +350,7 @@ class Library {
     if (prevScan) for (const w of works) if ((w.created_at || 0) > prevScan) newBy.set(w.author_id, (newBy.get(w.author_id) || 0) + 1);
     // 抖音置顶与作者手动置顶同样不能被重扫清掉
     const tops = db.prepare("SELECT douyin_id FROM work WHERE dy_top=1 AND douyin_id<>''").all().map((r) => r.douyin_id);
-    const pins = db.prepare("SELECT id,pin_work_id FROM author WHERE pin_work_id IS NOT NULL AND pin_work_id<>''").all();
+    const pins = db.prepare('SELECT id,pin_at FROM work WHERE pin_at>0').all();
     db.exec('BEGIN IMMEDIATE');
     try {
       db.exec("INSERT INTO work_fts(work_fts) VALUES('delete-all')");
@@ -368,8 +371,8 @@ class Library {
       const subA = db.prepare('UPDATE author SET subscribed=1, dy_new_count=? WHERE id=?');
       for (const [id, a] of subs) if (counts.has(id)) subA.run((a.dy_new_count || 0) + (newBy.get(id) || 0), id);
       if (pins.length) {
-        const setPin = db.prepare('UPDATE author SET pin_work_id=? WHERE id=?');
-        for (const p of pins) setPin.run(p.pin_work_id, p.id);
+        const setPin = db.prepare('UPDATE work SET pin_at=? WHERE id=?');
+        for (const p of pins) setPin.run(p.pin_at, p.id);
       }
       if (tops.length) {
         const setTop = db.prepare('UPDATE work SET dy_top=1 WHERE douyin_id=?');
@@ -422,13 +425,12 @@ class Library {
     if (authorId) { where.push('w.author_id=?'); args.push(authorId); }
     if (kind) { where.push('w.kind=?'); args.push(kind); }
     if (mixId) { where.push('w.mix_id=?'); args.push(mixId); }
-    const pin = authorId ? (this.db.prepare('SELECT pin_work_id FROM author WHERE id=?').get(authorId) || {}).pin_work_id : null;
     const order = authorId
-      ? `(w.dy_top=1 OR w.id=?) DESC, w.created_at ${sort === 'old' ? 'ASC' : 'DESC'}, w.id`
+      ? `(w.pin_at>0 OR w.dy_top=1) DESC, w.pin_at DESC, w.created_at ${sort === 'old' ? 'ASC' : 'DESC'}, w.id`
       : (sort === 'old' ? 'w.created_at ASC, w.id' : 'w.created_at DESC, w.id');
     const rows = this.db.prepare(`SELECT w.* FROM work w WHERE ${where.join(' AND ')} ORDER BY ${order} LIMIT ? OFFSET ?`)
-      .all(...args, ...(authorId ? [pin || ''] : []), limit, offset);
-    return rows.map((w) => ({ ...mapWork(w), pinned: !!(w.dy_top || (pin && w.id === pin)), dyTop: !!w.dy_top }));
+      .all(...args, limit, offset);
+    return rows.map((w) => ({ ...mapWork(w), pinned: !!(w.dy_top || w.pin_at > 0), dyTop: !!w.dy_top, userPin: !!w.pin_at }));
   }
 
   listFeatured(limit = 40, offset = 0) {
@@ -487,7 +489,8 @@ class Library {
     if (!row) return null;
     const work = mapWork(row);
     work.dyTop = !!row.dy_top;
-    work.pinned = !!row.dy_top || this.db.prepare('SELECT pin_work_id FROM author WHERE id=?').get(row.author_id)?.pin_work_id === id;
+    work.userPin = !!row.pin_at;
+    work.pinned = !!(row.dy_top || row.pin_at);
     work.images = this.db.prepare('SELECT idx,abs_path FROM work_image WHERE work_id=? ORDER BY idx').all(id);
     work.comments = this.listComments(id);
     return work;
@@ -502,31 +505,39 @@ class Library {
     if (!a) return null;
     return {
       ...mapAuthor(a),
-      pinWorkId: a.pin_work_id || '',
-      pins: this.db.prepare(`SELECT w.*, (w.id=?) user_pin FROM work w
-        WHERE w.author_id=? AND w.status='ok' AND (w.dy_top=1 OR w.id=?)
-        ORDER BY user_pin DESC, w.created_at DESC LIMIT 4`)
-        .all(a.pin_work_id || '', id, a.pin_work_id || '')
-        .map((w) => ({ ...mapWork(w), pinned: true, userPin: !!w.user_pin })),
+      pinCount: this.db.prepare("SELECT COUNT(*) c FROM work WHERE author_id=? AND status='ok' AND (pin_at>0 OR dy_top=1)").get(id).c,
+      userPinCount: this.db.prepare('SELECT COUNT(*) c FROM work WHERE author_id=? AND status=\'ok\' AND pin_at>0').get(id).c,
+      pins: this.db.prepare(`SELECT w.* FROM work w
+        WHERE w.author_id=? AND w.status='ok' AND (w.pin_at>0 OR w.dy_top=1)
+        ORDER BY w.pin_at DESC, w.dy_top DESC, w.created_at DESC LIMIT 12`)
+        .all(id)
+        .map((w) => ({ ...mapWork(w), pinned: true, userPin: !!w.pin_at })),
       mixes: this.db.prepare('SELECT * FROM mix WHERE author_id=? ORDER BY item_count DESC').all(id).map((m) => ({
         id: m.id, authorId: m.author_id, title: m.title, itemCount: m.item_count, cover: m.cover_path
       }))
     };
   }
 
-  setAuthorPin(authorId, workId) {
-    this.db.prepare('UPDATE author SET pin_work_id=? WHERE id=?').run(workId || '', authorId);
-    return { ok: true, pin: workId || '' };
+  // 本地置顶：每位作者最多 10 条，on=false 取消
+  setAuthorPin(authorId, workId, on) {
+    const w = this.db.prepare('SELECT id,author_id,pin_at FROM work WHERE id=?').get(workId);
+    if (!w || w.author_id !== authorId) return { ok: false, msg: '作品不属于该作者' };
+    const count = this.db.prepare('SELECT COUNT(*) c FROM work WHERE author_id=? AND pin_at>0').get(authorId).c;
+    const want = on === undefined ? !w.pin_at : !!on;
+    if (want && !w.pin_at && count >= 10) return { ok: false, msg: '每位作者最多置顶 10 条' };
+    this.db.prepare('UPDATE work SET pin_at=? WHERE id=?').run(want ? Date.now() : 0, workId);
+    const n = this.db.prepare('SELECT COUNT(*) c FROM work WHERE author_id=? AND pin_at>0').get(authorId).c;
+    return { ok: true, pinned: want, count: n };
   }
 
   // 作者时间线：按月聚合，供右侧时间轴快速跳转（cum 为比该月新的作品数）
   timeline(authorId) {
     const rows = this.db.prepare(`SELECT CAST(strftime('%Y', created_at/1000,'unixepoch','localtime') AS INTEGER) y,
-      CAST(strftime('%m', created_at/1000,'unixepoch','localtime') AS INTEGER) m, COUNT(*) n
+      CAST(strftime('%m', created_at/1000,'unixepoch','localtime') AS INTEGER) m, COUNT(*) n, MAX(created_at) ts
       FROM work WHERE author_id=? AND status='ok' AND created_at>0
       GROUP BY y,m ORDER BY y DESC,m DESC`).all(authorId);
     let cum = 0;
-    return rows.map((r) => { const out = { year: r.y, month: r.m, n: r.n, cum }; cum += r.n; return out; });
+    return rows.map((r) => { const out = { year: r.y, month: r.m, n: r.n, cum, ts: r.ts }; cum += r.n; return out; });
   }
 
   search(text, { limit = 60, kind = null } = {}) {

@@ -360,7 +360,7 @@ app.whenReady().then(async () => {
 
   // ---------- 订阅 / 统计 ----------
   ipcMain.handle('author:sub', (_e, id) => lib.toggleSubscribe(id));
-  ipcMain.handle('author:pin', (_e, id, workId) => lib.setAuthorPin(id, workId));
+  ipcMain.handle('author:pin', (_e, id, workId, on) => lib.setAuthorPin(id, workId, on));
   ipcMain.handle('author:timeline', (_e, id) => lib.timeline(id));
   ipcMain.handle('author:updates', () => lib.subscribedUpdates());
   ipcMain.handle('author:updatesClear', () => lib.clearUpdates());
@@ -508,6 +508,11 @@ app.whenReady().then(async () => {
   ipcMain.on('win:min', () => win && win.minimize());
   ipcMain.on('win:max', () => { if (win) win.isMaximized() ? win.unmaximize() : win.maximize(); });
   ipcMain.on('win:close', () => win && win.close());
+  ipcMain.handle('win:pos', () => (win && !win.isDestroyed() ? win.getPosition() : [0, 0]));
+  ipcMain.on('win:move', (_e, x, y) => {
+    if (!win || win.isDestroyed() || win.isMaximized()) return;
+    win.setPosition(Math.round(x), Math.round(y));
+  });
 
   createWindow();
   armAutoScan();

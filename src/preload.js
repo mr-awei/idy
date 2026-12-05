@@ -54,7 +54,7 @@ contextBridge.exposeInMainWorld('idy', {
   colWorks: (id, offset, limit) => ipcRenderer.invoke('col:works', id, offset, limit),
   colOfWork: (workId) => ipcRenderer.invoke('col:ofWork', workId),
   subAuthor: (id) => ipcRenderer.invoke('author:sub', id),
-  pinWork: (authorId, workId) => ipcRenderer.invoke('author:pin', authorId, workId),
+  pinWork: (authorId, workId, on) => ipcRenderer.invoke('author:pin', authorId, workId, on),
   authorTimeline: (id) => ipcRenderer.invoke('author:timeline', id),
   subUpdates: () => ipcRenderer.invoke('author:updates'),
   clearUpdates: () => ipcRenderer.invoke('author:updatesClear'),
@@ -76,5 +76,7 @@ contextBridge.exposeInMainWorld('idy', {
   onWinState: (cb) => ipcRenderer.on('win:state', (_e, s) => cb(s)),
   winMin: () => ipcRenderer.send('win:min'),
   winMax: () => ipcRenderer.send('win:max'),
-  winClose: () => ipcRenderer.send('win:close')
+  winClose: () => ipcRenderer.send('win:close'),
+  winPos: () => ipcRenderer.invoke('win:pos'),
+  winMove: (x, y) => ipcRenderer.send('win:move', x, y)
 });
