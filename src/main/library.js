@@ -95,7 +95,7 @@ class Library {
       );
 
       CREATE VIRTUAL TABLE IF NOT EXISTS work_fts USING fts5(
-        title, author_name, filename, content='work', content_rowid='rowid',
+        title, author_name, filename, dy_desc, content='work', content_rowid='rowid',
         tokenize='trigram'
       );
 
@@ -140,8 +140,15 @@ class Library {
       ['music_path', 'TEXT'], ['music_title', 'TEXT'], ['music_author', 'TEXT'],
       ['music_duration_ms', 'INTEGER DEFAULT 0'], ['music_at', 'INTEGER'], ['music_state', 'TEXT'],
       ['shown_at', 'INTEGER'], ['shown_count', 'INTEGER DEFAULT 0'], ['dy_top', 'INTEGER DEFAULT 0'],
-      ['pin_at', 'INTEGER DEFAULT 0']
+      ['pin_at', 'INTEGER DEFAULT 0'], ['dy_create_time', 'INTEGER DEFAULT 0']
     ]);
+    // FTS 老表没有 dy_desc 列，重建一次（trigram 分词，3 字以上中文可直接 MATCH）
+    const fts = this.db.prepare("SELECT sql FROM sqlite_master WHERE name='work_fts'").get();
+    if (fts && !String(fts.sql).includes('dy_desc')) {
+      this.db.exec("DROP TABLE IF EXISTS work_fts");
+      this.db.exec(`CREATE VIRTUAL TABLE work_fts USING fts5(title, author_name, filename, dy_desc, content='work', content_rowid='rowid', tokenize='trigram')`);
+      this.db.exec("INSERT INTO work_fts(work_fts) VALUES('rebuild')");
+    }
     // 旧的单条 pin_work_id 迁移成本地置顶标记（新逻辑用 work.pin_at，每位作者最多 10 条）
     this.db.exec("UPDATE work SET pin_at=1 WHERE pin_at=0 AND id IN (SELECT pin_work_id FROM author WHERE pin_work_id IS NOT NULL AND pin_work_id<>'')");
     // 纯数字文件名标题没有意义，清掉（一次性，代价很小）
@@ -351,6 +358,8 @@ class Library {
     // 抖音置顶与作者手动置顶同样不能被重扫清掉
     const tops = db.prepare("SELECT douyin_id FROM work WHERE dy_top=1 AND douyin_id<>''").all().map((r) => r.douyin_id);
     const pins = db.prepare('SELECT id,pin_at FROM work WHERE pin_at>0').all();
+    // 抖音真实发布时间/置顶一样要跨重扫保留
+    const dates = db.prepare('SELECT id,dy_create_time FROM work WHERE dy_create_time>0').all();
     db.exec('BEGIN IMMEDIATE');
     try {
       db.exec("INSERT INTO work_fts(work_fts) VALUES('delete-all')");
@@ -377,6 +386,10 @@ class Library {
       if (tops.length) {
         const setTop = db.prepare('UPDATE work SET dy_top=1 WHERE douyin_id=?');
         for (const t of tops) setTop.run(t);
+      }
+      if (dates.length) {
+        const setDate = db.prepare('UPDATE work SET dy_create_time=? WHERE id=?');
+        for (const d of dates) setDate.run(d.dy_create_time, d.id);
       }
 
       const insI = db.prepare('INSERT INTO work_image(work_id,idx,rel_path,abs_path) VALUES(?,?,?,?)');
@@ -426,8 +439,8 @@ class Library {
     if (kind) { where.push('w.kind=?'); args.push(kind); }
     if (mixId) { where.push('w.mix_id=?'); args.push(mixId); }
     const order = authorId
-      ? `(w.pin_at>0 OR w.dy_top=1) DESC, w.pin_at DESC, w.created_at ${sort === 'old' ? 'ASC' : 'DESC'}, w.id`
-      : (sort === 'old' ? 'w.created_at ASC, w.id' : 'w.created_at DESC, w.id');
+      ? `(w.pin_at>0 OR w.dy_top=1) DESC, w.pin_at DESC, COALESCE(NULLIF(w.dy_create_time,0),w.created_at) ${sort === 'old' ? 'ASC' : 'DESC'}, w.id`
+      : (sort === 'old' ? 'COALESCE(NULLIF(w.dy_create_time,0),w.created_at) ASC, w.id' : 'COALESCE(NULLIF(w.dy_create_time,0),w.created_at) DESC, w.id');
     const rows = this.db.prepare(`SELECT w.* FROM work w WHERE ${where.join(' AND ')} ORDER BY ${order} LIMIT ? OFFSET ?`)
       .all(...args, limit, offset);
     return rows.map((w) => ({ ...mapWork(w), pinned: !!(w.dy_top || w.pin_at > 0), dyTop: !!w.dy_top, userPin: !!w.pin_at }));
@@ -436,10 +449,10 @@ class Library {
   listFeatured(limit = 40, offset = 0) {
     const rows = this.db.prepare(`
       WITH ranked AS (
-        SELECT w.*, ROW_NUMBER() OVER (PARTITION BY w.author_id ORDER BY w.created_at DESC) rn
+        SELECT w.*, ROW_NUMBER() OVER (PARTITION BY w.author_id ORDER BY COALESCE(NULLIF(w.dy_create_time,0),w.created_at) DESC) rn
         FROM work w WHERE w.status='ok'
       )
-      SELECT * FROM ranked WHERE rn<=4 ORDER BY created_at DESC LIMIT ? OFFSET ?`).all(limit, offset);
+      SELECT * FROM ranked WHERE rn<=4 ORDER BY COALESCE(NULLIF(dy_create_time,0),created_at) DESC LIMIT ? OFFSET ?`).all(limit, offset);
     return rows.map(mapWork);
   }
 
@@ -454,7 +467,7 @@ class Library {
     const args = [now - 72 * 3600 * 1000, now - 24 * 3600 * 1000];
     let sql;
     if (mode === 'featured') {
-      sql = `WITH ranked AS (SELECT w.*, ROW_NUMBER() OVER (PARTITION BY w.author_id ORDER BY w.created_at DESC) rn
+      sql = `WITH ranked AS (SELECT w.*, ROW_NUMBER() OVER (PARTITION BY w.author_id ORDER BY COALESCE(NULLIF(w.dy_create_time,0),w.created_at) DESC) rn
         FROM work w WHERE w.status='ok'${kind ? ' AND w.kind=?' : ''})
         SELECT w.id AS id, ${wt} AS wt FROM ranked w LEFT JOIN watch h ON h.work_id=w.id WHERE w.rn<=4`;
       if (kind) args.push(kind);
@@ -492,7 +505,6 @@ class Library {
     work.userPin = !!row.pin_at;
     work.pinned = !!(row.dy_top || row.pin_at);
     work.images = this.db.prepare('SELECT idx,abs_path FROM work_image WHERE work_id=? ORDER BY idx').all(id);
-    work.comments = this.listComments(id);
     return work;
   }
 
@@ -509,7 +521,7 @@ class Library {
       userPinCount: this.db.prepare('SELECT COUNT(*) c FROM work WHERE author_id=? AND status=\'ok\' AND pin_at>0').get(id).c,
       pins: this.db.prepare(`SELECT w.* FROM work w
         WHERE w.author_id=? AND w.status='ok' AND (w.pin_at>0 OR w.dy_top=1)
-        ORDER BY w.pin_at DESC, w.dy_top DESC, w.created_at DESC LIMIT 12`)
+        ORDER BY w.pin_at DESC, w.dy_top DESC, COALESCE(NULLIF(w.dy_create_time,0),w.created_at) DESC LIMIT 12`)
         .all(id)
         .map((w) => ({ ...mapWork(w), pinned: true, userPin: !!w.pin_at })),
       mixes: this.db.prepare('SELECT * FROM mix WHERE author_id=? ORDER BY item_count DESC').all(id).map((m) => ({
@@ -532,39 +544,101 @@ class Library {
 
   // 作者时间线：按月聚合，供右侧时间轴快速跳转（cum 为比该月新的作品数）
   timeline(authorId) {
-    const rows = this.db.prepare(`SELECT CAST(strftime('%Y', created_at/1000,'unixepoch','localtime') AS INTEGER) y,
-      CAST(strftime('%m', created_at/1000,'unixepoch','localtime') AS INTEGER) m, COUNT(*) n, MAX(created_at) ts
-      FROM work WHERE author_id=? AND status='ok' AND created_at>0
+    const rows = this.db.prepare(`SELECT CAST(strftime('%Y', COALESCE(NULLIF(dy_create_time,0),created_at)/1000,'unixepoch','localtime') AS INTEGER) y,
+      CAST(strftime('%m', COALESCE(NULLIF(dy_create_time,0),created_at)/1000,'unixepoch','localtime') AS INTEGER) m, COUNT(*) n,
+      SUM(CASE WHEN pin_at>0 OR dy_top=1 THEN 1 ELSE 0 END) pins,
+      MAX(COALESCE(NULLIF(dy_create_time,0),created_at)) ts
+      FROM work WHERE author_id=? AND status='ok' AND COALESCE(NULLIF(dy_create_time,0),created_at)>0
       GROUP BY y,m ORDER BY y DESC,m DESC`).all(authorId);
     let cum = 0;
-    return rows.map((r) => { const out = { year: r.y, month: r.m, n: r.n, cum, ts: r.ts }; cum += r.n; return out; });
+    return rows.map((r) => { const out = { year: r.y, month: r.m, n: r.n, pins: r.pins, cum, ts: r.ts }; cum += r.n - r.pins; return out; });
   }
 
   search(text, { limit = 60, kind = null } = {}) {
     const s = String(text || '').trim();
     if (!s) return { total: 0, items: [], authors: [], collections: [] };
     const like = '%' + s + '%';
+    const order = 'COALESCE(NULLIF(w.dy_create_time,0),w.created_at) DESC';
     try {
-      // 标题 / 抖音文案 / 文件名 / 作者名 / 合集名 一起匹配，短词也能命中
-      const rows = this.db.prepare(`SELECT w.* FROM work w
-        LEFT JOIN collection_item ci ON ci.work_id=w.id
-        LEFT JOIN collection c ON c.id=ci.collection_id
-        WHERE w.status='ok' AND (w.title LIKE ? OR w.dy_desc LIKE ? OR w.filename LIKE ?
-          OR w.author_name LIKE ? OR c.name LIKE ?)
-        ${kind ? 'AND w.kind=?' : ''}
-        GROUP BY w.id ORDER BY w.created_at DESC LIMIT ?`)
-        .all(...(kind ? [like, like, like, like, like, kind, limit] : [like, like, like, like, like, limit]));
+      let rows;
+      // 3 字以上走 FTS5 trigram（标题/文案/文件名/作者），短词退化 LIKE，且不再 JOIN 合集避免重复行
+      if ([...s].length >= 3) {
+        const q = '"' + s.replace(/"/g, '""') + '"';
+        rows = this.db.prepare(`SELECT w.* FROM work_fts f JOIN work w ON w.rowid=f.rowid
+          WHERE f.work_fts MATCH ? AND w.status='ok' ${kind ? 'AND w.kind=?' : ''}
+          ORDER BY ${order} LIMIT ?`)
+          .all(...(kind ? [q, kind, limit] : [q, limit]));
+      } else {
+        rows = this.db.prepare(`SELECT w.* FROM work w WHERE w.status='ok'
+          AND (w.title LIKE ? OR w.dy_desc LIKE ? OR w.filename LIKE ? OR w.author_name LIKE ?
+            OR EXISTS(SELECT 1 FROM collection_item ci JOIN collection c ON c.id=ci.collection_id
+                      WHERE ci.work_id=w.id AND c.name LIKE ?))
+          ${kind ? 'AND w.kind=?' : ''} ORDER BY ${order} LIMIT ?`)
+          .all(...(kind ? [like, like, like, like, like, kind, limit] : [like, like, like, like, like, limit]));
+      }
       const authors = this.db.prepare('SELECT * FROM author WHERE name LIKE ? OR dy_nickname LIKE ? LIMIT 12')
         .all(like, like).map((a) => ({ id: a.id, name: a.name, dyName: a.dy_nickname || '', avatar: a.avatar_path, workCount: a.work_count }));
       const collections = this.db.prepare(`SELECT c.id,c.name,c.kind,(SELECT COUNT(*) FROM collection_item i WHERE i.collection_id=c.id) n
         FROM collection c WHERE c.name LIKE ? LIMIT 12`).all(like)
         .map((c) => ({ id: c.id, name: c.name, kind: c.kind, count: c.n }));
-      const total = this.db.prepare(`SELECT COUNT(*) n FROM work w WHERE w.status='ok' AND
-        (w.title LIKE ? OR w.dy_desc LIKE ? OR w.filename LIKE ? OR w.author_name LIKE ?)`).get(like, like, like, like).n;
-      return { total, items: rows.map(mapWork), authors, collections };
+      return { total: rows.length, items: rows.map(mapWork), authors, collections };
     } catch (e) {
       return { total: 0, items: [], error: e.message, authors: [], collections: [] };
     }
+  }
+
+  // 把外部文件夹（拖入的目录）里的视频/图集按“子目录=作者”入库
+  async importPaths(paths) {
+    const out = { authors: 0, works: 0, skipped: 0 };
+    const roots = paths.filter((p) => fs.existsSync(p));
+    const upsert = this.db.prepare(`INSERT INTO work(id,author_id,author_name,douyin_id,kind,title,filename,rel_path,abs_path,size,mtime,duration_ms,width,height,cover_path,mix_id,year,quarter,created_at,status)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET abs_path=excluded.abs_path,size=excluded.size,mtime=excluded.mtime,title=excluded.title`);
+    const upsertA = this.db.prepare(`INSERT INTO author(id,name,dir_rel,avatar_path,uid,douyin_id,signature,work_count,like_count,follower_count,following_count,sec_uid,avatar_url,dy_work_count,last_aweme_id,last_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET name=excluded.name,last_at=excluded.last_at`);
+    const walk = async (dir, depth) => {
+      let ents = [];
+      try { ents = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
+      const vids = [], imgs = [];
+      for (const e of ents) if (e.isFile()) {
+        const ext = path.extname(e.name).toLowerCase();
+        if (VIDEO_EXT.has(ext)) vids.push(e.name); else if (IMAGE_EXT.has(ext)) imgs.push(e.name);
+      }
+      if (vids.length || imgs.length >= 2) {
+        const authorName = path.basename(dir) || '导入';
+        const aid = idOf('author:' + authorName);
+        const st = await fsp.stat(dir).catch(() => ({ mtimeMs: Date.now() }));
+        upsertA.run(aid, authorName, path.basename(dir), null, '', '', '', 0, 0, 0, 0, '', '', 0, '', st.mtimeMs || Date.now());
+        out.authors++;
+        if (vids.length) {
+          const name = vids[0];
+          const w = await fsp.stat(path.join(dir, name)).catch(() => ({ size: 0, mtimeMs: Date.now() }));
+          upsert.run(idOf('import:' + dir + '/' + name), aid, authorName, '', 'video', cleanTitle(path.basename(dir)), name, name,
+            path.join(dir, name), w.size || 0, w.mtimeMs || Date.now(), 0, 0, 0, null, null, 0, 0, w.mtimeMs || Date.now(), 'ok');
+          out.works++;
+        }
+        if (imgs.length >= 2) {
+          const name = imgs[0];
+          const w = await fsp.stat(path.join(dir, name)).catch(() => ({ size: 0, mtimeMs: Date.now() }));
+          upsert.run(idOf('import:' + dir + '/' + name), aid, authorName, '', 'album', cleanTitle(path.basename(dir)), name, name,
+            path.join(dir, name), 0, w.mtimeMs || Date.now(), 0, 0, 0, null, null, 0, 0, w.mtimeMs || Date.now(), 'ok');
+          out.works++;
+        }
+      }
+      if (depth < 3) for (const e of ents) if (e.isDirectory()) await walk(path.join(dir, e.name), depth + 1);
+    };
+    for (const p of roots) {
+      const st = await fsp.stat(p).catch(() => null);
+      if (!st) { out.skipped++; continue; }
+      if (st.isDirectory()) await walk(p, 0);
+      else {
+        const dir = path.dirname(p);
+        await walk(dir, 0);
+      }
+    }
+    try { this.db.exec("INSERT INTO work_fts(work_fts) VALUES('rebuild')"); } catch { }
+    return out;
   }
 
   toggleFav(workId) {
@@ -605,20 +679,6 @@ class Library {
   listHistory(limit = 200) {
     return this.db.prepare('SELECT w.*, h.pos_ms, h.dur_ms, h.updated_at FROM watch h JOIN work w ON w.id=h.work_id ORDER BY h.updated_at DESC LIMIT ?').all(limit)
       .map((r) => ({ ...mapWork(r), posMs: r.pos_ms, durMs: r.dur_ms, watchedAt: r.updated_at }));
-  }
-
-  listComments(workId) {
-    return this.db.prepare('SELECT * FROM comment WHERE work_id=? ORDER BY created_at DESC LIMIT 100').all(workId).map((c) => ({
-      id: c.id, user: c.user_name || '我', text: c.text, likes: c.like_count, at: c.created_at
-    }));
-  }
-
-  addComment(workId, text) {
-    const clean = String(text || '').trim().slice(0, 500);
-    if (!clean) return null;
-    const id = idOf('c:' + workId + ':' + Date.now() + ':' + Math.random());
-    this.db.prepare('INSERT INTO comment(id,work_id,user_name,text,like_count,created_at) VALUES(?,?,?,?,?,?)').run(id, workId, '我', clean, 0, Date.now());
-    return { id, user: '我', text: clean, likes: 0, at: Date.now() };
   }
 
   async ensureThumb(workId) {
@@ -731,6 +791,19 @@ class Library {
 
   markMusic(rowId, state) {
     this.db.prepare('UPDATE work SET music_state=?, music_at=? WHERE id=?').run(state, Date.now(), rowId);
+  }
+
+  // 手动给图集指定本地音频（复制进 data/music，避免原文件被移动后失效）
+  setMusicFile(workId, srcFile) {
+    const row = this.db.prepare('SELECT id,kind FROM work WHERE id=?').get(workId);
+    if (!row || !srcFile || !fs.existsSync(srcFile)) return { ok: false, msg: '文件不存在' };
+    const dir = path.join(this.dataDir, 'music');
+    fs.mkdirSync(dir, { recursive: true });
+    const out = path.join(dir, workId + path.extname(srcFile).toLowerCase());
+    fs.copyFileSync(srcFile, out);
+    this.db.prepare(`UPDATE work SET music_path=?, music_title=?, music_author='本地', music_at=?, music_state='ok' WHERE id=?`)
+      .run(out, path.basename(srcFile, path.extname(srcFile)), Date.now(), workId);
+    return { ok: true, file: out, title: path.basename(srcFile) };
   }
 
   // 图文背景音乐：aweme/detail 被签名校验拦了，改走图文页 HTML 里的 SSR 音乐路径，
@@ -891,11 +964,11 @@ class Library {
       const page = await dy.posts(sec, cursor).catch(() => null);
       if (!page || !page.items.length) break;
       const upd = this.db.prepare(`UPDATE work SET dy_desc=?, dy_likes=?, dy_comments=?, dy_collects=?,
-        dy_shares=?, dy_plays=?, dy_cover_url=?, dy_duration_ms=?, dy_synced_at=?, dy_top=?
+        dy_shares=?, dy_plays=?, dy_cover_url=?, dy_duration_ms=?, dy_synced_at=?, dy_top=?, dy_create_time=?
         WHERE author_id=? AND douyin_id=?`);
       for (const w of page.items) {
         const r = upd.run(w.desc, w.likes, w.comments, w.collects, w.shares, w.plays,
-          w.coverUrl || '', w.durationMs || 0, Date.now(), w.isTop ? 1 : 0, a.id, w.awemeId);
+          w.coverUrl || '', w.durationMs || 0, Date.now(), w.isTop ? 1 : 0, w.createTime || 0, a.id, w.awemeId);
         if (r.changes) out.works += r.changes;
       }
       if (!page.hasMore) break;
@@ -1040,7 +1113,9 @@ function mapWork(w) {
     size: w.size, mtime: w.mtime, durationMs: w.duration_ms || w.dy_duration_ms || 0, width: w.width, height: w.height,
     likes: w.dy_likes || 0, commentsCount: w.dy_comments || 0, collects: w.dy_collects || 0,
     shares: w.dy_shares || 0, plays: w.dy_plays || 0, syncedAt: w.dy_synced_at,
-    mixId: w.mix_id, year: w.year, quarter: w.quarter, createdAt: w.created_at,
+    mixId: w.mix_id, year: w.year, quarter: w.quarter,
+    createdAt: w.dy_create_time || w.created_at,
+    dyCreatedAt: w.dy_create_time || 0, fileCreatedAt: w.created_at,
     cover: 'idy://thumb/' + w.id, media: 'idy://media/' + w.id
   };
 }

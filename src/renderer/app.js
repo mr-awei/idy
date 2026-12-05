@@ -69,6 +69,13 @@ function authorAvatar(authorId) {
   return authorId ? `idy://avatar/${authorId}` : '';
 }
 
+let HY = '';
+function hy(s) {
+  const e = esc(s);
+  if (!HY) return e;
+  const q = esc(HY).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return e.replace(new RegExp(q, 'gi'), (m) => `<mark class="hl">${m}</mark>`);
+}
 function cardHTML(w) {
   const badge = w.kind === 'album' ? '<span class="badge album">图集</span>' : (w.mixId ? '<span class="badge mix">合集</span>' : '');
   const pin = w.pinned ? '<span class="badge pin">置顶</span>' : '';
@@ -82,8 +89,8 @@ function cardHTML(w) {
       <div class="cov-bot">${likes}${w.durationMs ? `<span class="dur">${fmtDur(w.durationMs)}</span>` : ''}</div>
     </div>
     <div class="card-info">
-      <div class="card-desc">${esc(text)}</div>
-      <div class="card-author"><span class="avatar" style="width:20px;height:20px;font-size:9px"><img src="idy://avatar/${w.authorId}" loading="lazy" onerror="this.remove()">${esc((w.author || '?')[0])}</span><span data-author="${w.authorId}">${esc(w.author)}</span><span class="date">${fmtDate(w.createdAt)}</span></div>
+      <div class="card-desc">${hy(text)}</div>
+      <div class="card-author"><span class="avatar" style="width:20px;height:20px;font-size:9px"><img src="idy://avatar/${w.authorId}" loading="lazy" onerror="this.remove()">${esc((w.author || '?')[0])}</span><span data-author="${w.authorId}">${hy(w.author)}</span><span class="date">${fmtDate(w.createdAt)}</span></div>
     </div>
   </div>`;
 }
@@ -143,6 +150,24 @@ class VirtualFeed {
     this.scroll(true);
   }
 
+  async jumpToDate(y, m) {
+    const hit = (w) => !w.pinned && (() => { const d = new Date(w.createdAt || 0); return d.getFullYear() === y && d.getMonth() + 1 === m; })();
+    let guard = 60;
+    let idx = this.items.findIndex(hit);
+    while (idx < 0 && !this.done && guard-- > 0) { await this.loadMore(); idx = this.items.findIndex(hit); }
+    if (idx < 0) return;
+    await this.jumpTo(idx);
+    // 用实际渲染出的首卡反推真实顶端索引，逐次校正
+    for (let k = 0; k < 4; k++) {
+      await new Promise((r) => setTimeout(r, 120));
+      const first = document.querySelector('#vgrid .card');
+      const realIdx = first ? this.items.findIndex((w) => w.id === first.dataset.work) : -1;
+      if (realIdx < 0 || Math.abs(realIdx - idx) < this.cols) break;
+      this.page.scrollTop += Math.floor((idx - realIdx) / this.cols) * this.rowH;
+      this.scroll(true);
+    }
+  }
+
   layout() {
     const vspace = $('#vspace');
     const vgrid = $('#vgrid');
@@ -182,6 +207,7 @@ class VirtualFeed {
     const slice = this.items.slice(start * this.cols, end * this.cols);
     vgrid.style.top = start * this.rowH + 'px';
     vgrid.innerHTML = slice.length ? slice.map(cardHTML).join('') : '';
+    if (typeof SEL !== 'undefined' && SEL.ids.size) vgrid.querySelectorAll('.card').forEach((c) => c.classList.toggle('sel', SEL.ids.has(c.dataset.work)));
     if (page.scrollTop + viewport > vTop + (this.items.length / this.cols) * this.rowH - 700) this.loadMore();
   }
 }
@@ -195,7 +221,8 @@ function feedPage(mode) {
   const sub = mode === 'featured' ? '每位作者取最新 4 条，每次进入重新洗牌' : '每次进入重新洗牌 · 没看过的优先 · 看完的降权';
   return `<div class="feed-head"><div class="feed-title"><h2>${title}</h2><div class="desc">${sub}</div>
     <div class="right-tools"><span class="muted" id="feedCount"></span>
-      <div class="seg"><button data-density="dense">密</button><button data-density="std">标准</button><button data-density="loose">疏</button></div></div></div>
+      <div class="seg"><button data-density="dense">密</button><button data-density="std">标准</button><button data-density="loose">疏</button></div>
+      <button class="btn sm ghost" id="selMode">多选</button></div></div>
     <div class="chips"><div class="chip active" data-kind="">全部</div><div class="chip" data-kind="video">视频</div><div class="chip" data-kind="album">图集</div></div></div>
     <div class="vwrap"><div class="vspace" id="vspace"><div class="vgrid" id="vgrid"></div></div></div>
     <button class="fab" id="feedRefresh" title="换一批">↻</button>`;
@@ -214,6 +241,13 @@ function startFeed(mode) {
   });
   const rf = $('#feedRefresh');
   if (rf) rf.onclick = () => build();
+  const sm = $('#selMode');
+  if (sm) sm.onclick = () => {
+    SEL.on = !SEL.on;
+    sm.textContent = SEL.on ? '退出多选' : '多选';
+    if (!SEL.on) { SEL.ids.clear(); selBar(); $$('#vgrid .card.sel').forEach((c) => c.classList.remove('sel')); }
+    toast(SEL.on ? '点卡片多选 · 再点一次取消' : '已退出多选');
+  };
   $$('[data-density]').forEach((b) => b.onclick = () => {
     setDensity(b.dataset.density); setDensityUI();
     if (feed) feed.layout();
@@ -275,7 +309,7 @@ async function renderAuthor(id) {
       ${a.syncedAt ? `<div class="muted" style="margin-top:6px;font-size:11px">抖音数据同步于 ${new Date(a.syncedAt).toLocaleString()}</div>` : ''}
     </div>
     <div class="author-tabs"><div class="t on" data-atab="works">本地作品 ${a.workCount}</div><div class="t" data-atab="mixes">合集 ${a.mixes.length}</div></div>
-    <div class="a-timeline" id="aTimeline">${tl.length ? `<div class="atl-items">${tl.map((t, i) => `<div class="atl-item" data-tl="${i}"><span class="atl-date">${fmtYmd(t.ts)}</span><i class="atl-dot"></i></div>`).join('')}</div>` : ''}</div>
+    <div class="a-timeline" id="aTimeline">${tl.length ? `<div class="atl-items">${tl.map((t, i) => `${i === 0 || tl[i - 1].year !== t.year ? `<div class="atl-year">${t.year}</div>` : ''}<div class="atl-item" data-tl="${i}"><span class="atl-date">${fmtYmd(t.ts)}</span><i class="atl-dot" style="width:${5 + Math.min(5, Math.ceil(t.n / 8))}px;height:${5 + Math.min(5, Math.ceil(t.n / 8))}px"></i></div>`).join('')}</div>` : ''}</div>
     <div id="authorBody"></div>`;
 
   $('#subBtn').onclick = async () => {
@@ -319,22 +353,28 @@ async function renderAuthor(id) {
     $$('.atl-item', page).forEach((x) => x.classList.toggle('on', Number(x.dataset.tl) === i));
   };
   const tlByScroll = () => {
-    if (!curFeed || !curFeed.rowH) return;
-    const vspace = $('#vspace');
-    if (!vspace) return;
-    const vTop = vspace.getBoundingClientRect().top - page.getBoundingClientRect().top + page.scrollTop;
-    const idx = Math.max(0, Math.round(Math.max(0, page.scrollTop - vTop) / curFeed.rowH) * curFeed.cols - a.pinCount);
-    const i = tl.findIndex((t) => idx >= t.cum && idx < t.cum + t.n);
+    const d = document.querySelector('#vgrid .card .date')?.textContent || '';
+    const m = d.match(/^(\d{4})-(\d{2})/);
+    if (!m) return;
+    const i = tl.findIndex((t) => t.year === Number(m[1]) && t.month === Number(m[2]));
     if (i >= 0) markTl(i);
   };  if (window._tlScroll) page.removeEventListener('scroll', window._tlScroll);
   window._tlScroll = tlByScroll;
   page.addEventListener('scroll', tlByScroll, { passive: true });
+  const markTop = () => {
+    const d = document.querySelector('#vgrid .card .date')?.textContent || '';
+    const m = d.match(/^(\d{4})-(\d{2})/);
+    if (!m) return;
+    const i = tl.findIndex((t) => t.year === Number(m[1]) && t.month === Number(m[2]));
+    if (i >= 0) markTl(i);
+  };
   $$('[data-tl]', page).forEach((el) => el.onclick = async () => {
     const t = tl[Number(el.dataset.tl)];
     if (!curFeed || !t) return;
     markTl(Number(el.dataset.tl));
     toast(`跳到 ${fmtYmd(t.ts)} 起的作品`);
-    await curFeed.jumpTo(a.pinCount + t.cum);
+    await curFeed.jumpToDate(t.year, t.month);
+    markTop();
   });
   showWorks();
 }
@@ -346,6 +386,7 @@ async function renderMix(id) {
 }
 
 async function renderSearch(query, tab = 'all') {
+  HY = query;
   const res = await window.idy.search(query, { limit: 80 });
   const page = $('#page');
   const works = tab === 'author' ? [] : res.items.filter((w) => tab === 'video' ? w.kind === 'video' : tab === 'album' ? w.kind === 'album' : true);
@@ -413,10 +454,17 @@ async function renderMe() {
 async function renderDyList(kind) {
   const title = { liked: '我的点赞', collections: '我的收藏', following: '我的关注' }[kind] || '抖音列表';
   const page = $('#page');
+  const cacheKey = 'idy-dy-' + kind;
+  const cached = (() => { try { return JSON.parse(localStorage.getItem(cacheKey) || '{}'); } catch { return {}; } })();
   page.innerHTML = pageShell(title, '数据实时取自抖音（需登录）', '<span class="muted" id="dyListCount">加载中…</span>') +
     `<div class="vwrap" id="dyListBody"><div class="empty"><div class="big">…</div>正在拉取</div></div>`;
   const st = await window.idy.dyStatus().catch(() => ({ loggedIn: false }));
   if (!st.loggedIn) {
+    if ((cached.items || []).length) {
+      $('#dyListCount').textContent = `离线镜像 · ${cached.items.length} 条 · ${cached.at ? fmtDate(cached.at) : ''}`;
+      renderDyGrid(cached.items, kind);
+      return;
+    }
     $('#dyListBody').innerHTML = `<div class="empty"><div class="big">🔒</div>需要先登录抖音<div style="margin-top:12px"><button class="btn" id="dyListLogin">登录</button></div></div>`;
     $('#dyListLogin').onclick = async () => { const r = await window.idy.dyLogin(); if (r.loggedIn) renderRoute(); };
     $('#dyListCount').textContent = '未登录';
@@ -442,7 +490,12 @@ async function renderDyList(kind) {
     ? await window.idy.dyLiked(0, 20).catch(() => null)
     : await window.idy.dyCollections(0, 20).catch(() => null);
   const items = (r && r.items) || [];
+  if (items.length) { try { localStorage.setItem(cacheKey, JSON.stringify({ at: Date.now(), items })); } catch { } }
   $('#dyListCount').textContent = `已拉取 ${items.length} 条${r && r.hasMore ? '（更多请到抖音查看）' : ''}`;
+  renderDyGrid(items, kind);
+}
+
+function renderDyGrid(items, kind) {
   $('#dyListBody').innerHTML = items.length ? `<div class="grid">${items.map((w) => `
     <div class="card" data-dyopen="${esc(w.awemeId || '')}">
       <div class="cover">
@@ -689,6 +742,7 @@ async function renderRoute() {
   const token = ++renderSeq;
   const hash = location.hash || '#/home';
   const route = hash.split('?')[0];
+  HY = '';
   $$('.rail-item').forEach((r) => r.classList.toggle('active', r.dataset.route === route));
 
   let fn;
@@ -743,7 +797,23 @@ function openWork(id) {
   playerQueue = feed && feed.items.length && feed.items.some((x) => x.id === id) ? feed.items : [];
   const w = playerQueue.find((x) => x.id === id);
   if (w) return openPlayer(w);
-  window.idy.work(id).then((full) => full && openPlayer(full));
+  window.idy.work(id).then(async (full) => {
+    if (!full) return;
+    if (!playerQueue.length) await restoreQueue(id);
+    openPlayer(full);
+  });
+}
+
+function saveQueueLS() {
+  try { localStorage.setItem('idy-queue', JSON.stringify(playerQueue.slice(0, 100).map((x) => x.id))); } catch { }
+}
+async function restoreQueue(keepId) {
+  try {
+    const ids = JSON.parse(localStorage.getItem('idy-queue') || '[]');
+    if (!ids.length || !ids.includes(keepId)) return;
+    const rows = await Promise.all(ids.map((i) => window.idy.work(i).catch(() => null)));
+    playerQueue = rows.filter(Boolean);
+  } catch { }
 }
 
 function switchWork(dir) {
@@ -815,15 +885,23 @@ function stopBgm() {
   a.load();
   $('#bgmBtn').classList.add('hidden');
 }
+let bgmMissing = false;
 async function playAlbumBgm(w) {
   const a = $('#bgm');
-  if (!w.douyinId) return;
+  const btn = $('#bgmBtn');
+  bgmMissing = false;
   const m = await window.idy.albumMusic(w.id).catch(() => null);
-  if (!m || !playerWork || playerWork.id !== w.id) return;
+  if (!m || !playerWork || playerWork.id !== w.id) {
+    // 没音乐也把按钮显示出来：点一下可以手动选本地音频
+    bgmMissing = true;
+    btn.classList.remove('hidden', 'on');
+    btn.title = '这条图集没有背景音乐，点击手动选择本地音频';
+    $('#bgmName').textContent = '无BGM';
+    return;
+  }
   a.src = m.url;
   a.volume = savedVolume();
   a.muted = !bgmOn;
-  const btn = $('#bgmBtn');
   btn.classList.remove('hidden');
   btn.classList.toggle('on', bgmOn);
   btn.title = [m.title || '原声', m.author].filter(Boolean).join(' · ');
@@ -831,7 +909,20 @@ async function playAlbumBgm(w) {
   a.play().catch(() => { });
 }
 $('#albumImg').onclick = () => toggleAlbumPause();
-$('#bgmBtn').onclick = () => {
+$('#bgmBtn').onclick = async () => {
+  if (bgmMissing && playerWork) {
+    const r = await window.idy.pickMusic(playerWork.id).catch(() => null);
+    if (!r || !r.url) return;
+    bgmMissing = false;
+    const a = $('#bgm');
+    a.src = r.url;
+    a.muted = !bgmOn;
+    a.play().catch(() => { });
+    $('#bgmBtn').classList.add('on');
+    $('#bgmName').textContent = (r.title || '本地音频').slice(0, 10);
+    toast('已换上本地背景音乐');
+    return;
+  }
   bgmOn = !bgmOn;
   const a = $('#bgm');
   a.muted = !bgmOn;
@@ -881,6 +972,34 @@ $('#gifBtn').onclick = async () => {
   toast(!r ? '已取消' : (r.path ? '已生成：' + r.path : 'GIF 失败：' + (r.error || '')));
 };
 
+function renderPlayerInfo(w) {
+  $('#pInfoName').textContent = w.author || '';
+  $('#pInfoDate').textContent = w.createdAt ? '发布于 ' + fmtDate(w.createdAt) : '';
+  $('#pInfoAvatar').innerHTML = w.authorId
+    ? `<img src="idy://avatar/${w.authorId}" onerror="this.parentElement.textContent='${esc((w.author || 'A')[0])}'">`
+    : 'A';
+  const cleanDesc = (w.desc || w.title || '').replace(/#[\u4e00-\u9fa5A-Za-z0-9_]+/g, ' ').replace(/\s+/g, ' ').trim();
+  $('#pInfoDesc').textContent = cleanDesc || (w.desc || w.title || '');
+  const text = (w.desc || w.title || '') + ' ' + (w.title || '');
+  const tags = [...new Set((text.match(/#[\u4e00-\u9fa5A-Za-z0-9_]+/g) || []).map((t) => t.slice(1)))];
+  $('#pInfoTags').innerHTML = tags.slice(0, 6).map((t) => `<span class="pi-tag" data-tag="${esc(t)}">#${esc(t)}</span>`).join('');
+  $$('#pInfoTags .pi-tag').forEach((el) => el.onclick = () => {
+    const q = el.dataset.tag;
+    closePlayer();
+    location.hash = '#/search?q=' + encodeURIComponent(q);
+  });
+  $('#pInfoAuthor').onclick = () => { const aid = playerWork && playerWork.authorId; if (aid) { closePlayer(); location.hash = '#/author/' + aid; } };
+}
+$('#pSearchInput').addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter') return;
+  const q = e.target.value.trim();
+  if (!q) return;
+  e.target.blur();
+  closePlayer();
+  location.hash = '#/search?q=' + encodeURIComponent(q);
+});
+$('#pSearchBox').onclick = () => $('#pSearchInput').focus();
+
 function openPlayer(w, keepPos = false, refetched = false) {
   if (w.kind === 'album' && !(w.images || []).length && !refetched) {
     return window.idy.work(w.id).then((full) => {
@@ -899,7 +1018,7 @@ function openPlayer(w, keepPos = false, refetched = false) {
   $('#gifBtn').classList.toggle('hidden', w.kind === 'album');
   $('#vid').playbackRate = 1;
   renderQueue();
-  $('#pTitle').textContent = w.desc || w.title || '';
+  renderPlayerInfo(w);
   $('#pAuthorName').textContent = w.author;
   $('#pAvatar').innerHTML = w.author ? `<img src="idy://avatar/${w.authorId}" onerror="this.textContent='${esc(w.author[0] || 'A')}'">` : 'A';
   $('#pAvatar').onclick = () => { closePlayer(); location.hash = '#/author/' + w.authorId; };
@@ -912,11 +1031,10 @@ function openPlayer(w, keepPos = false, refetched = false) {
   $('#miniBtn').classList.toggle('hidden', w.kind === 'album');
   $('#nextBtn').classList.toggle('hidden', w.kind !== 'album');
   $('.p-controls').style.display = w.kind === 'album' ? 'none' : 'flex';
-  $('#pTitle').textContent = w.desc || w.title || '';
   $('#likeCount').textContent = w.likes ? fmtCount(w.likes) : '--';
 
   if (w.kind === 'album') {
-    albumIndex = 0;
+    albumIndex = Math.min(Number(localStorage.getItem('idy-alb-' + w.id) || 0) || 0, Math.max(0, (w.images || []).length - 1));
     setAlbumPaused(false);
     $('#vid').pause();
     $('#vid').removeAttribute('src');
@@ -963,15 +1081,17 @@ function showAlbumImage() {
   const img = $('#albumImg');
   if (imgs.length) {
     img.src = `idy://image/${playerWork.id}?i=${albumIndex}`;
-    $('#pTitle').textContent = `${playerWork.title} · ${albumIndex + 1}/${imgs.length}`;
+    try { localStorage.setItem('idy-alb-' + playerWork.id, String(albumIndex)); } catch { }
+    $('#pInfoDesc').textContent = `${playerWork.title || ''} · ${albumIndex + 1}/${imgs.length}`;
   } else {
     img.src = '';
-    $('#pTitle').textContent = '图集为空';
+    $('#pInfoDesc').textContent = '图集为空';
   }
 }
 
 function closePlayer() {
   stopBgm();
+  saveQueueLS();
   const v = $('#vid');
   v.pause();
   if (playerWork && playerWork.kind === 'video') saveProgress(true);
@@ -998,9 +1118,23 @@ function saveProgress(force = false) {
 $('#searchInput').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
     const q = e.target.value.trim();
-    if (q) location.hash = '#/search?q=' + encodeURIComponent(q);
+    if (!q) return;
+    try {
+      const h = JSON.parse(localStorage.getItem('idy-search-hist') || '[]').filter((x) => x !== q);
+      h.unshift(q);
+      localStorage.setItem('idy-search-hist', JSON.stringify(h.slice(0, 10)));
+      loadSearchHist();
+    } catch { }
+    location.hash = '#/search?q=' + encodeURIComponent(q);
   }
 });
+function loadSearchHist() {
+  try {
+    const h = JSON.parse(localStorage.getItem('idy-search-hist') || '[]');
+    $('#searchHist').innerHTML = h.map((q) => `<option value="${esc(q)}"></option>`).join('');
+  } catch { }
+}
+loadSearchHist();
 $('#searchBox').addEventListener('click', () => $('#searchInput').focus());
 $('#themeBtn').onclick = toggleTheme;
 $('#loginBtn').onclick = async () => {
@@ -1047,9 +1181,81 @@ document.addEventListener('click', (e) => {
   const mix = e.target.closest('[data-mix]');
   if (mix) { e.preventDefault(); location.hash = '#/mix/' + mix.dataset.mix; return; }
   if (author) { e.preventDefault(); location.hash = '#/author/' + (author.dataset.author || author.closest('[data-author]').dataset.author); return; }
-  if (work) { e.preventDefault(); openWork(work.dataset.work); return; }
+  if (work) {
+    if (e.ctrlKey || e.metaKey || SEL.on) { e.preventDefault(); toggleSel(work.dataset.work); return; }
+    e.preventDefault(); openWork(work.dataset.work); return;
+  }
   if (e.target.id === 'backBtn') closePlayer();
 });
+
+/* ---------- 多选批量操作 ---------- */
+const SEL = { ids: new Set(), on: false };
+function selBar() {
+  let bar = $('#selBar');
+  if (!SEL.ids.size && !SEL.on) { if (bar) bar.remove(); return; }
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'selBar';
+    bar.className = 'sel-bar';
+    document.body.appendChild(bar);
+  }
+  bar.innerHTML = `<b>已选 ${SEL.ids.size}</b>
+    <button data-sa="pin">置顶</button><button data-sa="unpin">取消置顶</button>
+    <button data-sa="seen">标记已看过</button><button data-sa="col">加入合集</button>
+    <button data-sa="trans">批量转码</button><button data-sa="csv">导出 CSV</button>
+    <button data-sa="clear">清空</button>`;
+  $$('[data-sa]', bar).forEach((b) => b.onclick = () => selAction(b.dataset.sa));
+}
+function toggleSel(id) {
+  SEL.ids.has(id) ? SEL.ids.delete(id) : SEL.ids.add(id);
+  SEL.on = true;
+  document.querySelectorAll('#vgrid .card').forEach((c) => c.classList.toggle('sel', SEL.ids.has(c.dataset.work)));
+  selBar();
+}
+async function selAction(act) {
+  const ids = [...SEL.ids];
+  if (act === 'clear') { SEL.ids.clear(); SEL.on = false; selBar(); $$('#vgrid .card.sel').forEach((c) => c.classList.remove('sel')); return; }
+  if (!ids.length) return toast('先选作品');
+  if (act === 'pin' || act === 'unpin') {
+    let ok = 0, fail = 0;
+    for (const id of ids) {
+      const w = await window.idy.work(id).catch(() => null);
+      if (!w) continue;
+      const r = await window.idy.pinWork(w.authorId, id, act === 'pin').catch(() => null);
+      r && r.ok ? ok++ : fail++;
+    }
+    toast(`置顶成功 ${ok}${fail ? ` · 失败 ${fail}（每作者上限 10）` : ''}`);
+  } else if (act === 'seen') {
+    for (const id of ids) await window.idy.saveWatch(id, 1000, 1000, true).catch(() => { });
+    toast(`已标记 ${ids.length} 条看过，首页会降权`);
+  } else if (act === 'col') {
+    const name = prompt('合集名称（选中作品都会加入）', '批量合集');
+    if (!name) return;
+    const c = await window.idy.colSave(name, null, 'collection');
+    if (c) { for (const id of ids) await window.idy.colAdd(c.id, id).catch(() => { }); toast(`已加入合集「${name}」`); }
+  } else if (act === 'trans') {
+    let ok = 0;
+    for (let i = 0; i < ids.length; i++) {
+      toast(`批量转码 ${i + 1}/${ids.length}…`);
+      const r = await window.idy.transcode(ids[i]).catch(() => null);
+      if (r && r.url) ok++;
+    }
+    toast(`转码完成 ${ok}/${ids.length}（已存在的直接跳过）`);
+  } else if (act === 'csv') {
+    const rows = [['id', '作者', '日期', '文案', '路径']];
+    for (const id of ids) {
+      const w = await window.idy.work(id).catch(() => null);
+      if (w) rows.push([w.id, w.author, fmtDate(w.createdAt), (w.desc || w.title || '').replace(/\n/g, ' '), w.absPath]);
+    }
+    const csv = rows.map((r) => r.map((c) => '"' + String(c).replace(/"/g, '""') + '"').join(',')).join('\r\n');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob(['\ufeff' + csv], { type: 'text/csv' }));
+    a.download = `IDY_选中_${ids.length}条.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    toast('已导出 CSV');
+  }
+}
 
 /* 列表页右键菜单 */
 document.addEventListener('contextmenu', async (e) => {
@@ -1119,7 +1325,7 @@ $('#player').addEventListener('contextmenu', (e) => {
         const r = await window.idy.dyRefreshWork(w.id);
         if (r) {
           playerWork = { ...playerWork, ...r };
-          $('#pTitle').textContent = r.desc || r.title || $('#pTitle').textContent;
+          $('#pInfoDesc').textContent = r.desc || r.title || $('#pInfoDesc').textContent;
           $('#likeCount').textContent = r.likes ? fmtCount(r.likes) : $('#likeCount').textContent;
           toast('已更新：' + fmtCount(r.likes || 0) + ' 赞');
         } else toast('该作品无抖音数据（私密或已删）');
@@ -1326,6 +1532,32 @@ function applyDy(card, p) {
   }
   if (p.desc) $('.card-desc', card).textContent = p.desc;
 }
+
+/* 拖入文件 / 文件夹直接入库 */
+let dragOver = false;
+window.addEventListener('dragover', (e) => {
+  if (!e.dataTransfer || ![...e.dataTransfer.types].includes('Files')) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'copy';
+  if (!dragOver) { dragOver = true; document.body.classList.add('dropping'); }
+});
+window.addEventListener('dragleave', (e) => {
+  if (e.clientX <= 0 || e.clientY <= 0) { dragOver = false; document.body.classList.remove('dropping'); }
+});
+window.addEventListener('drop', async (e) => {
+  e.preventDefault();
+  dragOver = false;
+  document.body.classList.remove('dropping');
+  const files = [...((e.dataTransfer && e.dataTransfer.files) || [])];
+  const paths = files.map((f) => window.idy.getFilePath(f)).filter(Boolean);
+  if (!paths.length) return toast('没有识别到文件路径');
+  toast(`正在导入 ${paths.length} 项…`);
+  const r = await window.idy.importPaths(paths).catch((err) => ({ error: err.message }));
+  if (!r || r.error) return toast('导入失败：' + ((r && r.error) || ''));
+  toast(`已导入 ${r.works} 条作品 / ${r.authors} 个作者`);
+  window.idy.state().then((s) => { STATE = s; });
+  renderRoute();
+});
 
 (async function boot() {
   const saved = localStorage.getItem('idy-theme');

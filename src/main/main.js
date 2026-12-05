@@ -193,6 +193,27 @@ app.whenReady().then(async () => {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   lib = new Library(DATA_DIR);
 
+  // 抖音登录态：cookie 额外备份一份，session 被清/升级后自动回灌
+  const COOKIE_FILE = path.join(DATA_DIR, 'douyin-cookies.json');
+  const saveCookies = async () => {
+    try {
+      const cs = await session.defaultSession.cookies.get({ domain: '.douyin.com' });
+      fs.writeFileSync(COOKIE_FILE, JSON.stringify(cs.map((c) => ({ name: c.name, value: c.value, domain: c.domain, path: c.path, secure: c.secure, httpOnly: c.httpOnly, expirationDate: c.expirationDate }))));
+    } catch { }
+  };
+  const restoreCookies = async () => {
+    try {
+      if (!fs.existsSync(COOKIE_FILE)) return;
+      const list = JSON.parse(fs.readFileSync(COOKIE_FILE, 'utf8'));
+      for (const c of list) {
+        await session.defaultSession.cookies.set({ url: 'https://' + (c.domain || '.douyin.com').replace(/^\./, ''), name: c.name, value: c.value, domain: c.domain, path: c.path || '/', secure: !!c.secure, httpOnly: !!c.httpOnly, expirationDate: c.expirationDate }).catch(() => { });
+      }
+    } catch { }
+  };
+  await restoreCookies();
+  global.__idySaveCookies = saveCookies;
+  global.__idyClearCookies = () => { try { fs.unlinkSync(COOKIE_FILE); } catch { } };
+
   // 把抖音/AI 客户端爱用的自定义协议直接接管成空响应：
   // 不接管的话，任何一次漏网的跳转都会交给 Windows，弹出「获取打开此链接的应用」
   for (const s of [session.defaultSession, session.fromPartition('persist:douyin')]) {
@@ -262,8 +283,6 @@ app.whenReady().then(async () => {
   ipcMain.handle('works:search', (_e, text, opt) => lib.search(text, opt || {}));
   ipcMain.handle('feed:start', (_e, opt) => lib.startFeed(opt || {}));
   ipcMain.handle('feed:page', (_e, feedId, offset, limit) => lib.feedPage(feedId, offset, limit));
-  ipcMain.handle('comment:add', (_e, id, text) => lib.addComment(id, text));
-  ipcMain.handle('comment:list', (_e, id) => lib.listComments(id));
   ipcMain.handle('fav:toggle', (_e, id) => ({ liked: lib.toggleFav(id) }));
   ipcMain.handle('fav:list', () => lib.listFavs());
   ipcMain.handle('fav:is', (_e, id) => lib.isFav(id));
@@ -276,6 +295,7 @@ app.whenReady().then(async () => {
   ipcMain.handle('scan:status', () => ({ scanning, stats: lib.stats() }));
   ipcMain.handle('dy:status', async () => {
     const s = await dy.loginState().catch(() => ({ loggedIn: false }));
+    if (s.loggedIn && global.__idySaveCookies) await global.__idySaveCookies();
     return { ...s, syncing, syncedAt: Number(lib.meta('dy_synced_at') || 0), authors: lib.authorsForSync().length };
   });
   ipcMain.handle('dy:sync', (e) => { syncAll(e.sender); return true; });
@@ -286,6 +306,7 @@ app.whenReady().then(async () => {
     if (r && r.loggedIn) {
       const user = r.user || await dy.self().catch(() => null);
       lib.meta('dy_login_at', String(Date.now()));
+      if (global.__idySaveCookies) await global.__idySaveCookies();
       for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.webContents.send('dy:login:done', { loggedIn: true, user });
       return { ...r, user };
     }
@@ -293,6 +314,7 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle('dy:logout', async () => {
     await dy.logout().catch(() => { });
+    if (global.__idyClearCookies) global.__idyClearCookies();
     lib.meta('dy_login_at', '0');
     return { loggedIn: false };
   });
@@ -306,7 +328,6 @@ app.whenReady().then(async () => {
     const user = await dy.self().catch(() => null);
     return { loggedIn: true, user };
   });
-  ipcMain.handle('dy:comments', async (_e, awemeId) => dy.commentList(awemeId).catch(() => null));
   ipcMain.handle('shell:reveal', (_e, p) => {
     if (!p || !fs.existsSync(p)) return;
     if (fs.statSync(p).isDirectory()) shell.openPath(p); else shell.showItemInFolder(p);
@@ -347,6 +368,17 @@ app.whenReady().then(async () => {
       return r;
     } finally { musicCollecting = false; }
   });
+  ipcMain.handle('music:pick', async (_e, id) => {
+    const { dialog } = require('electron');
+    const r = await dialog.showOpenDialog(win, {
+      title: '选择图集背景音乐', properties: ['openFile'],
+      filters: [{ name: '音频', extensions: ['mp3', 'm4a', 'aac', 'wav', 'flac', 'ogg'] }]
+    });
+    if (r.canceled || !r.filePaths[0]) return null;
+    const out = lib.setMusicFile(id, r.filePaths[0]);
+    return out && out.ok ? { url: 'idy://music/' + encodeURIComponent(id), title: out.title, author: '本地' } : out;
+  });
+  ipcMain.handle('library:import', async (_e, paths) => lib.importPaths(Array.isArray(paths) ? paths : []));
   ipcMain.handle('mini:open', (_e, id) => { createMini(id); return true; });
 
   // ---------- 合集 / 标签 ----------
@@ -466,7 +498,7 @@ app.whenReady().then(async () => {
     const sender = e.sender;
     try {
       const pendingAll = lib.db.prepare("SELECT COUNT(*) n FROM work WHERE kind='video' AND (cover_path IS NULL OR cover_path='')").get().n;
-      const total = Math.min(pendingAll, 600);
+      const total = Math.min(pendingAll, 1200);
       let done = 0;
       while (true) {
         const ids = lib.thumbPending(40);

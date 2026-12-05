@@ -15,7 +15,8 @@
   </div>
   <div class="search" id="searchBox">
     <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/></svg>
-    <input id="searchInput" placeholder="搜索作品、作者、合集" autocomplete="off">
+    <input id="searchInput" placeholder="搜索作品、作者、合集" autocomplete="off" list="searchHist">
+    <datalist id="searchHist"></datalist>
     <span class="kbd">Enter</span>
   </div>
   <div class="tb-right">
@@ -86,8 +87,19 @@
     <div class="stage-nav right hidden" id="nextBtn">›</div>
     <div class="p-top">
       <button class="p-back" id="backBtn">←</button>
-      <div class="p-title" id="pTitle"></div>
-      <div class="p-sp"></div>
+      <div class="p-searchbox" id="pSearchBox">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/></svg>
+        <input id="pSearchInput" placeholder="搜索作品、作者">
+      </div>
+    </div>
+    <div class="p-info" id="pInfo">
+      <div class="pi-head">
+        <div class="avatar pi-av" id="pInfoAvatar">A</div>
+        <div class="pi-who"><div class="pi-name" id="pInfoName"></div><div class="pi-date" id="pInfoDate"></div></div>
+        <button class="pi-follow" id="pInfoAuthor">进主页</button>
+      </div>
+      <div class="pi-desc" id="pInfoDesc"></div>
+      <div class="pi-tags" id="pInfoTags"></div>
     </div>
     <div class="p-rail">
       <div class="p-author" id="pAuthor"><div class="avatar" id="pAvatar">A</div><span id="pAuthorName"></span></div>
