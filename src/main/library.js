@@ -1016,7 +1016,7 @@ class Library {
       ? this.db.prepare("SELECT id,name,sec_uid,pin_synced_at FROM author WHERE id=?").all(onlyId)
       : this.db.prepare("SELECT id,name,sec_uid,pin_synced_at FROM author ORDER BY (length(coalesce(sec_uid,''))>0) DESC, pin_synced_at IS NOT NULL, name").all();
     const failures = [];
-    let done = 0, ok = 0, tops = 0, failed = 0, skipped = 0, blockedStreak = 0;
+    let done = 0, ok = 0, tops = 0, failed = 0, skipped = 0, blockedStreak = 0, detailBlocked = false, avatars = 0;
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const withT = (p, ms = 20000) => Promise.race([
       Promise.resolve(p).catch((e) => ({ __err: e.message })),
@@ -1029,24 +1029,30 @@ class Library {
       let reason = '';
       if (!sec) {
         const lw = this.db.prepare("SELECT douyin_id FROM work WHERE author_id=? AND douyin_id<>'' ORDER BY mtime DESC LIMIT 1").get(a.id);
-        if (!lw) reason = '本地没有抖音作品 ID，无法定位账号';
-        else {
-          // 用作品详情反查作者 SEC_UID（登录后详情接口可用；作品已删就继续往前试）
+        if (lw && !detailBlocked) {
+          // 用作品详情反查作者 SEC_UID；详情接口被风控时是空返回，连试两条就放弃并记住，后面作者直接走搜索
           const cands = this.db.prepare("SELECT douyin_id FROM work WHERE author_id=? AND douyin_id<>'' ORDER BY mtime DESC LIMIT 5").all(a.id);
           let blank = 0;
           for (const c of cands) {
             const d = await withT(dy.detail(c.douyin_id), 20000);
             if (d && !d.__timeout && !d.__err && d.secUid) { sec = d.secUid; break; }
             if (d && d.__timeout) { reason = '作品详情请求超时'; break; }
-            // 详情接口被风控时是空返回，连试两条还空就别再打了
-            if (!d) { blank++; if (blank >= 2) { reason = '作品详情连续空返回（接口被风控）'; break; } }
+            if (!d) { blank++; if (blank >= 2) { detailBlocked = true; break; } }
             await sleep(2000);
           }
           if (sec) this.db.prepare('UPDATE author SET sec_uid=? WHERE id=?').run(sec, a.id);
-          else {
-            // 详情接口被风控时不再反复打搜索页（会 502），直接记为待手动补
-            reason = reason || '作品详情接口没返回数据（风控或作品已删），未定位到账号，可手动粘贴主页链接补';
-          }
+        }
+        if (!sec) {
+          // 详情拿不到就走系统浏览器（抖音窗口）按昵称搜作者主页，昵称对不上的一律不采用
+          const byName = await withT(dy.secByName(a.name), 30000);
+          if (byName && byName.sec) {
+            sec = byName.sec;
+            this.db.prepare('UPDATE author SET sec_uid=? WHERE id=?').run(sec, a.id);
+            onProgress({ done, total: authors.length, ok, failed, tops, name: a.name, reason: '按昵称定位到账号 ' + (byName.nickname || '') });
+            await dy.home();   // 搜索页里接口会返回 HTML，先回普通页
+          } else if (byName && byName.candidate) {
+            reason = '搜到的是「' + byName.candidate + '」，昵称对不上，未采用';
+          } else reason = reason || '作品详情和昵称搜索都没定位到账号';
         }
         await sleep(delay);
       }
@@ -1107,6 +1113,17 @@ class Library {
       onProgress({ done, total: authors.length, ok, failed, tops, name: a.name, reason });
       await sleep(delay);
     }
+    // 收尾：顺手补缺的头像（有 SEC_UID 就能取）
+    try {
+      const miss = this.db.prepare("SELECT id,name,avatar_path FROM author WHERE sec_uid IS NOT NULL AND sec_uid<>''").all()
+        .filter((r) => !r.avatar_path || !fs.existsSync(r.avatar_path));
+      for (const r of miss) {
+        if (shouldStop()) break;
+        const got = await this.ensureAvatar(r.id).catch(() => null);
+        if (got) { avatars++; onProgress({ done, total: authors.length, ok, failed, tops, name: r.name, reason: '补头像' }); }
+        await sleep(1200);
+      }
+    } catch { }
     try {
       if (dy.win && !dy.win.isDestroyed() && dy.win.webContents.getURL().includes('/search/')) {
         dy.win.webContents.loadURL('https://www.douyin.com/jingxuan');
@@ -1115,10 +1132,10 @@ class Library {
     // 结果落盘，失败原因可回溯
     try {
       fs.writeFileSync(path.join(this.dataDir, 'pins-log.json'), JSON.stringify({
-        at: new Date().toISOString(), total: authors.length, ok, failed, tops, skipped, failures,
+        at: new Date().toISOString(), total: authors.length, ok, failed, tops, skipped, avatars, failures,
       }, null, 2));
     } catch { }
-    return { total: authors.length, ok, failed, tops, skipped, failures, stopped: done < authors.length };
+    return { total: authors.length, ok, failed, tops, skipped, avatars, failures, stopped: done < authors.length };
   }
 
   // ---------- 合集 / 标签 ----------

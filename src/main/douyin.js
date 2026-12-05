@@ -75,7 +75,7 @@ class Douyin {
   async alive() {
     try {
       return await this.evaluate(`(async () => {
-        const r = await fetch('/aweme/v1/web/hot/search/list/?${COMMON}', { credentials: 'include', headers: { referer: location.href } });
+        const r = await fetch('/aweme/v1/web/hot/search/list/?${COMMON}', { credentials: 'include', headers: { referer: 'https://www.douyin.com/' } });
         const t = await r.text();
         return !!(t && t[0] === '{' && t.length > 20);
       })()`);
@@ -87,7 +87,7 @@ class Douyin {
     try {
       const out = await this.evaluate(`(async () => {
         const r = await fetch(${JSON.stringify(pathName)} + '?' + ${JSON.stringify(qs)}, {
-          credentials: 'include', headers: { referer: location.href }
+          credentials: 'include', headers: { referer: 'https://www.douyin.com/' }
         });
         const text = await r.text();
         if (!text || text[0] !== '{') return { _bad: r.status || 0, _head: text.slice(0, 120) };
@@ -202,12 +202,24 @@ class Douyin {
     return null;
   }
 
+  // 搜索页里直接 fetch 接口会被当成爬虫返回整页 HTML，接口调用前必须回到普通页
+  async home() {
+    const w = this.win;
+    if (!w || w.isDestroyed()) return;
+    try {
+      if (String(w.webContents.getURL()).includes('/search/')) {
+        await w.webContents.loadURL('https://www.douyin.com/jingxuan');
+        await new Promise((r) => setTimeout(r, 2200));
+      }
+    } catch { }
+  }
+
   async postsRaw(secUid, cursor = 0, count = 18) {
     try {
       const out = await this.evaluate(`(async () => {
         const u = '/aweme/v1/web/aweme/post/?sec_user_id=' + encodeURIComponent(${JSON.stringify(secUid)}) +
           '&max_cursor=' + ${Number(cursor)} + '&count=' + ${Number(count)} + '&aid=6383';
-        const r = await fetch(u, { credentials: 'include', headers: { referer: location.href } });
+        const r = await fetch(u, { credentials: 'include', headers: { referer: 'https://www.douyin.com/' } });
         const t = await r.text();
         if (!t || t[0] !== '{') return { items: [], hasMore: false, bad: r.status };
         const j = JSON.parse(t);
@@ -300,7 +312,7 @@ class Douyin {
     const r = await this.enqueue(() => this.evaluate(`(async () => {
       const r = await fetch('/aweme/v1/web/aweme/listcollection/', {
         method: 'POST', credentials: 'include',
-        headers: { 'content-type': 'application/x-www-form-urlencoded', referer: location.href },
+        headers: { 'content-type': 'application/x-www-form-urlencoded', referer: 'https://www.douyin.com/' },
         body: ${JSON.stringify(body)}
       });
       const t = await r.text();
