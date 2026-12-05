@@ -54,6 +54,8 @@ contextBridge.exposeInMainWorld('idy', {
   colWorks: (id, offset, limit) => ipcRenderer.invoke('col:works', id, offset, limit),
   colOfWork: (workId) => ipcRenderer.invoke('col:ofWork', workId),
   subAuthor: (id) => ipcRenderer.invoke('author:sub', id),
+  pinWork: (authorId, workId) => ipcRenderer.invoke('author:pin', authorId, workId),
+  authorTimeline: (id) => ipcRenderer.invoke('author:timeline', id),
   subUpdates: () => ipcRenderer.invoke('author:updates'),
   clearUpdates: () => ipcRenderer.invoke('author:updatesClear'),
   statsOverview: () => ipcRenderer.invoke('stats:overview'),

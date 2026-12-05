@@ -415,7 +415,8 @@ function normalizeAweme(a) {
     musicTitle: mu.title || '',
     musicAuthor: mu.author || '',
     musicDurationMs: mu.duration || 0,
-    imageCount: (a.images && a.images.length) || 0
+    imageCount: (a.images && a.images.length) || 0,
+    isTop: (a.is_top || a.is_top_aweme || 0) ? 1 : 0
   };
 }
 

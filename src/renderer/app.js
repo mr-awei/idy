@@ -47,7 +47,7 @@ function fmtBytes(b) {
 function fmtDate(ts) {
   if (!ts) return '';
   const d = new Date(ts);
-  return `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, '0')}`;
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 function toast(msg) {
   const t = $('#toast');
@@ -66,13 +66,14 @@ function authorAvatar(authorId) {
 
 function cardHTML(w) {
   const badge = w.kind === 'album' ? '<span class="badge album">图集</span>' : (w.mixId ? '<span class="badge mix">合集</span>' : '');
+  const pin = w.pinned ? '<span class="badge pin">置顶</span>' : '';
   const text = w.desc || w.title || '无文案';
   const likes = w.likes > 0 ? `<span class="lk">♥ ${fmtCount(w.likes)}</span>` : '';
   return `<div class="card" data-work="${w.id}" data-dy="${w.dyId || ''}">
     <div class="cover">
       <div class="ph">▶</div>
       <img src="idy://thumb/${w.id}" loading="lazy" decoding="async" onload="this.previousElementSibling.style.display='none'" onerror="this.style.display='none'">
-      <div class="cov-top">${badge}</div>
+      <div class="cov-top">${badge}${pin}</div>
       <div class="cov-bot">${likes}${w.durationMs ? `<span class="dur">${fmtDur(w.durationMs)}</span>` : ''}</div>
     </div>
     <div class="card-info">
@@ -123,6 +124,16 @@ class VirtualFeed {
     if (rows.length < 60) this.done = true;
     this.loading = false;
     this.layout();
+  }
+
+  // 时间线跳转：把 index 之前的页先拉下来，再滚到那一行
+  async jumpTo(index) {
+    let guard = 60;
+    while (this.items.length <= index && !this.done && guard-- > 0) await this.loadMore();
+    if (this.startRow === -1) this.layout();
+    const row = Math.floor(index / this.cols);
+    this.page.scrollTop = row * this.rowH;
+    this.scroll(true);
   }
 
   layout() {
@@ -177,10 +188,10 @@ function feedPage(mode) {
   const sub = mode === 'featured' ? '每位作者取最新 4 条，每次进入重新洗牌' : '每次进入重新洗牌 · 没看过的优先 · 看完的降权';
   return `<div class="feed-head"><div class="feed-title"><h2>${title}</h2><div class="desc">${sub}</div>
     <div class="right-tools"><span class="muted" id="feedCount"></span>
-      <div class="seg"><button data-density="dense">密</button><button data-density="std">标准</button><button data-density="loose">疏</button></div>
-      <button class="btn sm" id="feedRefresh" title="换一批">↻ 刷新</button></div></div>
+      <div class="seg"><button data-density="dense">密</button><button data-density="std">标准</button><button data-density="loose">疏</button></div></div></div>
     <div class="chips"><div class="chip active" data-kind="">全部</div><div class="chip" data-kind="video">视频</div><div class="chip" data-kind="album">图集</div></div></div>
-    <div class="vwrap"><div class="vspace" id="vspace"><div class="vgrid" id="vgrid"></div></div></div>`;
+    <div class="vwrap"><div class="vspace" id="vspace"><div class="vgrid" id="vgrid"></div></div></div>
+    <button class="fab" id="feedRefresh" title="换一批">↻</button>`;
 }
 
 function startFeed(mode) {
@@ -236,6 +247,7 @@ async function renderAuthors() {
 async function renderAuthor(id) {
   const a = await window.idy.author(id);
   if (!a) { toast('作者不存在'); return location.hash = '#/authors'; }
+  const tl = await window.idy.authorTimeline(id).catch(() => []);
   const page = $('#page');
   page.innerHTML = `
     <div class="banner">${a.avatar ? `<img src="idy://avatar/${a.id}" onerror="this.remove()">` : ''}</div>
@@ -256,6 +268,7 @@ async function renderAuthor(id) {
       ${a.syncedAt ? `<div class="muted" style="margin-top:6px;font-size:11px">抖音数据同步于 ${new Date(a.syncedAt).toLocaleString()}</div>` : ''}
     </div>
     <div class="author-tabs"><div class="t on" data-atab="works">本地作品 ${a.workCount}</div><div class="t" data-atab="mixes">合集 ${a.mixes.length}</div></div>
+    <div class="a-timeline" id="aTimeline">${tl.length ? `<div class="atl-title">时间线</div>${tl.map((t, i) => `<div class="atl-item" data-tl="${i}"><span>${t.year}.${String(t.month).padStart(2, '0')}</span><em>${t.n}</em></div>`).join('')}` : ''}</div>
     <div id="authorBody"></div>`;
 
   $('#subBtn').onclick = async () => {
@@ -267,17 +280,20 @@ async function renderAuthor(id) {
     const btn = $('#dySyncOne');
     btn.textContent = '同步中…'; btn.disabled = true;
     await window.idy.dySyncAuthor(a.id);
-    toast('抖音数据已同步');
+    toast('抖音数据已同步（含置顶）');
     renderAuthor(id);
   };
 
   const body = $('#authorBody');
+  let curFeed = null;
   const showWorks = () => {
-    body.innerHTML = `<div class="vwrap"><div class="vspace" id="vspace"><div class="vgrid" id="vgrid"></div></div></div>`;
+    body.innerHTML = `<div class="vwrap" style="padding-right:${tl.length ? 146 : 0}px"><div class="vspace" id="vspace"><div class="vgrid" id="vgrid"></div></div></div>`;
     feed = new VirtualFeed(page, { authorId: a.id, sort: 'new' });
+    curFeed = feed;
   };
   const showMixes = () => {
     if (feed) { feed.destroy(); feed = null; }
+    $('#aTimeline').classList.add('hidden');
     body.innerHTML = a.mixes.length ? `<div class="mix-row" style="flex-wrap:wrap">${a.mixes.map((m) => `
       <div class="mix-card" data-mix="${m.id}" style="flex:0 0 220px"><div class="cover"><div class="ph">▤</div>
       <img src="${m.cover ? 'idy://thumb/' + m.id : ''}" onerror="this.style.display='none'"></div>
@@ -286,6 +302,13 @@ async function renderAuthor(id) {
   $$('[data-atab]', page).forEach((t) => t.onclick = () => {
     $$('[data-atab]', page).forEach((x) => x.classList.toggle('on', x === t));
     t.dataset.atab === 'works' ? showWorks() : showMixes();
+  });
+  $$('[data-tl]', page).forEach((el) => el.onclick = async () => {
+    const t = tl[Number(el.dataset.tl)];
+    if (!curFeed || !t) return;
+    $$('[data-tl]', page).forEach((x) => x.classList.toggle('on', x === el));
+    toast(`跳到 ${t.year}.${String(t.month).padStart(2, '0')}`);
+    await curFeed.jumpTo((a.pins || []).length + t.cum);
   });
   showWorks();
 }
@@ -728,10 +751,21 @@ function stopAlbumAuto() {
 }
 function setAlbumPaused(v) {
   albumPaused = v;
-  const b = $('#albumPause');
-  if (!b) return;
-  b.querySelector('.ra-ico').textContent = v ? '▶' : '⏸';
-  $('#albumPauseTxt').textContent = v ? '继续' : '暂停';
+}
+function toggleAlbumPause() {
+  if (!playerWork || playerWork.kind !== 'album') return;
+  const a = $('#bgm');
+  if (albumPaused) {
+    setAlbumPaused(false);
+    startAlbumAuto();
+    if (bgmOn && a && a.src) a.play().catch(() => { });
+    toast('继续播放');
+  } else {
+    setAlbumPaused(true);
+    stopAlbumAuto();
+    if (a) a.pause();
+    toast('已暂停');
+  }
 }
 function startAlbumAuto() {
   stopAlbumAuto();
@@ -770,18 +804,7 @@ async function playAlbumBgm(w) {
   $('#bgmName').textContent = m.title ? (m.title.length > 10 ? m.title.slice(0, 10) + '…' : m.title) : '原声';
   a.play().catch(() => { });
 }
-$('#albumPause').onclick = () => {
-  const a = $('#bgm');
-  if (albumPaused) {
-    setAlbumPaused(false);
-    startAlbumAuto();
-    if (bgmOn && a && a.src) a.play().catch(() => { });
-  } else {
-    setAlbumPaused(true);
-    stopAlbumAuto();
-    if (a) a.pause();
-  }
-};
+$('#albumImg').onclick = () => toggleAlbumPause();
 $('#bgmBtn').onclick = () => {
   bgmOn = !bgmOn;
   const a = $('#bgm');
@@ -871,7 +894,6 @@ function openPlayer(w, keepPos = false, refetched = false) {
   if (w.kind === 'album') {
     albumIndex = 0;
     setAlbumPaused(false);
-    $('#albumPause').classList.remove('hidden');
     $('#vid').pause();
     $('#vid').removeAttribute('src');
     $('#vid').load();
@@ -880,7 +902,6 @@ function openPlayer(w, keepPos = false, refetched = false) {
     playAlbumBgm(w);
     startAlbumAuto();
   } else {
-    $('#albumPause').classList.add('hidden');
     setAlbumPaused(false);
     $('#vid').src = w.media;
     $('#vid').currentTime = 0;
@@ -997,7 +1018,32 @@ document.addEventListener('click', (e) => {
   if (e.target.id === 'backBtn') closePlayer();
 });
 
-/* 右键菜单 */
+/* 列表页右键菜单 */
+document.addEventListener('contextmenu', async (e) => {
+  const card = e.target.closest('#page .card');
+  if (!card) return;
+  e.preventDefault();
+  const id = card.dataset.work;
+  const w = await window.idy.work(id).catch(() => null);
+  if (!w) return;
+  const authorId = w.authorId || card.dataset.author;
+  const inAuthor = location.hash.startsWith('#/author/') && decodeURIComponent(location.hash.split('/')[2]) === authorId;
+  showCtx(e.clientX, e.clientY, [
+    { label: '打开文件所在位置', run: () => window.idy.reveal(w.absPath) },
+    { label: '播放这一条', run: () => openWork(id) },
+    { sep: true },
+    { label: '复制完整路径', run: () => navigator.clipboard.writeText(w.absPath).then(() => toast('已复制路径')) },
+    { label: '复制作品文案', run: () => navigator.clipboard.writeText(w.desc || w.title || '').then(() => toast('已复制文案')) },
+    { label: '复制抖音链接', run: () => navigator.clipboard.writeText('https://www.douyin.com/' + (w.kind === 'album' ? 'note/' : 'video/') + w.dyId).then(() => toast('已复制链接')) },
+    ...(w.dyId ? [{ label: '在浏览器打开抖音原片', run: () => window.idy.openExternal('https://www.douyin.com/' + (w.kind === 'album' ? 'note/' : 'video/') + w.dyId) }] : []),
+    { sep: true },
+    { label: '加入合集 / 标签', run: () => openCollectionPicker(id) },
+    { label: w.pinned && w.dyTop !== true ? '取消置顶' : '设为该作者置顶', hint: '每位作者一个', run: async () => { await window.idy.pinWork(authorId, (w.pinned && !w.dyTop) ? '' : id); toast('已更新置顶'); renderRoute(); } },
+    { label: '标记为已看过', hint: '推荐降权', run: async () => { await window.idy.saveWatch(id, 1000, 1000, true); toast('已标记，首页会更少出现'); } },
+    ...(inAuthor ? [] : [{ label: '去该作者主页', run: () => { location.hash = '#/author/' + authorId; } }])
+  ]);
+});
+
 let ctxEl = null;
 function closeCtx() { if (ctxEl) { ctxEl.remove(); ctxEl = null; } }
 function showCtx(x, y, items) {
@@ -1136,7 +1182,11 @@ document.addEventListener('keydown', (e) => {
   if (e.key === '?' || (e.key === '/' && e.shiftKey)) { e.preventDefault(); showHelp(); return; }
   if (!playerWork) return;
   if (e.key === 'Escape') closePlayer();
-  if (e.key === ' ') { e.preventDefault(); $('#playBtn').click(); }
+  if (e.key === ' ') {
+    e.preventDefault();
+    if (playerWork.kind === 'album') toggleAlbumPause();
+    else $('#playBtn').click();
+  }
   if (e.key === 'ArrowLeft') {
     if (playerWork.kind === 'album') $('#prevBtn').click();
     else $('#vid').currentTime -= 5;

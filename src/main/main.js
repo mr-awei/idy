@@ -360,6 +360,8 @@ app.whenReady().then(async () => {
 
   // ---------- 订阅 / 统计 ----------
   ipcMain.handle('author:sub', (_e, id) => lib.toggleSubscribe(id));
+  ipcMain.handle('author:pin', (_e, id, workId) => lib.setAuthorPin(id, workId));
+  ipcMain.handle('author:timeline', (_e, id) => lib.timeline(id));
   ipcMain.handle('author:updates', () => lib.subscribedUpdates());
   ipcMain.handle('author:updatesClear', () => lib.clearUpdates());
   ipcMain.handle('stats:overview', () => lib.statsOverview());
