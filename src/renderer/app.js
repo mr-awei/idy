@@ -354,7 +354,7 @@ async function renderSettings() {
   const showMusicStats = async () => {
     const st = await window.idy.musicStats().catch(() => null);
     if (!st) return;
-    $('#musicVal').textContent = `${st.ok} / ${st.withId} 个图集已有音乐（${st.nopay} 个原声版权受限、${st.gone} 个已删，${st.album - st.withId} 个无抖音 ID）`;
+    $('#musicVal').textContent = `${st.ok} / ${st.withId} 个图集已有音乐（${st.nopay} 个原声版权受限、${st.gone} 个作品已删、${st.nomusic} 个模板无音频）`;
   };
   showMusicStats();
   $('#musicBtn').onclick = async () => {

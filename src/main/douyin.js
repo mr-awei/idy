@@ -132,7 +132,14 @@ class Douyin {
           clearTimeout(tm);
           const name = (t.match(/\\\\"musicName\\\\":\\\\"(.*?)\\\\"/) || [])[1] || '';
           const mp3 = t.match(/https:\\/\\/[^\\s"\\\\]+?\\.mp3/);
-          if (mp3) return { mu: mp3[0], title: name };
+          if (mp3) {
+            // 页面里给的常是 sf26-sign 之类的签名域，直连 403；换回公开 CDN
+            const mid = (mp3[0].match(/ies-music\\/(\\d+)\\.mp3/) || [])[1];
+            if (mid) return { mu: 'https://sf6-cdn-tos.douyinstatic.com/obj/ies-music/' + mid + '.mp3', title: name };
+            const hj = (mp3[0].match(/ies-music-hj\\/(\\d+)\\.mp3/) || [])[1];
+            if (hj) return { mu: 'https://lf9-music-east.douyinstatic.com/obj/ies-music-hj/' + hj + '.mp3', title: name };
+            return { mu: mp3[0], title: name };
+          }
           const ve = t.match(/https:\\/\\/[^\\s"\\\\]*obj\\/tos-cn-ve-2774\\/[0-9A-Za-z_-]+/);
           if (ve) return { mu: ve[0], title: name };
           if (/\\\\"canNotPlay\\\\":true/.test(t)) return { nopay: true, title: name };

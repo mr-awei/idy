@@ -615,7 +615,7 @@ class Library {
       return null;
     }
     const out = this.musicFile(row);
-    if (!isInside(SOURCE_ROOT, out) || !await this.download(res.mu, out)) return null;
+    if (!isInside(SOURCE_ROOT, out) || !await this.download(res.mu, out)) { this.markMusic(row.id, 'fail'); return null; }
     this.db.prepare(`UPDATE work SET music_path=?, music_title=?, music_author=?, music_duration_ms=?,
       music_at=?, music_state='ok' WHERE id=?`)
       .run(out, res.title || '', '', 0, Date.now(), row.id);
@@ -659,7 +659,7 @@ class Library {
           this.db.prepare(`UPDATE work SET music_path=?, music_title=?, music_duration_ms=?, music_at=?,
             music_state='ok' WHERE id=?`).run(out, res.title || '', 0, Date.now(), r.id);
           ok++;
-        } else fail++;
+        } else { this.markMusic(r.id, 'fail'); fail++; }
       }
       if (onProgress && (done % 20 === 0 || done === total)) onProgress({ done, total, ok, fail });
     }
