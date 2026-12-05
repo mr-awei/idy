@@ -288,6 +288,8 @@ async function renderAuthors() {
 async function renderAuthor(id) {
   const a = await window.idy.author(id);
   if (!a) { toast('作者不存在'); return location.hash = '#/authors'; }
+  const si = $('#searchInput');
+  if (si) si.placeholder = '搜索 ' + a.name + ' 的作品';
   const tl = await window.idy.authorTimeline(id).catch(() => []);
   const page = $('#page');
   page.innerHTML = `
@@ -385,20 +387,24 @@ async function renderMix(id) {
     `<div class="vwrap"><div class="grid">${works.map(cardHTML).join('')}</div></div>`;
 }
 
-async function renderSearch(query, tab = 'all') {
+async function renderSearch(query, tab = 'all', authorId = null, authorName = '') {
   HY = query;
-  const res = await window.idy.search(query, { limit: 80 });
+  const res = await window.idy.search(query, { limit: 80, authorId: authorId || null });
   const page = $('#page');
   const works = tab === 'author' ? [] : res.items.filter((w) => tab === 'video' ? w.kind === 'video' : tab === 'album' ? w.kind === 'album' : true);
   page.innerHTML = `<div class="search-page">
-    <div class="search-head">“${esc(query)}” · 找到 ${res.total} 条作品${res.authors.length ? `、${res.authors.length} 位作者` : ''}${res.error ? ' · ' + esc(res.error) : ''}</div>
-    <div class="search-tabs">${[['all', '综合'], ['video', '视频'], ['album', '图集'], ['author', '作者']].map(([k, v]) => `<div class="t ${tab === k ? 'on' : ''}" data-stab="${k}">${v}</div>`).join('')}</div>
+    <div class="search-head">“${esc(query)}” · ${authorId ? `仅在 <b>${esc(authorName || '该作者')}</b> 的作品中搜索 · ` : ''}找到 ${res.total} 条作品${res.authors.length ? `、${res.authors.length} 位作者` : ''}${res.error ? ' · ' + esc(res.error) : ''}${authorId ? ` <span class="tag-pill" data-scope-clear>× 取消限定</span>` : ''}</div>
+    <div class="search-tabs">${[['all', '综合'], ['video', '视频'], ['album', '图集'], ...(authorId ? [] : [['author', '作者']])].map(([k, v]) => `<div class="t ${tab === k ? 'on' : ''}" data-stab="${k}">${v}</div>`).join('')}</div>
     ${tab === 'author' || tab === 'all' ? `<div class="author-list">${res.authors.map((a) => `<div class="author-row-card" data-author="${a.id}">${avatarHTML(a.name, '', a.id)}<div><div style="font-weight:600">${esc(a.name)}</div><div class="muted" style="font-size:11px">${a.workCount} 作品</div></div></div>`).join('')}</div>` : ''}
     ${(res.collections || []).length && tab === 'all' ? `<div class="tag-row" style="margin:8px 0">${res.collections.map((c) => `<span class="tag-pill" data-col="${c.id}">⊞ ${esc(c.name)} ${c.count}</span>`).join('')}</div>` : ''}
     ${tab !== 'author' ? (works.length ? `<div class="grid">${works.map(cardHTML).join('')}</div>` : `<div class="empty"><div class="big">⌕</div>没有匹配的作品</div>`) : ''}
   </div>`;
-  $$('[data-stab]', page).forEach((t) => t.onclick = () => renderSearch(query, t.dataset.stab));
+  $$('[data-stab]', page).forEach((t) => t.onclick = () => renderSearch(query, t.dataset.stab, authorId, authorName));
   $$('[data-col]', page).forEach((t) => t.onclick = () => location.hash = '#/col/' + t.dataset.col);
+  if (authorId) {
+    const x = $('[data-scope-clear]', page);
+    if (x) x.onclick = () => { location.hash = '#/search?q=' + encodeURIComponent(query); };
+  }
 }
 
 async function renderMe() {
@@ -542,6 +548,7 @@ async function renderSettings() {
       <div class="panel-row"><span class="k">索引</span><span class="v">${s.authors} 作者 / ${fmtCount(s.works)} 视频 / ${fmtCount(s.albums)} 图集 / ${s.mixes} 合集</span><button class="btn sm" id="rebuildBtn">重建索引</button></div>
       <div class="panel-row"><span class="k">作者资料采集</span><span class="v" id="setDyVal">${dy.syncedAt ? '上次采集 ' + new Date(dy.syncedAt).toLocaleString() : '尚未采集'} · 头像/简介/抖音号按需补齐，作者姓名保持本地名不变</span><button class="btn sm" id="dySyncAll">采集/更新</button><button class="btn sm ghost hidden" id="dyStop" style="margin-left:6px">停止</button></div>
       <div class="panel-row"><span class="k">图集背景音乐</span><span class="v" id="musicVal">--</span><button class="btn sm" id="musicBtn">采集音乐</button></div>
+      <div class="panel-row"><span class="k">作者置顶补齐</span><span class="v" id="pinsVal">逐位作者拉取首页作品，识别抖音置顶</span><button class="btn sm" id="pinsBtn">补齐置顶</button></div>
       <div class="panel-row"><span class="k">账号与安全</span><span class="v">${dy.loggedIn ? '抖音已登录（可拉取我的点赞/收藏/关注）' : '未登录'}</span><button class="btn sm ghost" id="setLogin">${dy.loggedIn ? '退出登录' : '登录抖音'}</button></div>
       <div class="panel-row"><span class="k">自动重扫</span><span class="v" id="autoVal">--</span><button class="btn sm ghost" id="autoBtn">切换</button></div>
       <div class="panel-row"><span class="k">缩略图预热</span><span class="v" id="thumbVal">未运行</span><button class="btn sm" id="thumbBtn">开始预热</button></div>
@@ -609,6 +616,21 @@ async function renderSettings() {
     await window.idy.musicCollect().catch(() => null);
     btn.disabled = false; btn.textContent = '重新采集';
     await showMusicStats();
+  };
+  $('#pinsBtn').onclick = async () => {
+    const btn = $('#pinsBtn');
+    btn.disabled = true; btn.textContent = '补齐中…';
+    $('#pinsVal').textContent = '准备中…';
+    window.idy.onPinsProgress((p) => {
+      $('#pinsVal').textContent = `${p.done}/${p.total} · ${p.name || ''} · 已补 ${p.tops} 条置顶${p.failed ? ' · 失败 ' + p.failed : ''}`;
+    });
+    const r = await window.idy.dySyncPins().catch((e) => ({ error: e.message }));
+    btn.disabled = false; btn.textContent = '补齐置顶';
+    if (!r || r.error) return toast('补齐失败：' + ((r && r.error) || ''));
+    $('#pinsVal').textContent = `完成：${r.ok}/${r.total} 位作者，补齐 ${r.tops} 条置顶${r.failed ? '，失败 ' + r.failed : ''}`;
+    toast('作者置顶已补齐');
+    STATE = await window.idy.state();
+    renderRoute();
   };
   $('#rebuildBtn').onclick = async () => {    if (!confirm('重建索引会重新扫描素材目录，期间可继续浏览。继续？')) return;
     await window.idy.scan();
@@ -743,6 +765,8 @@ async function renderRoute() {
   const hash = location.hash || '#/home';
   const route = hash.split('?')[0];
   HY = '';
+  const si = $('#searchInput');
+  if (si) si.placeholder = '搜索作品、作者';
   $$('.rail-item').forEach((r) => r.classList.toggle('active', r.dataset.route === route));
 
   let fn;
@@ -752,8 +776,11 @@ async function renderRoute() {
   else if (route.startsWith('#/author/')) fn = () => renderAuthor(decodeURIComponent(route.split('/')[2]));
   else if (route.startsWith('#/mix/')) fn = () => renderMix(decodeURIComponent(route.split('/')[2]));
   else if (route.startsWith('#/search')) {
-    const q = new URLSearchParams(hash.split('?')[1] || '').get('q') || '';
-    fn = () => renderSearch(q);
+    const sp = new URLSearchParams(hash.split('?')[1] || '');
+    const q = sp.get('q') || '';
+    const aid = sp.get('author') || '';
+    const aname = sp.get('aname') || '';
+    fn = () => renderSearch(q, 'all', aid || null, aname);
   } else if (route === '#/me') fn = renderMe;
   else if (route.startsWith('#/dy/')) fn = () => renderDyList(route.split('/')[2]);
   else if (route === '#/fav') fn = renderFavs;
@@ -1125,9 +1152,15 @@ $('#searchInput').addEventListener('keydown', (e) => {
       localStorage.setItem('idy-search-hist', JSON.stringify(h.slice(0, 10)));
       loadSearchHist();
     } catch { }
-    location.hash = '#/search?q=' + encodeURIComponent(q);
+    const scope = authorScope();
+    location.hash = '#/search?q=' + encodeURIComponent(q) + (scope ? '&author=' + encodeURIComponent(scope.id) + '&aname=' + encodeURIComponent(scope.name) : '');
   }
 });
+function authorScope() {
+  const m = location.hash.match(/#\/author\/([^?]+)/);
+  if (!m) return null;
+  return { id: decodeURIComponent(m[1]), name: (document.querySelector('.author-name')?.textContent || '').trim() };
+}
 function loadSearchHist() {
   try {
     const h = JSON.parse(localStorage.getItem('idy-search-hist') || '[]');

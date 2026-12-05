@@ -300,6 +300,17 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle('dy:sync', (e) => { syncAll(e.sender); return true; });
   ipcMain.handle('dy:syncStop', () => { syncStop = true; return true; });
+  ipcMain.handle('author:syncPins', async (e) => {
+    const r = await lib.syncPins(dy, (p) => { try { e.sender.send('pins:progress', p); } catch { } });
+    return r;
+  });
+  ipcMain.handle('dy:showWindow', async () => {
+    try {
+      await dy.ensure();
+      if (dy.win && !dy.win.isDestroyed()) { dy.win.show(); dy.win.focus(); return { shown: true, url: dy.win.webContents.getURL() }; }
+    } catch (err) { return { shown: false, error: err.message }; }
+    return { shown: false };
+  });
   ipcMain.handle('dy:syncAuthor', async (_e, id) => lib.syncAuthor(id, dy, 2));
   ipcMain.handle('dy:login', async (e) => {
     const r = await dy.login().catch((err) => ({ loggedIn: false, error: err.message }));

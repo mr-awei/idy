@@ -554,31 +554,33 @@ class Library {
     return rows.map((r) => { const out = { year: r.y, month: r.m, n: r.n, pins: r.pins, cum, ts: r.ts }; cum += r.n - r.pins; return out; });
   }
 
-  search(text, { limit = 60, kind = null } = {}) {
+  search(text, { limit = 60, kind = null, authorId = null } = {}) {
     const s = String(text || '').trim();
     if (!s) return { total: 0, items: [], authors: [], collections: [] };
     const like = '%' + s + '%';
     const order = 'COALESCE(NULLIF(w.dy_create_time,0),w.created_at) DESC';
+    const scope = authorId ? 'AND w.author_id=?' : '';
+    const scArgs = authorId ? [authorId] : [];
     try {
       let rows;
       // 3 字以上走 FTS5 trigram（标题/文案/文件名/作者），短词退化 LIKE，且不再 JOIN 合集避免重复行
       if ([...s].length >= 3) {
         const q = '"' + s.replace(/"/g, '""') + '"';
         rows = this.db.prepare(`SELECT w.* FROM work_fts f JOIN work w ON w.rowid=f.rowid
-          WHERE f.work_fts MATCH ? AND w.status='ok' ${kind ? 'AND w.kind=?' : ''}
+          WHERE f.work_fts MATCH ? AND w.status='ok' ${kind ? 'AND w.kind=?' : ''} ${scope}
           ORDER BY ${order} LIMIT ?`)
-          .all(...(kind ? [q, kind, limit] : [q, limit]));
+          .all(q, ...(kind ? [kind] : []), ...scArgs, limit);
       } else {
         rows = this.db.prepare(`SELECT w.* FROM work w WHERE w.status='ok'
           AND (w.title LIKE ? OR w.dy_desc LIKE ? OR w.filename LIKE ? OR w.author_name LIKE ?
             OR EXISTS(SELECT 1 FROM collection_item ci JOIN collection c ON c.id=ci.collection_id
                       WHERE ci.work_id=w.id AND c.name LIKE ?))
-          ${kind ? 'AND w.kind=?' : ''} ORDER BY ${order} LIMIT ?`)
-          .all(...(kind ? [like, like, like, like, like, kind, limit] : [like, like, like, like, like, limit]));
+          ${kind ? 'AND w.kind=?' : ''} ${scope} ORDER BY ${order} LIMIT ?`)
+          .all(like, like, like, like, like, ...(kind ? [kind] : []), ...scArgs, limit);
       }
-      const authors = this.db.prepare('SELECT * FROM author WHERE name LIKE ? OR dy_nickname LIKE ? LIMIT 12')
+      const authors = authorId ? [] : this.db.prepare('SELECT * FROM author WHERE name LIKE ? OR dy_nickname LIKE ? LIMIT 12')
         .all(like, like).map((a) => ({ id: a.id, name: a.name, dyName: a.dy_nickname || '', avatar: a.avatar_path, workCount: a.work_count }));
-      const collections = this.db.prepare(`SELECT c.id,c.name,c.kind,(SELECT COUNT(*) FROM collection_item i WHERE i.collection_id=c.id) n
+      const collections = authorId ? [] : this.db.prepare(`SELECT c.id,c.name,c.kind,(SELECT COUNT(*) FROM collection_item i WHERE i.collection_id=c.id) n
         FROM collection c WHERE c.name LIKE ? LIMIT 12`).all(like)
         .map((c) => ({ id: c.id, name: c.name, kind: c.kind, count: c.n }));
       return { total: rows.length, items: rows.map(mapWork), authors, collections };
@@ -975,6 +977,37 @@ class Library {
       cursor = page.cursor;
     }
     return out;
+  }
+
+  // 只补齐所有作者的置顶标记：每位作者拉第一页作品，按 isTop 重写 dy_top
+  async syncPins(dy, onProgress = () => { }) {
+    const authors = this.db.prepare("SELECT id,name,sec_uid FROM author ORDER BY name").all();
+    let done = 0, ok = 0, tops = 0, failed = 0;
+    for (const a of authors) {
+      let sec = a.sec_uid;
+      if (!sec) {
+        // 本地作者没有 SEC_UID：取最新作品反查，拿到后写回作者表
+        const lw = this.db.prepare("SELECT douyin_id FROM work WHERE author_id=? AND douyin_id<>'' ORDER BY mtime DESC LIMIT 1").get(a.id);
+        if (lw) {
+          const d = await dy.detail(lw.douyin_id).catch(() => null);
+          if (d && d.secUid) {
+            sec = d.secUid;
+            this.db.prepare('UPDATE author SET sec_uid=? WHERE id=?').run(sec, a.id);
+          }
+        }
+      }
+      const page = sec ? await dy.posts(sec, 0).catch(() => null) : null;
+      if (page && page.items && page.items.length) {
+        this.db.prepare('UPDATE work SET dy_top=0 WHERE author_id=? AND dy_top=1').run(a.id);
+        const upd = this.db.prepare('UPDATE work SET dy_top=1 WHERE author_id=? AND douyin_id=?');
+        for (const w of page.items) if (w.isTop && upd.run(a.id, w.awemeId).changes) tops++;
+        ok++;
+      } else failed++;
+      done++;
+      onProgress({ done, total: authors.length, ok, failed, tops, name: a.name });
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    return { total: authors.length, ok, failed, tops };
   }
 
   // ---------- 合集 / 标签 ----------

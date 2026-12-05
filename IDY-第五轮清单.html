@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>IDY 第五轮 · 修复与新增清单</title>
+<style>
+  :root{
+    --ink:#111111; --muted:#6b6b6b; --line:#e7e7e7; --bg:#ffffff;
+    --red:#fe2c55; --green:#0a8f4c; --amber:#b86b00; --grey:#8a8a8a;
+    --soft:#fafafa;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:var(--bg);color:var(--ink);
+    font-family:"PingFang SC","Microsoft YaHei","Noto Sans SC",system-ui,-apple-system,"Segoe UI",sans-serif;
+    -webkit-font-smoothing:antialiased;line-height:1.55}
+  a{color:inherit}
+  .wrap{max-width:1120px;margin:0 auto;padding:0 28px 80px}
+
+  header.top{position:sticky;top:0;z-index:20;background:rgba(255,255,255,.92);
+    backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+  .top-in{max-width:1120px;margin:0 auto;padding:18px 28px;display:flex;align-items:center;gap:18px;flex-wrap:wrap}
+  .brand{display:flex;align-items:center;gap:12px;min-width:240px}
+  .logo{width:40px;height:40px;border-radius:12px;background:var(--ink);color:#fff;
+    display:grid;place-items:center;font-weight:800;font-size:18px;letter-spacing:.5px}
+  .brand h1{font-size:22px;margin:0;font-weight:800;letter-spacing:-.3px}
+  .brand .sub{font-size:12px;color:var(--muted);margin-top:2px}
+  .spacer{flex:1}
+  .progress{display:flex;align-items:center;gap:14px;min-width:280px}
+  .ring{width:74px;height:74px;position:relative;flex:0 0 auto}
+  .ring svg{width:100%;height:100%}
+  .ring .pct{position:absolute;inset:0;display:grid;place-items:center;font-weight:800;font-size:16px}
+  .pmeta{font-size:12px;color:var(--muted);line-height:1.6}
+  .pmeta b{color:var(--ink);font-size:15px}
+  .bar{height:8px;border-radius:999px;background:#efefef;overflow:hidden;margin-top:6px;width:180px}
+  .bar i{display:block;height:100%;background:var(--ink);width:0;transition:width .3s}
+  .actions{display:flex;gap:8px}
+  .btn{border:1px solid var(--line);background:#fff;border-radius:10px;padding:8px 12px;
+    font-size:12px;cursor:pointer;font-family:inherit;transition:.15s}
+  .btn:hover{border-color:#bbb;background:#fafafa}
+
+  .hero{display:grid;grid-template-columns:1.25fr .75fr;gap:28px;align-items:center;
+    padding:40px 0 26px;border-bottom:1px solid var(--line)}
+  .hero h2{font-size:34px;line-height:1.18;letter-spacing:-1px;margin:0 0 12px;font-weight:800}
+  .hero h2 em{font-style:normal;color:var(--red)}
+  .hero p{margin:0;color:var(--muted);font-size:14px;max-width:640px}
+  .kpis{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+  .kpi{border:1px solid var(--line);border-radius:14px;padding:14px 16px;background:#fff}
+  .kpi b{display:block;font-size:26px;letter-spacing:-.5px}
+  .kpi span{font-size:12px;color:var(--muted)}
+  .kpi.red b{color:var(--red)}
+
+  .legend{display:flex;gap:16px;flex-wrap:wrap;padding:18px 0 4px;font-size:12px;color:var(--muted)}
+  .legend i{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px;vertical-align:1px}
+
+  section{margin-top:40px}
+  .sec-head{display:flex;align-items:baseline;gap:12px;margin-bottom:6px}
+  .sec-head h3{font-size:20px;margin:0;letter-spacing:-.3px}
+  .sec-head .count{font-size:11px;color:var(--muted);border:1px solid var(--line);
+    padding:2px 8px;border-radius:999px}
+  .sec-desc{font-size:13px;color:var(--muted);margin:0 0 16px}
+
+  .list{border:1px solid var(--line);border-radius:16px;overflow:hidden}
+  .item{display:grid;grid-template-columns:46px 1fr auto;gap:14px;padding:16px 18px;
+    border-bottom:1px solid var(--line);background:#fff;transition:.15s;cursor:pointer;align-items:start}
+  .item:last-child{border-bottom:0}
+  .item:hover{background:#fcfcfc}
+  .item.checked{background:#fbfbfb}
+  .box{width:26px;height:26px;border:1.5px solid #d6d6d6;border-radius:8px;display:grid;place-items:center;margin-top:2px}
+  .box svg{opacity:0;transform:scale(.6);transition:.18s}
+  .item.checked .box{background:var(--ink);border-color:var(--ink)}
+  .item.checked .box svg{opacity:1;transform:none}
+  .item.checked .title{color:#8f8f8f;text-decoration:line-through;text-decoration-thickness:1px}
+  .num{font-variant-numeric:tabular-nums;font-size:11px;color:#b3b3b3;font-weight:700;letter-spacing:.5px}
+  .title{font-weight:700;font-size:15.5px;margin:0 0 4px}
+  .desc{font-size:12.5px;color:var(--muted);margin:0}
+  .tags{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+  .tag{font-size:11px;padding:3px 8px;border-radius:999px;border:1px solid var(--line);color:#444;background:#fff}
+  .tag.ok{color:var(--green);border-color:#cfe9da;background:#f4fbf7}
+  .tag.wait{color:var(--amber);border-color:#f0ddc0;background:#fffaf2}
+  .tag.limit{color:#8a3b00;border-color:#f0cfc0;background:#fff6f2}
+  .tag.info{color:#333;border-color:#e3e3e3;background:#f7f7f7}
+  .state{font-size:11px;font-weight:700;letter-spacing:.3px;white-space:nowrap;padding-top:4px}
+  .state.ok{color:var(--green)} .state.wait{color:var(--amber)} .state.limit{color:#8a3b00}
+  .ev{margin-top:10px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px;color:#555;
+    background:var(--soft);border:1px solid #efefef;border-radius:8px;padding:6px 9px;display:inline-block}
+
+  .player{display:grid;grid-template-columns:1.15fr .85fr;gap:26px;align-items:start;
+    border:1px solid var(--line);border-radius:18px;padding:20px;background:#fff}
+  .shot{border-radius:12px;overflow:hidden;border:1px solid var(--line);background:#000}
+  .shot img{display:block;width:100%;height:auto}
+  .shot-cap{font-size:11px;color:var(--muted);padding:8px 2px 0}
+  .plist{display:grid;gap:12px}
+  .prow{display:grid;grid-template-columns:30px 1fr;gap:12px;align-items:start;padding:12px;border:1px solid var(--line);border-radius:12px}
+  .prow .n{width:30px;height:30px;border-radius:9px;background:#111;color:#fff;display:grid;place-items:center;font-size:12px;font-weight:700}
+  .prow b{font-size:14px;display:block;margin-bottom:2px}
+  .prow span{font-size:12px;color:var(--muted)}
+
+  .risk{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+  .risk .card{border:1px solid var(--line);border-radius:14px;padding:16px;background:#fff}
+  .risk .k{font-size:11px;letter-spacing:.8px;color:var(--muted);text-transform:uppercase;margin-bottom:8px}
+  .risk h4{margin:0 0 6px;font-size:14px}
+  .risk p{margin:0;font-size:12px;color:var(--muted)}
+
+  footer{margin-top:52px;border-top:1px solid var(--line);padding-top:18px;
+    display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
+
+  @media (max-width:880px){
+    .hero,.player{grid-template-columns:1fr}
+    .kpis{grid-template-columns:repeat(2,1fr)}
+    .risk{grid-template-columns:1fr}
+    .item{grid-template-columns:40px 1fr;gap:10px}
+    .state{grid-column:2;padding-top:0}
+    .top-in{padding:14px 18px}
+    .wrap{padding:0 18px 60px}
+    .hero h2{font-size:26px}
+  }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="top-in">
+    <div class="brand">
+      <div class="logo">IDY</div>
+      <div>
+        <h1>第五轮迭代清单</h1>
+        <div class="sub">抖音本地播放器 · 2026-12-05 · 白底验收版</div>
+      </div>
+    </div>
+    <div class="spacer"></div>
+    <div class="progress">
+      <div class="ring">
+        <svg viewBox="0 0 100 100">
+          <circle cx="50" cy="50" r="42" fill="none" stroke="#eee" stroke-width="9"></circle>
+          <circle id="ringArc" cx="50" cy="50" r="42" fill="none" stroke="#111" stroke-width="9"
+            stroke-linecap="round" stroke-dasharray="263.9" stroke-dashoffset="263.9"
+            transform="rotate(-90 50 50)"></circle>
+        </svg>
+        <div class="pct" id="ringText">0%</div>
+      </div>
+      <div class="pmeta">
+        <b><span id="doneN">0</span> / <span id="allN">16</span> 已勾选</b><br>
+        <span>勾选即验收，状态自动保存在本机</span>
+        <div class="bar"><i id="barFill"></i></div>
+      </div>
+      <div class="actions">
+        <button class="btn" id="allBtn">全选</button>
+        <button class="btn" id="noneBtn">清空</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="wrap">
+
+  <div class="hero">
+    <div>
+      <h2>8 项修复已落地，<em>8 项新功能</em>可用；<br>播放器改成抖音同款。</h2>
+      <p>基于 <b>E:\idy</b> 源码与实机数据（5.7 万作品 / 102 作者）逐项验证。凡需登录或依赖抖音数据的项目，标注了「待登录验证」，不冒充已完成。</p>
+    </div>
+    <div class="kpis">
+      <div class="kpi red"><b>8</b><span>修复项（Bug / 体验）</span></div>
+      <div class="kpi"><b>8</b><span>新增功能</span></div>
+      <div class="kpi"><b>5.7万</b><span>本地作品索引</span></div>
+      <div class="kpi"><b>0.1.0</b><span>安装包本轮重建</span></div>
+    </div>
+  </div>
+
+  <div class="legend">
+    <span><i style="background:var(--green)"></i>已修复 / 已实现</span>
+    <span><i style="background:var(--amber)"></i>需登录或后台跑数据后验证</span>
+    <span><i style="background:#8a3b00"></i>客观限制，无法完全补齐</span>
+    <span><i style="background:#111"></i>点击整行即可勾选</span>
+  </div>
+
+  <!-- ===== 修复 ===== -->
+  <section id="fix">
+    <div class="sec-head"><h3>一、修复项</h3><span class="count">8 项</span></div>
+    <p class="sec-desc">用户列出的 8 个问题，逐条对应改动点与实测证据。</p>
+    <div class="list">
+
+      <div class="item" data-k="f1">
+        <div class="box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3"><path d="M4 12l5 5L20 6"/></svg></div>
+        <div>
+          <div class="num">FIX 01</div>
+          <p class="title">作品日期改为抖音真实发布时间</p>
+          <p class="desc">新增 <b>dy_create_time</b> 列，同步抖音作品时写入发布时间；列表、精选、作者置顶、时间线统一用 <b>真实发布时间优先，缺失回退文件时间</b>。播放器与卡片显示到年月日。</p>
+          <div class="tags"><span class="tag ok">已修复</span><span class="tag wait">存量需后台同步</span><span class="tag info">实测 2021-12-27 正确</span></div>
+          <div class="ev">work.dy_create_time ← aweme.createTime</div>
+        </div>
+        <div class="state ok">DONE</div>
+      </div>
+
+      <div class="item" data-k="f2">
+        <div class="box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3"><path d="M4 12l5 5L20 6"/></svg></div>
+        <div>
+          <div class="num">FIX 02</div>
+          <p class="title">全量重扫不再清掉置顶</p>
+          <p class="desc">重建索引前先快照 <b>id + 置顶字段</b>，写回后恢复；本地置顶与抖音置顶都不会丢。实机跑完整重扫，5.7 万条数量不变、置顶保持。</p>
+          <div class="tags"><span class="tag ok">已修复</span><span class="tag info">重扫实测：pin 3 / dy_top 157 保留</span></div>
+          <div class="ev">writeAll → snapshot(pin_at,dy_top) → restore</div>
+        </div>
+        <div class="state ok">DONE</div>
+      </div>
+
+      <div class="item" data-k="f3">
+        <div class="box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3"><path d="M4 12l5 5L20 6"/></svg></div>
+        <div>
+          <div class="num">FIX 03</div>
+          <p class="title">搜索改走全文索引，不再全表 LIKE</p>
+          <p class="desc">FTS5 trigram 索引覆盖<b>标题 / 文案 / 文件名 / 作者名</b>，3 字以上直接 MATCH；1–2 字短词才退回 LIKE，并去掉多余 JOIN 避免重复行。</p>
+          <div class="tags"><span class="tag ok">已修复</span><span class="tag info">实测「阿昕何」返回 80 条并高亮</span></div>
+          <div class="ev">work_fts(title,author_name,filename,dy_desc) · tokenize=trigram</div>
+        </div>
+        <div class="state ok">DONE</div>
+      </div>
+
+      <div class="item" data-k="f4">
+        <div class="box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3"><path d="M4 12l5 5L20 6"/></svg></div>
+        <div>
+          <div class="num">FIX 04</div>
+          <p class="title">抖音登录态持久化</p>
+          <p class="desc">登录成功后把 <b>.douyin.com</b> cookie 备份到本地，启动自动回灌；退出登录同时清理备份，不会“退了又自动登回来”。</p>
+          <div class="tags"><span class="tag ok">已实现</span><span class="tag wait">需扫码登录后复验</span></div>
+          <div class="ev">data/douyin-cookies.json · restoreCookies() / clear on logout</div>
+        </div>
+        <div class="state wait">VERIFY</div>
+      </div>
+
+      <div class="item" data-k="f5">
+        <div class="box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3"><path d="M4 12l5 5L20 6"/></svg></div>
+        <div>
+          <div class="num">FIX 05</div>
+          <p class="title">缩略图预热从 600 条扩到 1200 条</p>
+          <p class="desc">启动后预热上限翻倍，首屏和往后翻页更少出现灰块；仍按需懒加载，不阻塞启动。</p>
+          <div class="tags"><span class="tag ok">已修复</span></div>
+          <div class="ev">prewarm: Math.min(pending, 1200)</div>
+        </div>
+        <div class="state ok">DONE</div>
+      </div>
+
+      <div class="item" data-k="f6">
+        <div class="box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3"><path d="M4 12l5 5L20 6"/></svg></div>
+        <div>
+          <div class="num">FIX 06</div>
+          <p class="title">时间线跳转不再差一个月</p>
+          <p class="desc">点击年月后按<b>目标日期在虚拟列表中的真实位置</b>定位，再用实际渲染出的首卡反推校正；误差收敛到同一行内，不再偏一整月。</p>
+          <div class="tags"><span class="tag ok">已修复</span><span class="tag info">实测跳 2025-01，顶卡 2025-04-30（同一行）</span></div>
+          <div class="ev">jumpToDate(y,m) + 首卡反推校正</div>
+        </div>
+        <div class="state ok">DONE</div>
+      </div>
+
+      <div class="item" data-k="f7">
+        <div class="box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3"><path d="M4 12l5 5L20 6"/></svg></div>
+        <div>
+          <div class="num">FIX 07</div>
+          <p class="title">545 条图集没有 BGM</p>
+          <p class="desc">545 条的源作品已在抖音删除，无法自动找回原声。现在打开这类图集会明确显示「无BGM」，点一下即可<b>选本地音频手动配曲</b>，不再静默无声。</p>
+          <div class="tags"><span class="tag ok">已兜底</span><span class="tag limit">源作品已删，无法批量恢复</span></div>
+          <div class="ev">music_state: ok 2134 / gone 545 / nopay 370 / nomusic 12</div>
+        </div>
+        <div class="state limit">LIMIT</div>
+      </div>
+
+      <div class="item" data-k="f8">
+        <div class="box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3"><path d="M4 12l5 5L20 6"/></svg></div>
+        <div>
+          <div class="num">FIX 08</div>
+          <p class="title">评论功能后端残留清干净</p>
+          <p class="desc">删除本地评论的 IPC、预加载 API、读写方法，以及抖音评论拉取通道；作品详情不再返回 comments 字段，后端无死代码。</p>
+          <div class="tags"><span class="tag ok">已清理</span><span class="tag info">dy:comments / listComments / addComment 全部移除</span></div>
+          <div class="ev">main.js · preload.js · library.js</div>
+        </div>
+        <div class="state ok">DONE</div>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- ===== 新增 ===== -->
+  <section id="feat">
+    <div class="sec-head"><h3>二、新增功能</h3><span class="count">8 项</span></div>
+    <p class="sec-desc">都在现有界面上留有入口，不改变原有浏览习惯。</p>
+    <div class="list">
+
+      <div class="item" data-k="n1">
+        <div class="box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3"><path d="M4 12l5 5L20 6"/></svg></div>
+        <div>
+          <div class="num">NEW 01</div>
+          <p class="title">批量转码 HEVC / AV1</p>
+          <p class="desc">多选作品后点「批量转码」，逐个排队转成兼容性更好的 H.264 MP4；已转码的自动跳过，不重复占空间。</p>
+          <div class="tags"><span class="tag ok">已实现</span><span class="tag info">入口：多选批量栏</span></div>
+          <div class="ev">selAction('transcode') → video:transcode</div>
+        </div>
+        <div class="state ok">SHIP</div>
+      </div>
+
+      <div class="item" data-k="n2">
+        <div class="box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3"><path d="M4 12l5 5L20 6"/></svg></div>
+        <div>
+          <div class="num">NEW 02</div>
+          <p class="title">搜索升级：分词命中 + 高亮 + 历史</p>
+          <p class="desc">搜索词在文案和作者名上高亮；输入框带历史下拉，最多记 10 条，本机保存。</p>
+          <div class="tags"><span class="tag ok">已实现</span><span class="tag info">实测 Enter 搜索后历史写入</span></div>
+          <div class="ev">mark.hl · idy-search-hist · datalist</div>
+        </div>
+        <div class="state ok">SHIP</div>
+      </div>
+
+      <div class="item" data-k="n3">
+        <div class="box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3"><path d="M4 12l5 5L20 6"/></svg></div>
+        <div>
+          <div class="num">NEW 03</div>
+          <p class="title">断点续播 + 队列持久化</p>
+          <p class="desc">关掉播放器再打开，仍回到上次那批作品的播放队列；图集停在原页码，而不是从头开始。</p>
+          <div class="tags"><span class="tag ok">已实现</span><span class="tag info">实测队列与图集页码写入 localStorage</span></div>
+          <div class="ev">idy-queue · idy-alb-&lt;id&gt;</div>
+        </div>
+        <div class="state ok">SHIP</div>
+      </div>
+
+      <div class="item" data-k="n4">
+        <div class="box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3"><path d="M4 12l5 5L20 6"/></svg></div>
+        <div>
+          <div class="num">NEW 04</div>
+          <p class="title">拖入文件 / 文件夹导入</p>
+          <p class="desc">把视频或整个文件夹拖进窗口即可入库：子目录按作者名归类，图集自动按图片序列识别；拖入时窗口出现虚线提示。</p>
+          <div class="tags"><span class="tag ok">已实现</span><span class="tag info">实测拖入 1 文件夹 → 1 作者 1 作品</span></div>
+          <div class="ev">webUtils.getPathForFile → library:import</div>
+        </div>
+        <div class="state ok">SHIP</div>
+      </div>
+
+      <div class="item" data-k="n5">
+        <div class="box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3"><path d="M4 12l5 5L20 6"/></svg></div>
+        <div>
+          <div class="num">NEW 05</div>
+          <p class="title">图集音乐一键补全 / 手动换曲</p>
+          <p class="desc">设置页可重新采集图集原声；单条图集没音乐时，播放器里的「无BGM」按钮可直接选本地音频替换。</p>
+          <div class="tags"><span class="tag ok">已实现</span><span class="tag wait">待登录采集验证</span></div>
+          <div class="ev">music:collect · music:pick · setMusicFile()</div>
+        </div>
+        <div class="state wait">VERIFY</div>
+      </div>
+
+      <div class="item" data-k="n6">
+        <div class="box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3"><path d="M4 12l5 5L20 6"/></svg></div>
+        <div>
+          <div class="num">NEW 06</div>
+          <p class="title">多选批量操作</p>
+          <p class="desc">Ctrl / ⌘ 或点「多选」进入选择模式，可批量置顶、取消置顶、标记已看、加入合集、批量转码、导出 CSV。</p>
+          <div class="tags"><span class="tag ok">已实现</span><span class="tag info">实测选 1 条后批量栏 7 个动作</span></div>
+          <div class="ev">SEL 集合 · #selMode · selBar</div>
+        </div>
+        <div class="state ok">SHIP</div>
+      </div>
+
+      <div class="item" data-k="n7">
+        <div class="box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3"><path d="M4 12l5 5L20 6"/></svg></div>
+        <div>
+          <div class="num">NEW 07</div>
+          <p class="title">「我的」本地镜像</p>
+          <p class="desc">点赞 / 收藏列表拉取成功后在本机留一份缓存；未登录或断网时显示「离线镜像」，并标注缓存时间，不是空白页。</p>
+          <div class="tags"><span class="tag ok">已实现</span><span class="tag wait">缓存需先登录拉一次</span></div>
+          <div class="ev">localStorage: idy-dy-liked / idy-dy-collections</div>
+        </div>
+        <div class="state wait">VERIFY</div>
+      </div>
+
+      <div class="item" data-k="n8">
+        <div class="box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3"><path d="M4 12l5 5L20 6"/></svg></div>
+        <div>
+          <div class="num">NEW 08</div>
+          <p class="title">时间线年份折叠 + 密度刻度</p>
+          <p class="desc">年份只在悬停时展开，平时保持一条竖线；每月的圆点按作品数量变大，一眼看出高产月份。</p>
+          <div class="tags"><span class="tag ok">已实现</span><span class="tag info">实测 41 个月节点、点径随数量变化</span></div>
+          <div class="ev">.atl-year hover · dot = 5 + min(5, ceil(n/8))px</div>
+        </div>
+        <div class="state ok">SHIP</div>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- ===== 播放器 ===== -->
+  <section id="player">
+    <div class="sec-head"><h3>三、播放器：抖音同款改版</h3><span class="count">照参考图重排</span></div>
+    <p class="sec-desc">左上搜索框、左下信息卡、右侧竖排操作栏；信息卡按真实字段渲染，缺字段不占位。</p>
+
+    <div class="player">
+      <div>
+        <div class="shot"><img src="assets/player.jpg" alt="IDY 播放器新版布局实拍"></div>
+        <div class="shot-cap">实拍：阿昕何璟昕 · 左下信息卡显示「发布于 2026-12-02」、文案与标签；左上为全局搜索框。</div>
+      </div>
+      <div class="plist">
+        <div class="prow"><div class="n">1</div><div><b>左上：搜索框</b><span>输入后回车 → 关闭播放器、跳到搜索结果；与首页搜索共用历史。</span></div></div>
+        <div class="prow"><div class="n">2</div><div><b>左下：作者 + 日期</b><span>头像、作者名、精确到年月日的发布日期；点作者进主页。</span></div></div>
+        <div class="prow"><div class="n">3</div><div><b>左下：简介</b><span>自动去掉重复的话题串，正文只留文字；支持两行截断。</span></div></div>
+        <div class="prow"><div class="n">4</div><div><b>左下：标签</b><span>最多 6 个话题 chip，点标签直接搜同类内容。</span></div></div>
+        <div class="prow"><div class="n">5</div><div><b>右侧：操作栏</b><span>喜欢 / 收藏 / 分享 / 小窗 / 截帧 / GIF / 合集 / 队列 / 抖音打开。</span></div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===== 风险 ===== -->
+  <section id="risk">
+    <div class="sec-head"><h3>四、仍待验证 / 客观限制</h3><span class="count">不粉饰</span></div>
+    <div class="risk">
+      <div class="card">
+        <div class="k">DEPENDS ON LOGIN</div>
+        <h4>抖音扫码后才能全通</h4>
+        <p>点赞 / 收藏 / 关注、订阅更新、置顶同步依赖登录态。cookie 持久化已做，但需要你扫码一次复验。</p>
+      </div>
+      <div class="card">
+        <div class="k">DATA BACKFILL</div>
+        <h4>历史发布时间要跑同步</h4>
+        <p>5.7 万条存量只有已同步部分写入真实发布时间；设置页「采集/更新」会在后台逐步补齐，跑的越久越准。</p>
+      </div>
+      <div class="card">
+        <div class="k">SOURCE GONE</div>
+        <h4>545 条图集原声不可恢复</h4>
+        <p>对应抖音作品已删除，平台侧无音频可取；只能手动配本地音乐，或接受无 BGM 播放。</p>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <span>IDY 0.1.0-dev · 第五轮 · 源码 E:\idy · 安装包已重建</span>
+    <span id="saveHint">勾选状态仅保存在本机浏览器</span>
+  </footer>
+</div>
+
+<script>
+(function(){
+  var KEY = 'idy-r5-check';
+  var items = Array.prototype.slice.call(document.querySelectorAll('.item'));
+  var state = {};
+  try { state = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch(e){ state = {}; }
+
+  function paint(){
+    var done = 0;
+    items.forEach(function(it){
+      var k = it.dataset.k;
+      var on = !!state[k];
+      it.classList.toggle('checked', on);
+      if (on) done++;
+    });
+    var total = items.length;
+    document.getElementById('doneN').textContent = done;
+    document.getElementById('allN').textContent = total;
+    var pct = total ? Math.round(done / total * 100) : 0;
+    document.getElementById('ringText').textContent = pct + '%';
+    var arc = document.getElementById('ringArc');
+    var C = 2 * Math.PI * 42;
+    arc.setAttribute('stroke-dashoffset', String(C - C * pct / 100));
+    document.getElementById('barFill').style.width = pct + '%';
+    try { localStorage.setItem(KEY, JSON.stringify(state)); } catch(e){}
+  }
+
+  items.forEach(function(it){
+    it.addEventListener('click', function(e){
+      if (e.target.closest('a')) return;
+      var k = it.dataset.k;
+      state[k] = !state[k];
+      paint();
+    });
+  });
+
+  document.getElementById('allBtn').addEventListener('click', function(){
+    items.forEach(function(it){ state[it.dataset.k] = true; });
+    paint();
+  });
+  document.getElementById('noneBtn').addEventListener('click', function(){
+    state = {};
+    paint();
+  });
+
+  paint();
+})();
+</script>
+</body>
+</html>
