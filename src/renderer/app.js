@@ -306,7 +306,8 @@ async function renderAuthor(id) {
             <span class="muted">本地 ${fmtCount(a.workCount)} 条</span>
           </div>
         </div><button class="btn sm ghost" id="dySyncOne">${a.syncedAt ? '刷新抖音数据' : '同步抖音数据'}</button>
-        <button class="btn sm ${a.subscribed ? '' : 'ghost'}" id="subBtn" style="margin-left:8px">${a.subscribed ? '已订阅更新' : '订阅更新'}</button></div>
+        <button class="btn sm ${a.subscribed ? '' : 'ghost'}" id="subBtn" style="margin-left:8px">${a.subscribed ? '已订阅更新' : '订阅更新'}</button>
+        ${a.secUid ? '' : '<button class="btn sm ghost" id="secBtn" style="margin-left:8px">粘主页链接补置顶</button>'}</div>
       ${a.signature ? `<div class="muted" style="margin-top:10px;font-size:12px;white-space:pre-line">${esc(a.signature)}</div>` : ''}
       ${a.syncedAt ? `<div class="muted" style="margin-top:6px;font-size:11px">抖音数据同步于 ${new Date(a.syncedAt).toLocaleString()}</div>` : ''}
     </div>
@@ -317,6 +318,14 @@ async function renderAuthor(id) {
   $('#subBtn').onclick = async () => {
     const v = await window.idy.subAuthor(a.id);
     toast(v ? '已订阅，首页会提示该作者新作品' : '已取消订阅');
+    renderAuthor(id);
+  };
+  if ($('#secBtn')) $('#secBtn').onclick = async () => {
+    const url = prompt('把这位作者在抖音的主页链接粘进来（形如 https://www.douyin.com/user/MS4wLjAB...）');
+    if (!url) return;
+    const r = await window.idy.dySetSec(a.id, url).catch((e) => ({ error: e.message }));
+    if (!r || r.error) return toast(r && r.error ? r.error : '没识别到 SEC_UID');
+    toast(`已定位账号，补到 ${r.tops || 0} 条置顶`);
     renderAuthor(id);
   };
   $('#dySyncOne').onclick = async () => {
@@ -548,7 +557,7 @@ async function renderSettings() {
       <div class="panel-row"><span class="k">索引</span><span class="v">${s.authors} 作者 / ${fmtCount(s.works)} 视频 / ${fmtCount(s.albums)} 图集 / ${s.mixes} 合集</span><button class="btn sm" id="rebuildBtn">重建索引</button></div>
       <div class="panel-row"><span class="k">作者资料采集</span><span class="v" id="setDyVal">${dy.syncedAt ? '上次采集 ' + new Date(dy.syncedAt).toLocaleString() : '尚未采集'} · 头像/简介/抖音号按需补齐，作者姓名保持本地名不变</span><button class="btn sm" id="dySyncAll">采集/更新</button><button class="btn sm ghost hidden" id="dyStop" style="margin-left:6px">停止</button></div>
       <div class="panel-row"><span class="k">图集背景音乐</span><span class="v" id="musicVal">--</span><button class="btn sm" id="musicBtn">采集音乐</button></div>
-      <div class="panel-row"><span class="k">作者置顶补齐</span><span class="v" id="pinsVal">慢速逐位作者拉取，失败会给出原因</span><button class="btn sm" id="pinsBtn">补齐置顶</button><button class="btn sm ghost hidden" id="pinsStop" style="margin-left:6px">停止</button></div>
+      <div class="panel-row"><span class="k">作者置顶补齐</span><span class="v" id="pinsVal">慢速逐位作者拉取，失败会给出原因</span><button class="btn sm" id="pinsBtn">补齐置顶</button><button class="btn sm ghost hidden" id="pinsStop" style="margin-left:6px">停止</button><button class="btn sm ghost" id="pinsBulk" style="margin-left:6px">批量粘链接</button></div>
       <div class="panel-row"><span class="k">账号与安全</span><span class="v">${dy.loggedIn ? '抖音已登录（可拉取我的点赞/收藏/关注）' : '未登录'}</span><button class="btn sm ghost" id="setLogin">${dy.loggedIn ? '退出登录' : '登录抖音'}</button></div>
       <div class="panel-row"><span class="k">自动重扫</span><span class="v" id="autoVal">--</span><button class="btn sm ghost" id="autoBtn">切换</button></div>
       <div class="panel-row"><span class="k">缩略图预热</span><span class="v" id="thumbVal">未运行</span><button class="btn sm" id="thumbBtn">开始预热</button></div>
@@ -621,7 +630,7 @@ async function renderSettings() {
     const btn = $('#pinsBtn');
     btn.disabled = true; btn.textContent = '补齐中…';
     $('#pinsStop').classList.remove('hidden');
-    $('#pinsVal').textContent = '准备中…（每位作者间隔 5 秒，已完成的自动跳过）';
+    $('#pinsVal').textContent = '准备中…（每位作者间隔 8 秒，已完成的自动跳过）';
     window.idy.onPinsProgress((p) => {
       $('#pinsVal').textContent = `${p.done}/${p.total} · ${p.name || ''}${p.reason ? ' · ' + p.reason : ''} · 已补 ${p.tops} 条置顶${p.failed ? ' · 失败 ' + p.failed : ''}`;
     });
@@ -634,6 +643,16 @@ async function renderSettings() {
     toast(r.failed ? `有 ${r.failed} 位作者失败，详情见设置页` : '作者置顶已补齐');
     STATE = await window.idy.state();
     renderRoute();
+  };
+  $('#pinsBulk').onclick = async () => {
+    const txt = prompt('把无法自动定位的作者主页链接粘进来，可多行：\n（抖音 App 里作者主页 → 分享 → 复制链接，或在网页版复制地址栏）');
+    if (!txt) return;
+    $('#pinsVal').textContent = '正在按昵称对号入座…';
+    const r = await window.idy.dySetSecBulk(txt).catch((e) => ({ ok: false, error: e.message }));
+    if (!r || !r.ok) return toast((r && r.error) || '没识别到链接');
+    const un = (r.unmatched || []).map((x) => x.nick).join('、');
+    $('#pinsVal').textContent = `已认领 ${r.matched.length} 位作者${un ? '，对不上名字：' + un : ''}。点了「补齐置顶」才会写入。`;
+    toast(`认领 ${r.matched.length} 位`);
   };
   $('#pinsStop').onclick = async () => { await window.idy.dyPinsStop(); toast('已请求停止，当前作者处理完即停'); };
   $('#rebuildBtn').onclick = async () => {    if (!confirm('重建索引会重新扫描素材目录，期间可继续浏览。继续？')) return;

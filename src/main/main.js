@@ -304,13 +304,15 @@ app.whenReady().then(async () => {
   ipcMain.handle('author:syncPins', async (e) => {
     pinsStop = false;
     const r = await lib.syncPins(dy, {
-      delay: 5000,
+      delay: 8000,
       onProgress: (p) => { try { e.sender.send('pins:progress', p); } catch { } },
       shouldStop: () => pinsStop,
     });
     return r;
   });
   ipcMain.handle('author:pinsStop', () => { pinsStop = true; return true; });
+  ipcMain.handle('author:setSec', async (e, id, text) => lib.setSecAndSync(dy, id, text));
+  ipcMain.handle('author:setSecBulk', async (e, text) => lib.setSecBulk(dy, text));
   ipcMain.handle('dy:showWindow', async () => {
     try {
       await dy.ensure();

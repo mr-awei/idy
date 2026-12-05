@@ -980,10 +980,41 @@ class Library {
     return out;
   }
 
+  // 批量补 SEC_UID：粘一堆主页链接，按抖音昵称自动对号入座
+  async setSecBulk(dy, raw) {
+    const secs = [...new Set((String(raw || '').match(/MS4w[A-Za-z0-9_-]{20,}/g) || []))];
+    if (!secs.length) return { ok: false, error: '没识别到 SEC_UID 链接' };
+    const all = this.db.prepare("SELECT id,name,dy_nickname FROM author").all();
+    const matched = [], unmatched = [];
+    for (const sec of secs) {
+      const p = await dy.profile(sec).catch(() => null);
+      if (!p) { unmatched.push({ sec: sec.slice(0, 20) + '…', nick: '资料读取失败' }); continue; }
+      const n = String(p.nickname || '').trim();
+      const a = all.find((x) => x.name === n) || all.find((x) => (x.dy_nickname || '') === n)
+        || all.find((x) => x.dy_nickname && n && (x.dy_nickname.includes(n) || n.includes(x.dy_nickname)));
+      if (!a) { unmatched.push({ sec: sec.slice(0, 20) + '…', nick: n }); continue; }
+      this.db.prepare('UPDATE author SET sec_uid=?, pin_synced_at=NULL WHERE id=?').run(sec, a.id);
+      matched.push(a.name);
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+    return { ok: true, matched, unmatched };
+  }
+
+  // 手动补 SEC_UID：接受主页链接或纯 SEC_UID，写入后立即只补这一位的置顶
+  async setSecAndSync(dy, authorId, raw) {
+    const text = String(raw || '').trim();
+    const sec = (text.match(/MS4w[A-Za-z0-9_-]{20,}/) || [])[0] || '';
+    if (!sec) return { ok: false, error: '没识别到 SEC_UID（主页链接里应有 /user/MS4w... 这段）' };
+    this.db.prepare('UPDATE author SET sec_uid=?, pin_synced_at=NULL WHERE id=?').run(sec, authorId);
+    return this.syncPins(dy, { delay: 1200, force: true, onlyId: authorId });
+  }
+
   // 只补齐所有作者的置顶标记：每位作者拉第一页作品，按 isTop 重写 dy_top
   // 慢速补齐所有作者置顶：每位作者单独记录失败原因，支持中断续跑
-  async syncPins(dy, { delay = 4000, onProgress = () => { }, shouldStop = () => false, force = false } = {}) {
-    const authors = this.db.prepare("SELECT id,name,sec_uid,pin_synced_at FROM author ORDER BY pin_synced_at IS NOT NULL, name").all();
+  async syncPins(dy, { delay = 4000, onProgress = () => { }, shouldStop = () => false, force = false, onlyId = null } = {}) {
+    const authors = onlyId
+      ? this.db.prepare("SELECT id,name,sec_uid,pin_synced_at FROM author WHERE id=?").all(onlyId)
+      : this.db.prepare("SELECT id,name,sec_uid,pin_synced_at FROM author ORDER BY (length(coalesce(sec_uid,''))>0) DESC, pin_synced_at IS NOT NULL, name").all();
     const failures = [];
     let done = 0, ok = 0, tops = 0, failed = 0, skipped = 0, blockedStreak = 0;
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1000,16 +1031,22 @@ class Library {
         const lw = this.db.prepare("SELECT douyin_id FROM work WHERE author_id=? AND douyin_id<>'' ORDER BY mtime DESC LIMIT 1").get(a.id);
         if (!lw) reason = '本地没有抖音作品 ID，无法定位账号';
         else {
-          // 最新作品可能已删，逐个往前试 5 条
+          // 用作品详情反查作者 SEC_UID（登录后详情接口可用；作品已删就继续往前试）
           const cands = this.db.prepare("SELECT douyin_id FROM work WHERE author_id=? AND douyin_id<>'' ORDER BY mtime DESC LIMIT 5").all(a.id);
+          let blank = 0;
           for (const c of cands) {
-            const got = await withT(dy.secFromVideo(c.douyin_id), 15000);
-            sec = typeof got === 'string' ? got : '';
-            if (sec) break;
-            await sleep(800);
+            const d = await withT(dy.detail(c.douyin_id), 20000);
+            if (d && !d.__timeout && !d.__err && d.secUid) { sec = d.secUid; break; }
+            if (d && d.__timeout) { reason = '作品详情请求超时'; break; }
+            // 详情接口被风控时是空返回，连试两条还空就别再打了
+            if (!d) { blank++; if (blank >= 2) { reason = '作品详情连续空返回（接口被风控）'; break; } }
+            await sleep(2000);
           }
           if (sec) this.db.prepare('UPDATE author SET sec_uid=? WHERE id=?').run(sec, a.id);
-          else reason = '5 条作品页都取不到 SEC_UID（作品可能已删）';
+          else {
+            // 详情接口被风控时不再反复打搜索页（会 502），直接记为待手动补
+            reason = reason || '作品详情接口没返回数据（风控或作品已删），未定位到账号，可手动粘贴主页链接补';
+          }
         }
         await sleep(delay);
       }
@@ -1024,17 +1061,23 @@ class Library {
           let raw = gotRaw && !gotRaw.__timeout && !gotRaw.__err ? gotRaw : null;
           if (raw && raw.items && raw.items.length) { page = raw; reason = ''; }
           else {
-            // 命中验证时先冷却 30 秒再试一次，仍空则记为风控
-            reason = reason || '作品列表为空（疑似触发验证/风控）';
-            await sleep(30000);
-            const got2 = await withT(dy.postsRaw(sec, 0), 20000);
-            raw = got2 && !got2.__timeout && !got2.__err ? got2 : null;
-            if (raw && raw.items && raw.items.length) { page = raw; reason = ''; }
+            // 空列表不一定是风控：账号可能已公开作品清零，用资料页核对
+            const prof = await withT(dy.profile(sec), 15000);
+            if (prof && !prof.__timeout && !prof.__err && prof.workCount === 0) {
+              page = { items: [] }; reason = '';
+            } else {
+              // 命中验证时先冷却 30 秒再试一次，仍空则记为风控
+              reason = reason || '作品列表为空（疑似触发验证/风控）';
+              await sleep(30000);
+              const got2 = await withT(dy.postsRaw(sec, 0), 20000);
+              raw = got2 && !got2.__timeout && !got2.__err ? got2 : null;
+              if (raw && raw.items && raw.items.length) { page = raw; reason = ''; }
+            }
           }
         }
         if (page && page.error) reason = '作品列表请求失败：' + page.error;
       }
-      if (page && page.items && page.items.length) {
+      if (page && page.items) {
         this.db.prepare('UPDATE work SET dy_top=0 WHERE author_id=? AND dy_top=1').run(a.id);
         const upd = this.db.prepare('UPDATE work SET dy_top=1 WHERE author_id=? AND douyin_id=?');
         const updDate = this.db.prepare('UPDATE work SET dy_create_time=? WHERE author_id=? AND douyin_id=? AND dy_create_time=0');
@@ -1064,6 +1107,17 @@ class Library {
       onProgress({ done, total: authors.length, ok, failed, tops, name: a.name, reason });
       await sleep(delay);
     }
+    try {
+      if (dy.win && !dy.win.isDestroyed() && dy.win.webContents.getURL().includes('/search/')) {
+        dy.win.webContents.loadURL('https://www.douyin.com/jingxuan');
+      }
+    } catch { }
+    // 结果落盘，失败原因可回溯
+    try {
+      fs.writeFileSync(path.join(this.dataDir, 'pins-log.json'), JSON.stringify({
+        at: new Date().toISOString(), total: authors.length, ok, failed, tops, skipped, failures,
+      }, null, 2));
+    } catch { }
     return { total: authors.length, ok, failed, tops, skipped, failures, stopped: done < authors.length };
   }
 

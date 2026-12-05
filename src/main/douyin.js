@@ -171,6 +171,37 @@ class Douyin {
   }
 
   // 无签名的兜底抓取：直接在抖音页面里 fetch，只回传精简字段，避开签名参数导致的空响应
+  // 作品详情失效（作品已删）时，用搜索页 DOM 按昵称定位作者主页，拿 SEC_UID
+  // 必须昵称严格命中，宁缺勿错（防止把别的作者 SEC_UID 挂到本作者名下）
+  async secByName(name) {
+    await this.ensure();
+    const w = this.win;
+    if (!w || w.isDestroyed()) return null;
+    try {
+      await w.webContents.loadURL('https://www.douyin.com/search/' + encodeURIComponent(name) + '?type=user');
+      for (let i = 0; i < 7; i++) {
+        await new Promise((r) => setTimeout(r, 1500));
+        const list = await this.evaluate(`(() => Array.from(document.querySelectorAll('a[href*="/user/MS4w"]')).slice(0, 10)
+          .map(a => ({ h: a.getAttribute('href') || '', t: (a.innerText || '').replace(/\\s+/g, ' ').slice(0, 80) })))()`).catch(() => null);
+        if (!list || !list.length) continue;
+        const norm = (s) => String(s || '').replace(/\s+/g, '').toLowerCase();
+        const n = norm(name);
+        const tail = /(已关注|关注|认证徽章|抖音号|私密账号|获赞|粉丝)/;
+        const hit = list.find((x) => {
+          const tt = norm(x.t);
+          return tt.startsWith(n) && tail.test(tt.slice(n.length, n.length + 6));
+        });
+        if (!hit) {
+          if (i >= 3) return { sec: null, candidate: String(list[0].t || '').slice(0, 30) };
+          continue;
+        }
+        const sec = (hit.h.match(/\/user\/(MS4w[A-Za-z0-9_-]+)/) || [])[1];
+        if (sec) return { sec, nickname: hit.t.split(/已关注|关注|认证徽章/)[0].trim() };
+      }
+    } catch { }
+    return null;
+  }
+
   async postsRaw(secUid, cursor = 0, count = 18) {
     try {
       const out = await this.evaluate(`(async () => {
