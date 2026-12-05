@@ -84,6 +84,7 @@ class VirtualFeed {
     this.page = pageEl;
     this.opt = opt;
     this.items = [];
+    this.feedId = null;
     this.loading = false;
     this.done = false;
     this.cols = 4;
@@ -98,7 +99,18 @@ class VirtualFeed {
   async loadMore() {
     if (this.loading || this.done) return;
     this.loading = true;
-    const rows = await loadWorksPage(this.opt, this.items.length, 60);
+    let rows;
+    if (this.opt.mode === 'featured' || this.opt.mode === 'home' || this.opt.mode === 'new') {
+      if (!this.feedId) {
+        const r = await window.idy.feedStart({ mode: this.opt.mode === 'new' ? 'home' : this.opt.mode, kind: this.opt.kind || null, limit: 60 });
+        this.feedId = r.feedId;
+        rows = r.items;
+      } else {
+        rows = await window.idy.feedPage(this.feedId, this.items.length, 60);
+      }
+    } else {
+      rows = await loadWorksPage(this.opt, this.items.length, 60);
+    }
     this.items.push(...rows);
     if (rows.length < 60) this.done = true;
     this.loading = false;
@@ -150,7 +162,7 @@ function pageShell(title, sub, extra = '') {
 
 function feedPage(mode) {
   const title = mode === 'featured' ? '精选' : '推荐';
-  const sub = mode === 'featured' ? '每位作者取最新 4 条，人工精选感' : '按发布时间倒序，本地全库';
+  const sub = mode === 'featured' ? '每位作者取最新 4 条，每次进入重新洗牌' : '每次进入重新洗牌 · 没看过的优先 · 看完的降权';
   return `<div class="feed-head"><div class="feed-title"><h2>${title}</h2><div class="desc">${sub}</div>
     <div class="right-tools"><span class="muted" id="feedCount"></span></div></div>
     <div class="chips"><div class="chip active" data-kind="">全部</div><div class="chip" data-kind="video">视频</div><div class="chip" data-kind="album">图集</div></div></div>
@@ -269,22 +281,90 @@ async function renderMe() {
     ? `<div class="avatar" style="width:78px;height:78px"><img src="${esc(me.avatar)}" onerror="this.remove()"></div>`
     : avatarHTML('我', '');
   $('#page').innerHTML = `<div class="me-wrap">
-    <div class="me-head">${head}<div><div style="font-size:22px;font-weight:600">${esc(name)}</div><div class="muted" style="font-size:12px">${dy.loggedIn ? '抖音已登录 · 个人数据接口就绪' : '未登录 · 数据仅保存在本机'}</div></div></div>
-    <div class="login-card">${avatarHTML('抖', '')}<div><div class="lc-t">${dy.loggedIn ? '抖音账号已登录' : '登录抖音，同步点赞 · 收藏 · 关注'}</div><div class="lc-d">${dy.loggedIn ? '点赞/收藏/关注列表接口已接，展示入口后续补' : '扫码登录后可拉取自己的点赞、收藏、关注；不登录也能同步作者公开数据'}</div></div><button class="btn" id="meLogin">${dy.loggedIn ? '重新登录' : '登录'}</button></div>
+    <div class="me-head">${head}<div><div style="font-size:22px;font-weight:600">${esc(name)}</div>
+      <div class="muted" style="font-size:12px">${me ? `抖音号：${esc(me.douyinId || '--')}${me.signature ? ' · ' + esc(me.signature.slice(0, 34)) : ''}` : (dy.loggedIn ? '抖音已登录' : '未登录 · 数据仅保存在本机')}</div></div></div>
+    <div class="login-card">${avatarHTML('抖', '')}<div><div class="lc-t">${dy.loggedIn ? '抖音账号已登录' : '登录抖音，同步点赞 · 收藏 · 关注'}</div>
+      <div class="lc-d">${dy.loggedIn ? '点赞/收藏/关注已可直接打开，数据实时取自抖音' : '扫码登录后可拉取自己的点赞、收藏、关注；不登录也能同步作者公开数据'}</div></div>
+      ${dy.loggedIn ? `<button class="btn ghost" id="meLogout">退出登录</button><button class="btn" id="meLogin">重新登录</button>` : `<button class="btn" id="meLogin">登录</button>`}</div>
     <div class="stat-grid">
-      ${me ? `<div class="stat-cell"><b>${fmtCount(me.favoritingCount)}</b><span>我的喜欢</span></div><div class="stat-cell"><b>${fmtCount(me.followingCount)}</b><span>关注</span></div><div class="stat-cell"><b>${fmtCount(me.followerCount)}</b><span>粉丝</span></div>` : ''}
-      <div class="stat-cell"><b>${fmtCount(his.length)}</b><span>观看过</span></div><div class="stat-cell"><b>${fmtCount(favs.length)}</b><span>本地收藏</span></div><div class="stat-cell"><b>${fmtCount(stats.works)}</b><span>本地视频</span></div><div class="stat-cell"><b>${fmtCount(stats.authors)}</b><span>作者</span></div></div>
+      ${me ? `<div class="stat-cell" data-dylist="liked"><b>${fmtCount(me.favoritingCount)}</b><span>我的喜欢</span></div>
+      <div class="stat-cell" data-dylist="following"><b>${fmtCount(me.followingCount)}</b><span>关注</span></div>
+      <div class="stat-cell"><b>${fmtCount(me.followerCount)}</b><span>粉丝</span></div>
+      <div class="stat-cell" data-dylist="collections" id="dyColCell"><b>…</b><span>我的收藏</span></div>` : ''}
+      <div class="stat-cell"><b>${fmtCount(his.length)}</b><span>观看过</span></div><div class="stat-cell"><b>${fmtCount(favs.length)}</b><span>本地收藏</span></div>
+      <div class="stat-cell"><b>${fmtCount(stats.works)}</b><span>本地视频</span></div><div class="stat-cell"><b>${fmtCount(stats.authors)}</b><span>作者</span></div></div>
     <div class="panel" style="margin-top:20px"><div class="panel-row"><span class="k">抖音数据同步</span><span class="v" id="dySyncVal">${dy.syncedAt ? '上次 ' + new Date(dy.syncedAt).toLocaleString() : '尚未同步'} · ${dy.authors} 位作者可用</span><button class="btn sm" id="meDySync">同步</button></div>
     <div class="panel-row"><span class="k">继续观看</span><span class="v">${his.length ? esc(his[0].title) : '暂无记录'}</span>${his.length ? `<button class="btn sm" data-work="${his[0].id}">继续</button>` : ''}</div>
     <div class="panel-row"><span class="k">最近收藏</span><span class="v">${favs.length ? esc(favs[0].title) : '暂无收藏'}</span>${favs.length ? `<button class="btn sm ghost" data-work="${favs[0].id}">查看</button>` : ''}</div></div>
   </div>`;
   $('#meLogin').onclick = async () => {
+    const btn = $('#meLogin');
+    btn.disabled = true; btn.textContent = '等待扫码…';
     toast('请在弹出的窗口扫码登录抖音');
     const r = await window.idy.dyLogin();
-    toast(r.loggedIn ? '登录成功' : '未完成登录');
-    if (r.loggedIn) renderRoute();
+    toast(r.loggedIn ? `登录成功：${(r.user && r.user.nickname) || ''}` : (r.cancelled ? '已取消登录' : '未完成登录'));
+    renderRoute();
   };
+  const lo = $('#meLogout');
+  if (lo) lo.onclick = async () => { await window.idy.dyLogout(); toast('已退出抖音账号，本地数据不受影响'); renderRoute(); };
+  $$('[data-dylist]').forEach((c) => {
+    c.style.cursor = 'pointer';
+    c.onclick = () => { location.hash = '#/dy/' + c.dataset.dylist; };
+  });
+  const col = $('#dyColCell');
+  if (col) window.idy.dyCollections(0, 20).then((r) => {
+    const n = (r && r.items) ? r.items.length : 0;
+    col.querySelector('b').textContent = n ? `${n}${r.hasMore ? '+' : ''}` : '0';
+  }).catch(() => { col.querySelector('b').textContent = '0'; });
   $('#meDySync').onclick = async () => { $('#meDySync').disabled = true; $('#meDySync').textContent = '同步中…'; await window.idy.dySync(); toast('已开始同步抖音数据'); };
+}
+
+async function renderDyList(kind) {
+  const title = { liked: '我的点赞', collections: '我的收藏', following: '我的关注' }[kind] || '抖音列表';
+  const page = $('#page');
+  page.innerHTML = pageShell(title, '数据实时取自抖音（需登录）', '<span class="muted" id="dyListCount">加载中…</span>') +
+    `<div class="vwrap" id="dyListBody"><div class="empty"><div class="big">…</div>正在拉取</div></div>`;
+  const st = await window.idy.dyStatus().catch(() => ({ loggedIn: false }));
+  if (!st.loggedIn) {
+    $('#dyListBody').innerHTML = `<div class="empty"><div class="big">🔒</div>需要先登录抖音<div style="margin-top:12px"><button class="btn" id="dyListLogin">登录</button></div></div>`;
+    $('#dyListLogin').onclick = async () => { const r = await window.idy.dyLogin(); if (r.loggedIn) renderRoute(); };
+    $('#dyListCount').textContent = '未登录';
+    return;
+  }
+  if (kind === 'following') {
+    const r = await window.idy.dyFollowing(0, 40).catch(() => null);
+    const items = (r && r.items) || [];
+    $('#dyListCount').textContent = `${fmtCount((r && r.total) || items.length)} 位`;
+    $('#dyListBody').innerHTML = items.length ? `<div class="author-list">${items.map((u) => `
+      <div class="author-row-card" data-sec="${esc(u.secUid || '')}">
+        <span class="avatar" style="width:44px;height:44px"><img src="${esc(u.avatar)}" onerror="this.remove()">${esc((u.nickname || '?')[0])}</span>
+        <div style="min-width:0;flex:1"><div style="font-weight:600">${esc(u.nickname)}</div>
+        <div class="muted" style="font-size:11px">${fmtCount(u.followerCount)} 粉丝 · ${esc((u.signature || '').slice(0, 30) || '--')}</div></div>
+        <button class="btn sm ghost">抖音打开</button></div>`).join('')}</div>`
+      : `<div class="empty"><div class="big">◌</div>没有关注任何账号</div>`;
+    $$('.author-row-card[data-sec]').forEach((el) => {
+      el.onclick = () => window.idy.openExternal('https://www.douyin.com/user/' + el.dataset.sec);
+    });
+    return;
+  }
+  const r = kind === 'liked'
+    ? await window.idy.dyLiked(0, 20).catch(() => null)
+    : await window.idy.dyCollections(0, 20).catch(() => null);
+  const items = (r && r.items) || [];
+  $('#dyListCount').textContent = `已拉取 ${items.length} 条${r && r.hasMore ? '（更多请到抖音查看）' : ''}`;
+  $('#dyListBody').innerHTML = items.length ? `<div class="grid">${items.map((w) => `
+    <div class="card" data-dyopen="${esc(w.awemeId || '')}">
+      <div class="cover">
+        <img src="${esc(w.coverUrl)}" loading="lazy" onerror="this.style.display='none'">
+        <div class="cov-top">${w.imageCount ? '<span class="badge album">图集</span>' : ''}</div>
+        <div class="cov-bot"><span class="lk">♥ ${fmtCount(w.likes || 0)}</span></div></div>
+      <div class="card-info"><div class="card-desc">${esc(w.desc || '无文案')}</div>
+      <div class="card-author"><span>${esc(w.nickname || '')}</span><span class="date">${fmtDate(w.createTime)}</span></div></div>
+    </div>`).join('')}</div>`
+    : `<div class="empty"><div class="big">◌</div>${kind === 'liked' ? '还没有点赞的作品' : '还没有收藏的作品'}</div>`;
+  $$('.card[data-dyopen]').forEach((el) => {
+    el.onclick = () => window.idy.openExternal('https://www.douyin.com/video/' + el.dataset.dyopen);
+  });
 }
 
 async function renderFavs() {
@@ -318,7 +398,7 @@ async function renderSettings() {
       <div class="panel-row"><span class="k">索引</span><span class="v">${s.authors} 作者 / ${fmtCount(s.works)} 视频 / ${fmtCount(s.albums)} 图集 / ${s.mixes} 合集</span><button class="btn sm" id="rebuildBtn">重建索引</button></div>
       <div class="panel-row"><span class="k">作者资料采集</span><span class="v" id="setDyVal">${dy.syncedAt ? '上次采集 ' + new Date(dy.syncedAt).toLocaleString() : '尚未采集'} · 头像/简介/抖音号按需补齐，作者姓名保持本地名不变</span><button class="btn sm" id="dySyncAll">采集/更新</button></div>
       <div class="panel-row"><span class="k">图集背景音乐</span><span class="v" id="musicVal">--</span><button class="btn sm" id="musicBtn">采集音乐</button></div>
-      <div class="panel-row"><span class="k">账号与安全</span><span class="v">${dy.loggedIn ? '抖音已登录' : '未登录（登录入口已预留）'}</span><button class="btn sm ghost" onclick="toast('登录入口已预留，V1 暂未开放')">登录</button></div>
+      <div class="panel-row"><span class="k">账号与安全</span><span class="v">${dy.loggedIn ? '抖音已登录（可拉取我的点赞/收藏/关注）' : '未登录'}</span><button class="btn sm ghost" id="setLogin">${dy.loggedIn ? '退出登录' : '登录抖音'}</button></div>
     </div>
     <div class="panel"><div class="panel-row"><span class="k">播放内核</span><span class="v">Chromium 原生 video（临时）；libmpv 将在 M0 接入</span></div>
     <div class="panel-row"><span class="k">版本</span><span class="v">0.1.0-dev · schema v1</span></div></div>
@@ -326,6 +406,14 @@ async function renderSettings() {
     <div id="probeList" style="padding:2px 18px 12px"></div></div>
   </div>`;
   $('#themeRow').onclick = toggleTheme;
+  $('#setLogin').onclick = async () => {
+    if (dy.loggedIn) { await window.idy.dyLogout(); toast('已退出抖音账号'); return renderRoute(); }
+    const btn = $('#setLogin');
+    btn.disabled = true; btn.textContent = '等待扫码…';
+    const r = await window.idy.dyLogin();
+    toast(r.loggedIn ? `登录成功：${(r.user && r.user.nickname) || ''}` : (r.cancelled ? '已取消登录' : '未完成登录'));
+    renderRoute();
+  };
   let scale = Number(localStorage.getItem('idy-scale') || 1);
   const apply = () => { $('#scaleVal').textContent = Math.round(scale * 100) + '%'; document.documentElement.style.zoom = scale; localStorage.setItem('idy-scale', scale); };
   apply();
@@ -401,6 +489,7 @@ async function renderRoute() {
     const q = new URLSearchParams(hash.split('?')[1] || '').get('q') || '';
     fn = () => renderSearch(q);
   } else if (route === '#/me') fn = renderMe;
+  else if (route.startsWith('#/dy/')) fn = () => renderDyList(route.split('/')[2]);
   else if (route === '#/fav') fn = renderFavs;
   else if (route === '#/history') fn = renderHistory;
   else if (route === '#/settings') fn = renderSettings;
@@ -474,6 +563,8 @@ function startAlbumAuto() {
   albumTimer = setInterval(() => {
     const imgs = (playerWork && playerWork.images) || [];
     if (playerWork && playerWork.kind === 'album' && imgs.length > 1) {
+      // 一轮看到最后一张 → 记「看完」，这类图集在首页会被降权
+      if (albumIndex >= imgs.length - 1) window.idy.saveWatch(playerWork.id, imgs.length, imgs.length, true);
       albumIndex = (albumIndex + 1) % imgs.length;
       showAlbumImage();
     }
@@ -620,7 +711,13 @@ $('#searchInput').addEventListener('keydown', (e) => {
 });
 $('#searchBox').addEventListener('click', () => $('#searchInput').focus());
 $('#themeBtn').onclick = toggleTheme;
-$('#loginBtn').onclick = () => toast('登录功能已预留，V1 暂未开放');
+$('#loginBtn').onclick = async () => {
+  $('#loginBtn').textContent = '等待扫码…';
+  const r = await window.idy.dyLogin();
+  $('#loginBtn').textContent = r.loggedIn ? '已登录' : '登录';
+  toast(r.loggedIn ? `登录成功：${(r.user && r.user.nickname) || ''}` : (r.cancelled ? '已取消登录' : '未完成登录'));
+  if (location.hash === '#/me' || location.hash === '#/settings') renderRoute();
+};
 $('#winMin').onclick = () => window.idy.winMin();
 $('#winMax').onclick = () => window.idy.winMax();
 $('#winClose').onclick = () => window.idy.winClose();
@@ -795,6 +892,15 @@ document.addEventListener('keydown', (e) => {
 
 window.addEventListener('hashchange', renderRoute);
 window.addEventListener('resize', () => { if (feed) feed.layout(); });
+window.idy.onDyLogin((p) => {
+  if ($('#loginBtn')) $('#loginBtn').textContent = p.loggedIn ? '已登录' : '登录';
+  if (location.hash === '#/me' || location.hash.startsWith('#/dy/') || location.hash === '#/settings') renderRoute();
+});
+// 启动就把顶栏登录按钮刷成真实状态
+window.idy.dyMine().then((m) => {
+  const b = $('#loginBtn');
+  if (b && m && m.loggedIn) b.textContent = (m.user && m.user.nickname) ? m.user.nickname.slice(0, 6) : '已登录';
+}).catch(() => { });
 
 window.idy.onScan((p) => {
   if (p.phase === 'scan') {

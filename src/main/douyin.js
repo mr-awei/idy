@@ -214,14 +214,30 @@ class Douyin {
       .then((r) => (r ? { items: (r.aweme_list || []).map(normalizeAweme), hasMore: !!r.has_more, cursor: r.max_cursor || 0 } : null));
   }
 
-  collections(cursor = 0, count = 20) {
-    return this.enqueue(() => this.api('/aweme/v1/web/aweme/listcollection/', { count, cursor }))
-      .then((r) => (r ? { items: (r.aweme_list || []).map(normalizeAweme), hasMore: !!r.has_more, cursor: r.cursor || 0 } : null));
+  // 收藏列表是 POST（form body），GET 只会返回空
+  async collections(cursor = 0, count = 20) {
+    const me = await this.self().catch(() => null);
+    if (!me) return { items: [], hasMore: false, cursor: 0, needLogin: true };
+    const body = COMMON + '&' + new URLSearchParams({ count, cursor, source: 'channel_pc_web' }).toString();
+    const r = await this.enqueue(() => this.evaluate(`(async () => {
+      const r = await fetch('/aweme/v1/web/aweme/listcollection/', {
+        method: 'POST', credentials: 'include',
+        headers: { 'content-type': 'application/x-www-form-urlencoded', referer: location.href },
+        body: ${JSON.stringify(body)}
+      });
+      const t = await r.text();
+      return t && t[0] === '{' ? JSON.parse(t) : null;
+    })()`)).catch(() => null);
+    return r ? { items: (r.aweme_list || []).map(normalizeAweme), hasMore: !!r.has_more, cursor: r.cursor || 0 } : null;
   }
 
-  following(offset = 0, count = 20) {
-    return this.enqueue(() => this.api('/aweme/v1/web/user/following/list/', { count, offset }))
-      .then((r) => (r ? { items: (r.followings || []).map(normalizeUser), hasMore: !!r.has_more, total: r.total || 0 } : null));
+  async following(offset = 0, count = 20) {
+    const me = await this.self().catch(() => null);
+    if (!me) return { items: [], hasMore: false, total: 0, needLogin: true };
+    const r = await this.enqueue(() => this.api('/aweme/v1/web/user/following/list/', {
+      sec_user_id: me.secUid, user_id: me.uid, count, offset, source: 'channel_pc_web', scene: 1
+    })).catch(() => null);
+    return r ? { items: (r.followings || []).map(normalizeUser), hasMore: !!r.has_more, total: r.total || 0 } : null;
   }
 
   follower(offset = 0, count = 20) {
@@ -229,31 +245,72 @@ class Douyin {
       .then((r) => (r ? { items: (r.followers || []).map(normalizeUser), hasMore: !!r.has_more, total: r.total || 0 } : null));
   }
 
-  // 登录：开一个正常窗口让用户扫码，轮询 sessionid cookie
+  // 登录：先清掉被抓狠了的旧身份（否则抖音不给登录入口），再在原分区里扫码，
+  // 扫码成功后 sessionid 落在同一分区，数据窗口直接就能用
   async login() {
     const { BrowserWindow: BW } = require('electron');
+    if (this.win && !this.win.isDestroyed()) { this.win.destroy(); this.win = null; }
+    this.ready = false;
+    await this.ses.clearStorageData({ storages: ['cookies', 'localstorage', 'indexdb'] }).catch(() => { });
     const win = new BW({
-      width: 520, height: 760, title: '登录抖音',
+      width: 520, height: 800, title: '登录抖音', autoHideMenuBar: true,
       webPreferences: { partition: 'persist:douyin', contextIsolation: true, nodeIntegration: false }
     });
     win.setMenuBarVisibility(false);
-    await win.loadURL('https://www.douyin.com/', { userAgent: UA }).catch(() => { });
-    setTimeout(() => {
-      if (win.isDestroyed()) return;
-      win.webContents.executeJavaScript(`(()=>{const c=[...document.querySelectorAll('button,div,a,span')].filter(e=>e.innerText&&e.innerText.trim()==='登录'&&e.offsetParent);if(c.length){c[0].click();return 1}return 0})()`, true)
-        .then((r) => { if (!r) win.webContents.executeJavaScript(`location.hash=''`, true).catch(() => { }); }).catch(() => { });
-    }, 2500);
+    win.center();
+    win.setAlwaysOnTop(true);   // 扫码窗别被盖住
+    win.once('ready-to-show', () => { win.focus(); win.moveTop(); });
+    let closed = false;
+    win.on('closed', () => { closed = true; });
+    await Promise.race([
+      win.loadURL('https://www.douyin.com/', { userAgent: UA }).catch(() => { }),
+      new Promise((r) => setTimeout(r, 20000))
+    ]);
+    // 点顶部「登录」拉出扫码弹层；找不到就直接带 modal 参数再进一次
+    const clickLogin = () => win.webContents.executeJavaScript(
+      `(()=>{const c=[...document.querySelectorAll('button,a,div,span')].filter(e=>(e.textContent||'').trim()==='登录'&&e.offsetParent);if(c.length){c[c.length-1].click();return 1}return 0})()`, true).catch(() => 0);
+    let ok = 0;
+    for (let i = 0; i < 5 && !closed && !ok; i++) {
+      ok = await clickLogin();
+      if (!ok) await new Promise((r) => setTimeout(r, 1500));
+    }
+    if (!ok && !closed) {
+      await Promise.race([
+        win.loadURL('https://www.douyin.com/?modal_id=login', { userAgent: UA }).catch(() => { }),
+        new Promise((r) => setTimeout(r, 15000))
+      ]);
+      await clickLogin();
+    }
     const t0 = Date.now();
-    return new Promise((resolve) => {
+    const r = await new Promise((resolve) => {
+      const done = (v) => { clearInterval(timer); resolve(v); };
       const timer = setInterval(async () => {
-        const st = await this.loginState();
-        if (st.loggedIn || Date.now() - t0 > 240000 || win.isDestroyed()) {
-          clearInterval(timer);
-          if (!win.isDestroyed()) win.close();
-          resolve({ ...st, waited: Date.now() - t0 });
+        if (closed) return done({ loggedIn: false, cancelled: true });
+        const ck = await this.ses.cookies.get({ domain: '.douyin.com' }).catch(() => []);
+        const authed = ck.some((c) => c.name === 'sessionid' || c.name === 'sessionid_ss' || c.name === 'sid_tt');
+        if (authed) {
+          this.ready = false;
+          return done({ loggedIn: true, cookies: ck.length, waited: Date.now() - t0 });
         }
-      }, 2000);
+        if (Date.now() - t0 > 300000) return done({ loggedIn: false, timeout: true });
+      }, 1500);
     });
+    if (!win.isDestroyed()) win.close();
+    if (r.loggedIn) {
+      await this.ensure().catch(() => { });
+      const user = await this.self().catch(() => null);
+      return { ...r, user };
+    }
+    await this.ensure().catch(() => { });
+    return r;
+  }
+
+  async logout() {
+    await this.ses.clearStorageData({ storages: ['cookies', 'localstorage', 'indexdb'] }).catch(() => { });
+    await session.fromPartition('persist:dylogin').clearStorageData({ storages: ['cookies'] }).catch(() => { });
+    if (this.win && !this.win.isDestroyed()) { this.win.destroy(); this.win = null; this.ready = false; }
+    await this.ensure().catch(() => { });
+    return true;
   }
 
   // 接口自检：逐项跑一遍，返回可用状态

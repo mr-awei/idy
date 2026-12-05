@@ -39,6 +39,7 @@ class Library {
     this.thumbQueue = [];
     this.thumbRunning = 0;
     this.thumbWaiters = new Map();
+    this.feeds = new Map();
     this.initSchema();
   }
 
@@ -128,7 +129,8 @@ class Library {
       ['dy_cover_url', 'TEXT'], ['dy_duration_ms', 'INTEGER DEFAULT 0'], ['dy_synced_at', 'INTEGER'],
       ['cover_from', 'TEXT'], ['dy_checked', 'INTEGER'],
       ['music_path', 'TEXT'], ['music_title', 'TEXT'], ['music_author', 'TEXT'],
-      ['music_duration_ms', 'INTEGER DEFAULT 0'], ['music_at', 'INTEGER'], ['music_state', 'TEXT']
+      ['music_duration_ms', 'INTEGER DEFAULT 0'], ['music_at', 'INTEGER'], ['music_state', 'TEXT'],
+      ['shown_at', 'INTEGER'], ['shown_count', 'INTEGER DEFAULT 0']
     ]);
     // 纯数字文件名标题没有意义，清掉（一次性，代价很小）
     this.db.exec("UPDATE work SET title='' WHERE length(title)>0 AND title NOT GLOB '*[^0-9]*'");
@@ -406,6 +408,47 @@ class Library {
       )
       SELECT * FROM ranked WHERE rn<=4 ORDER BY created_at DESC LIMIT ? OFFSET ?`).all(limit, offset);
     return rows.map(mapWork);
+  }
+
+  // 首页信息流：每次进入重新洗牌。没展示过的优先，24h 内展示过的、看过（尤其看完的）降权
+  startFeed({ mode = 'home', kind = null, limit = 60 } = {}) {
+    const wt = `(CASE WHEN h.finished=1 THEN 0.10
+                      WHEN h.work_id IS NOT NULL AND h.updated_at > ? THEN 0.45
+                      WHEN h.work_id IS NOT NULL THEN 0.9 ELSE 1 END)
+                * (CASE WHEN w.shown_count IS NULL OR w.shown_count=0 THEN 1.0
+                        WHEN w.shown_at > ? THEN 0.35 ELSE 0.8 END)`;
+    const now = Date.now();
+    const args = [now - 72 * 3600 * 1000, now - 24 * 3600 * 1000];
+    let sql;
+    if (mode === 'featured') {
+      sql = `WITH ranked AS (SELECT w.*, ROW_NUMBER() OVER (PARTITION BY w.author_id ORDER BY w.created_at DESC) rn
+        FROM work w WHERE w.status='ok'${kind ? ' AND w.kind=?' : ''})
+        SELECT w.id AS id, ${wt} AS wt FROM ranked w LEFT JOIN watch h ON h.work_id=w.id WHERE w.rn<=4`;
+      if (kind) args.push(kind);
+    } else {
+      sql = `SELECT w.id AS id, ${wt} AS wt FROM work w LEFT JOIN watch h ON h.work_id=w.id
+        WHERE w.status='ok'${kind ? ' AND w.kind=?' : ''}`;
+      if (kind) args.push(kind);
+    }
+    const rows = this.db.prepare(sql).all(...args);
+    const keyed = rows.map((r) => [Math.pow(Math.random(), 1 / Math.max(r.wt, 0.001)), r.id]);
+    keyed.sort((a, b) => b[0] - a[0]);
+    const feedId = 'f' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    this.feeds.set(feedId, { ids: keyed.map((k) => k[1]), at: now });
+    for (const [k, v] of this.feeds) if (this.feeds.size > 6 || now - v.at > 900000) this.feeds.delete(k);
+    return { feedId, total: rows.length, items: this.feedPage(feedId, 0, limit) };
+  }
+
+  feedPage(feedId, offset = 0, limit = 60) {
+    const f = this.feeds.get(feedId);
+    if (!f) return [];
+    const ids = f.ids.slice(offset, offset + limit);
+    if (!ids.length) return [];
+    const rows = this.db.prepare(`SELECT * FROM work WHERE id IN (${ids.map(() => '?').join(',')})`).all(...ids);
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    this.db.prepare(`UPDATE work SET shown_at=?, shown_count=COALESCE(shown_count,0)+1
+      WHERE id IN (${ids.map(() => '?').join(',')})`).run(Date.now(), ...ids);
+    return ids.map((i) => byId.get(i)).filter(Boolean).map(mapWork);
   }
 
   getWork(id) {

@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, ipcMain, protocol, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, protocol, shell, session } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { Readable } = require('node:stream');
@@ -155,6 +155,14 @@ app.whenReady().then(async () => {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   lib = new Library(DATA_DIR);
 
+  // 抖音图片（头像/封面）在自家页面之外会被防盗链挡掉，补个 Referer 就能直连显示
+  session.defaultSession.webRequest.onBeforeSendHeaders((details, cb) => {
+    if (/douyinpic\.com|douyin\.com/.test(details.url)) {
+      details.requestHeaders.Referer = 'https://www.douyin.com/';
+    }
+    cb({ requestHeaders: details.requestHeaders });
+  });
+
   protocol.handle('idy', async (request) => {
     try {
       const u = new URL(request.url);
@@ -200,6 +208,8 @@ app.whenReady().then(async () => {
   ipcMain.handle('authors:get', (_e, id) => lib.getAuthor(id));
   ipcMain.handle('works:get', (_e, id) => lib.getWork(id));
   ipcMain.handle('works:search', (_e, text, opt) => lib.search(text, opt || {}));
+  ipcMain.handle('feed:start', (_e, opt) => lib.startFeed(opt || {}));
+  ipcMain.handle('feed:page', (_e, feedId, offset, limit) => lib.feedPage(feedId, offset, limit));
   ipcMain.handle('comment:add', (_e, id, text) => lib.addComment(id, text));
   ipcMain.handle('comment:list', (_e, id) => lib.listComments(id));
   ipcMain.handle('fav:toggle', (_e, id) => ({ liked: lib.toggleFav(id) }));
@@ -218,7 +228,24 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle('dy:sync', (e) => { syncAll(e.sender); return true; });
   ipcMain.handle('dy:syncAuthor', async (_e, id) => lib.syncAuthor(id, dy, 2));
-  ipcMain.handle('dy:login', async () => dy.login().catch((e) => ({ loggedIn: false, error: e.message })));
+  ipcMain.handle('dy:login', async (e) => {
+    const r = await dy.login().catch((err) => ({ loggedIn: false, error: err.message }));
+    if (r && r.loggedIn) {
+      const user = r.user || await dy.self().catch(() => null);
+      lib.meta('dy_login_at', String(Date.now()));
+      for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.webContents.send('dy:login:done', { loggedIn: true, user });
+      return { ...r, user };
+    }
+    return r;
+  });
+  ipcMain.handle('dy:logout', async () => {
+    await dy.logout().catch(() => { });
+    lib.meta('dy_login_at', '0');
+    return { loggedIn: false };
+  });
+  ipcMain.handle('dy:liked', async (_e, cursor = 0, count = 20) => dy.liked(cursor, count).catch(() => null));
+  ipcMain.handle('dy:collections', async (_e, cursor = 0, count = 20) => dy.collections(cursor, count).catch(() => null));
+  ipcMain.handle('dy:following', async (_e, offset = 0, count = 20) => dy.following(offset, count).catch(() => null));
   ipcMain.handle('dy:probe', async () => dy.probe());
   ipcMain.handle('dy:mine', async () => {
     const st = await dy.loginState().catch(() => ({ loggedIn: false }));
