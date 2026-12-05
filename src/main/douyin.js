@@ -60,7 +60,19 @@ class Douyin {
     return p;
   }
 
-  async api(pathName, params = {}, retried = false) {
+  // 空 body 既可能是私密/已删作品，也可能是反爬把整页 fetch 拦了。
+  // 连挂若干次后拿热搜接口做探针，探针也空才重建页面刷新 uifid。
+  async alive() {
+    try {
+      return await this.evaluate(`(async () => {
+        const r = await fetch('/aweme/v1/web/hot/search/list/?${COMMON}', { credentials: 'include', headers: { referer: location.href } });
+        const t = await r.text();
+        return !!(t && t[0] === '{' && t.length > 20);
+      })()`);
+    } catch { return false; }
+  }
+
+  async api(pathName, params = {}) {
     const qs = COMMON + '&' + new URLSearchParams(params).toString();
     try {
       const out = await this.evaluate(`(async () => {
@@ -68,21 +80,23 @@ class Douyin {
           credentials: 'include', headers: { referer: location.href }
         });
         const text = await r.text();
-        if (!text || text[0] !== '{') return { _bad: r.status, _head: text.slice(0, 120) };
+        if (!text || text[0] !== '{') return { _bad: r.status || 0, _head: text.slice(0, 120) };
         return JSON.parse(text);
       })()`);
-      if (out && out._bad && !retried) {
-        this.ready = false;
-        await this.ensure();
-        return this.api(pathName, params, true);
+      if (out && out._bad && !out.aweme_detail) {
+        this.badStreak = (this.badStreak || 0) + 1;
+        if (this.badStreak >= 5 || out._bad === 403 || out._bad === 429) {
+          this.badStreak = 0;
+          const alive = await this.alive();
+          if (!alive) { this.ready = false; await this.ensure(); }
+        }
+        return out;
       }
+      this.badStreak = 0;
       return out;
     } catch (e) {
-      if (!retried) {
-        this.ready = false;
-        await this.ensure();
-        return this.api(pathName, params, true);
-      }
+      this.ready = false;
+      await this.ensure();
       throw e;
     }
   }
@@ -91,6 +105,26 @@ class Douyin {
     return this.enqueue(() => this.api('/aweme/v1/web/aweme/detail/', { aweme_id: awemeId })).then((r) => {
       const d = r && r.aweme_detail;
       return d ? normalizeAweme(d) : null;
+    });
+  }
+
+  // aweme/detail 现在被签名校验拦成空 body；但带 cookie 抓图文页 HTML，
+  // SSR 里直接有背景音乐的 mp3 路径。返回 { mu } 或 { gone:true }
+  noteMusic(awemeId) {
+    return this.enqueue(async () => {
+      await this.ensure();
+      return this.evaluate(`(async () => {
+        try {
+          const r = await fetch('https://www.douyin.com/note/${awemeId}', { credentials: 'include', headers: { accept: 'text/html' } });
+          const t = await r.text();
+          const name = (t.match(/\\\\"musicName\\\\":\\\\"(.*?)\\\\"/) || [])[1] || '';
+          const ve = t.match(/https:\\/\\/[^\\s"\\\\]*obj\\/tos-cn-ve-2774\\/[0-9A-Za-z_-]+/);
+          if (ve) return { mu: ve[0], title: name };
+          const im = t.match(/obj\\/ies-music\\/(\\d+)\\.mp3/);
+          if (im) return { mu: 'https://sf6-cdn-tos.douyinstatic.com/obj/ies-music/' + im[1] + '.mp3', title: name };
+          return { gone: /不存在|已删除|无法查看/.test(t) };
+        } catch (e) { return { err: String(e) }; }
+      })()`).catch(() => null);
     });
   }
 
@@ -216,11 +250,25 @@ class Douyin {
       postsItems = (a && a.items) || [];
       push('post', '作品列表 aweme/post', !!a, a ? `${postsItems.length} 条` : '无数据');
     } catch (e) { push('post', '作品列表 aweme/post', false, e.message); }
+    try {
+      const seen = new Set();
+      let cur = 0, pages = 0;
+      for (; pages < 6; pages++) {
+        const p = await this.posts(SEC, cur, 20);
+        if (!p) break;
+        p.items.forEach((i) => seen.add(i.awemeId));
+        if (!p.hasMore) break;
+        cur = p.cursor;
+      }
+      push('pages', '翻页 posts/pages', true, `${pages + 1} 页 / ${seen.size} 条去重`);
+    } catch (e) { push('pages', '翻页 posts/pages', false, e.message); }
     const aw = (postsItems[0] && postsItems[0].awemeId) || '7714705632749735177';
     try {
       const d = await this.detail(aw);
       push('detail', '作品详情 aweme/detail', true, d ? '有数据' : '该作品私密/已删（接口本身可用）');
     } catch (e) { push('detail', '作品详情 aweme/detail', false, e.message); }
+    push('pmusic', '列表音乐 post.music', postsItems.filter((i) => i.musicUrl).length + '/' + postsItems.length,
+      (postsItems.find((i) => i.musicUrl) || {}).musicTitle || '');
     try {
       const c = await this.commentList(aw);
       push('comment', '评论列表 comment/list', !!c, c ? `${c.total || c.items.length} 条` : '无数据');
@@ -265,6 +313,8 @@ class Douyin {
 function normalizeAweme(a) {
   const st = a.statistics || {};
   const video = a.video || {};
+  const mu = a.music || {};
+  const musicUrl = (mu.play_url && mu.play_url.url_list && mu.play_url.url_list[0]) || '';
   const cover = (video.cover && video.cover.url_list) || (a.cover && a.cover.url_list) || [];
   const dyn = (video.dynamic_cover && video.dynamic_cover.url_list) || [];
   return {
@@ -283,7 +333,12 @@ function normalizeAweme(a) {
     nickname: (a.author && a.author.nickname) || '',
     avatar: (a.author && a.author.avatar_larger && a.author.avatar_larger.url_list && a.author.avatar_larger.url_list[0]) || '',
     mixId: (a.mix_info && a.mix_info.mix_id) || '',
-    mixTitle: (a.mix_info && a.mix_info.mix_name) || ''
+    mixTitle: (a.mix_info && a.mix_info.mix_name) || '',
+    musicUrl,
+    musicTitle: mu.title || '',
+    musicAuthor: mu.author || '',
+    musicDurationMs: mu.duration || 0,
+    imageCount: (a.images && a.images.length) || 0
   };
 }
 

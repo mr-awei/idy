@@ -317,6 +317,7 @@ async function renderSettings() {
       <div class="panel-row"><span class="k">数据库</span><span class="v">${esc(s.dbPath || '')}</span></div>
       <div class="panel-row"><span class="k">索引</span><span class="v">${s.authors} 作者 / ${fmtCount(s.works)} 视频 / ${fmtCount(s.albums)} 图集 / ${s.mixes} 合集</span><button class="btn sm" id="rebuildBtn">重建索引</button></div>
       <div class="panel-row"><span class="k">作者资料采集</span><span class="v" id="setDyVal">${dy.syncedAt ? '上次采集 ' + new Date(dy.syncedAt).toLocaleString() : '尚未采集'} · 头像/简介/抖音号按需补齐，作者姓名保持本地名不变</span><button class="btn sm" id="dySyncAll">采集/更新</button></div>
+      <div class="panel-row"><span class="k">图集背景音乐</span><span class="v" id="musicVal">--</span><button class="btn sm" id="musicBtn">采集音乐</button></div>
       <div class="panel-row"><span class="k">账号与安全</span><span class="v">${dy.loggedIn ? '抖音已登录' : '未登录（登录入口已预留）'}</span><button class="btn sm ghost" onclick="toast('登录入口已预留，V1 暂未开放')">登录</button></div>
     </div>
     <div class="panel"><div class="panel-row"><span class="k">播放内核</span><span class="v">Chromium 原生 video（临时）；libmpv 将在 M0 接入</span></div>
@@ -349,6 +350,22 @@ async function renderSettings() {
     $('#dySyncAll').textContent = '同步中…';
     await window.idy.dySync();
     toast('已开始同步抖音数据，可在后台运行');
+  };
+  const showMusicStats = async () => {
+    const st = await window.idy.musicStats().catch(() => null);
+    if (!st) return;
+    $('#musicVal').textContent = `${st.ok} / ${st.withId} 个图集已有音乐（共 ${st.album} 个图集，${st.album - st.withId} 个无抖音 ID）`;
+  };
+  showMusicStats();
+  $('#musicBtn').onclick = async () => {
+    const btn = $('#musicBtn');
+    btn.disabled = true; btn.textContent = '采集中…';
+    $('#musicVal').textContent = '正在逐个拉取图集原声…';
+    const onProg = (p) => { $('#musicVal').textContent = `已处理 ${p.done}/${p.total} · 成功 ${p.ok} · 跳过 ${p.fail}`; };
+    window.idy.onMusicProgress(onProg);
+    await window.idy.musicCollect().catch(() => null);
+    btn.disabled = false; btn.textContent = '重新采集';
+    await showMusicStats();
   };
   $('#rebuildBtn').onclick = async () => {    if (!confirm('重建索引会重新扫描素材目录，期间可继续浏览。继续？')) return;
     await window.idy.scan();
@@ -410,6 +427,8 @@ function setVolume(v) {
   localStorage.setItem(VOL_KEY, String(n));
   const vid = $('#vid');
   if (vid) vid.volume = n;
+  const bgm = $('#bgm');
+  if (bgm) bgm.volume = n;
   const slider = $('#vol');
   if (slider) slider.value = n;
   const mb = $('#muteBtn');
@@ -444,6 +463,39 @@ function bumpStage(dir) {
   setTimeout(() => st.classList.remove('sw-up', 'sw-down'), 280);
 }
 
+/* 图集背景音乐 */
+let bgmOn = true;
+function stopBgm() {
+  const a = $('#bgm');
+  if (!a) return;
+  a.pause();
+  a.removeAttribute('src');
+  a.load();
+  $('#bgmBtn').classList.add('hidden');
+}
+async function playAlbumBgm(w) {
+  const a = $('#bgm');
+  if (!w.douyinId) return;
+  const m = await window.idy.albumMusic(w.id).catch(() => null);
+  if (!m || !playerWork || playerWork.id !== w.id) return;
+  a.src = m.url;
+  a.volume = savedVolume();
+  a.muted = !bgmOn;
+  const btn = $('#bgmBtn');
+  btn.classList.remove('hidden');
+  btn.classList.toggle('on', bgmOn);
+  btn.title = [m.title || '原声', m.author].filter(Boolean).join(' · ');
+  $('#bgmName').textContent = m.title ? (m.title.length > 10 ? m.title.slice(0, 10) + '…' : m.title) : '原声';
+  a.play().catch(() => { });
+}
+$('#bgmBtn').onclick = () => {
+  bgmOn = !bgmOn;
+  const a = $('#bgm');
+  a.muted = !bgmOn;
+  $('#bgmBtn').classList.toggle('on', bgmOn);
+  if (bgmOn) a.play().catch(() => { });
+};
+
 function openPlayer(w, keepPos = false, refetched = false) {
   if (w.kind === 'album' && !(w.images || []).length && !refetched) {
     return window.idy.work(w.id).then((full) => {
@@ -452,6 +504,7 @@ function openPlayer(w, keepPos = false, refetched = false) {
     });
   }
   if (playerWork && playerWork.id !== w.id) saveProgress(true);
+  stopBgm();
   playerWork = w;
   if (!keepPos) playerQueue = playerQueue.length ? playerQueue : [w];
   $('#player').classList.remove('hidden');
@@ -468,7 +521,7 @@ function openPlayer(w, keepPos = false, refetched = false) {
   $('#drawer').classList.remove('half');
   $('#albumImg').classList.add('hidden');
   $('#vid').classList.remove('hidden');
-  $('#prevBtn').classList.toggle('hidden', w.kind !== 'album');
+  $('#miniBtn').classList.toggle('hidden', w.kind === 'album');
   $('#nextBtn').classList.toggle('hidden', w.kind !== 'album');
   $('.p-controls').style.display = w.kind === 'album' ? 'none' : 'flex';
   $('#pTitle').textContent = w.desc || w.title || '';
@@ -481,6 +534,7 @@ function openPlayer(w, keepPos = false, refetched = false) {
     $('#vid').load();
     $('#albumImg').classList.remove('hidden');
     showAlbumImage();
+    playAlbumBgm(w);
   } else {
     $('#vid').src = w.media;
     $('#vid').currentTime = 0;
@@ -512,6 +566,7 @@ function showAlbumImage() {
 }
 
 function closePlayer() {
+  stopBgm();
   const v = $('#vid');
   v.pause();
   if (playerWork && playerWork.kind === 'video') saveProgress(true);
@@ -637,12 +692,7 @@ $('#player').addEventListener('wheel', (e) => {
   const dir = wheelAcc > 0 ? 1 : -1;
   wheelAcc = 0;
   wheelLock = now + 480;
-  if (playerWork.kind === 'album') {
-    const n = (playerWork.images || []).length;
-    if (!n) return;
-    albumIndex = (albumIndex + dir + n) % n;
-    showAlbumImage();
-  } else switchWork(dir);
+  switchWork(dir);
 }, { passive: false });
 setVolume(savedVolume());
 // 兜底：万一 click 被别的层吞掉，按下就退出
@@ -713,8 +763,14 @@ document.addEventListener('keydown', (e) => {
   if (!playerWork) return;
   if (e.key === 'Escape') closePlayer();
   if (e.key === ' ') { e.preventDefault(); $('#playBtn').click(); }
-  if (e.key === 'ArrowLeft') $('#vid').currentTime -= 5;
-  if (e.key === 'ArrowRight') $('#vid').currentTime += 5;
+  if (e.key === 'ArrowLeft') {
+    if (playerWork.kind === 'album') $('#prevBtn').click();
+    else $('#vid').currentTime -= 5;
+  }
+  if (e.key === 'ArrowRight') {
+    if (playerWork.kind === 'album') $('#nextBtn').click();
+    else $('#vid').currentTime += 5;
+  }
   if (e.key === 'ArrowUp') setVolume(savedVolume() + 0.05);
   if (e.key === 'ArrowDown') setVolume(savedVolume() - 0.05);
   if (e.key === 'PageDown') switchWork(1);

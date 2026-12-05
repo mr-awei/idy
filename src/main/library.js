@@ -13,6 +13,11 @@ function electronNet() { try { return require('electron').net; } catch { return 
 const VIDEO_EXT = new Set(['.mp4', '.mkv', '.mov', '.avi', '.webm', '.flv', '.ts', '.m2ts', '.m4v']);
 const IMAGE_EXT = new Set(['.jpg', '.jpeg', '.png', '.webp', '.avif', '.heic']);
 const SOURCE_ROOT = 'F:\\抖音工具x64\\作品\\作者作品';
+function isInside(root, file) {
+  const r = path.resolve(root).toLowerCase();
+  const f = path.resolve(file).toLowerCase();
+  return f.startsWith(r + path.sep) || f === r;
+}
 
 function idOf(text) {
   return crypto.createHash('sha1').update(text).digest('hex').slice(0, 16);
@@ -121,7 +126,9 @@ class Library {
       ['dy_desc', 'TEXT'], ['dy_likes', 'INTEGER DEFAULT 0'], ['dy_comments', 'INTEGER DEFAULT 0'],
       ['dy_collects', 'INTEGER DEFAULT 0'], ['dy_shares', 'INTEGER DEFAULT 0'], ['dy_plays', 'INTEGER DEFAULT 0'],
       ['dy_cover_url', 'TEXT'], ['dy_duration_ms', 'INTEGER DEFAULT 0'], ['dy_synced_at', 'INTEGER'],
-      ['cover_from', 'TEXT'], ['dy_checked', 'INTEGER']
+      ['cover_from', 'TEXT'], ['dy_checked', 'INTEGER'],
+      ['music_path', 'TEXT'], ['music_title', 'TEXT'], ['music_author', 'TEXT'],
+      ['music_duration_ms', 'INTEGER DEFAULT 0'], ['music_at', 'INTEGER'], ['music_state', 'TEXT']
     ]);
     // 纯数字文件名标题没有意义，清掉（一次性，代价很小）
     this.db.exec("UPDATE work SET title='' WHERE length(title)>0 AND title NOT GLOB '*[^0-9]*'");
@@ -576,6 +583,75 @@ class Library {
       fs.writeFileSync(out, buf);
       return true;
     } catch { return false; }
+  }
+
+  musicFile(row) {
+    const dir = path.dirname(row.abs_path);
+    return path.join(dir, 'bgm_' + (row.douyin_id || row.id) + '.mp3');
+  }
+
+  // 图集背景音乐：从图文页 SSR 里取 mp3，存到图集目录里，之后离线也能响
+  async albumMusic(workId) {
+    const row = this.db.prepare('SELECT id,kind,abs_path,douyin_id,music_path,music_title,music_author,music_duration_ms FROM work WHERE id=?').get(workId);
+    if (!row || row.kind !== 'album') return null;
+    if (row.music_path && fs.existsSync(row.music_path)) {
+      return { file: row.music_path, title: row.music_title || '', author: row.music_author || '', durationMs: row.music_duration_ms || 0 };
+    }
+    if (!row.douyin_id) return null;
+    const res = await require('./douyin').default.noteMusic(row.douyin_id).catch(() => null);
+    if (!res || !res.mu) {
+      this.markMusic(row.id, res && res.gone ? 'gone' : 'fail');
+      return null;
+    }
+    const out = this.musicFile(row);
+    if (!isInside(SOURCE_ROOT, out) || !await this.download(res.mu, out)) return null;
+    this.db.prepare(`UPDATE work SET music_path=?, music_title=?, music_author=?, music_duration_ms=?,
+      music_at=?, music_state='ok' WHERE id=?`)
+      .run(out, res.title || '', '', 0, Date.now(), row.id);
+    return { file: out, title: res.title || '', author: '', durationMs: 0 };
+  }
+
+  copyMusicInto(row, srcFile, info) {
+    const out = this.musicFile(row);
+    if (!isInside(SOURCE_ROOT, out)) return null;
+    try {
+      if (!fs.existsSync(out)) fs.copyFileSync(srcFile, out);
+    } catch { return null; }
+    this.db.prepare(`UPDATE work SET music_path=?, music_title=?, music_author=?, music_duration_ms=?,
+      music_at=?, music_state='ok' WHERE id=?`)
+      .run(out, info.title || '', info.author || '', info.durationMs || 0, Date.now(), row.id);
+    return out;
+  }
+
+  markMusic(rowId, state) {
+    this.db.prepare('UPDATE work SET music_state=?, music_at=? WHERE id=?').run(state, Date.now(), rowId);
+  }
+
+  // 图文背景音乐：aweme/detail 被签名校验拦了，改走图文页 HTML 里的 SSR 音乐路径，
+  // 单条约 0.8s，先把已有音乐状态为空的图集补齐
+  async collectAlbumMusic(onProgress) {
+    const dy = require('./douyin').default;
+    const rows = this.db.prepare(`SELECT id, abs_path, douyin_id FROM work
+      WHERE kind='album' AND length(douyin_id)>0 AND music_state IS NULL`).all();
+    const total = rows.length;
+    let done = 0, ok = 0, fail = 0;
+    for (const r of rows) {
+      done++;
+      const res = await dy.noteMusic(r.douyin_id).catch(() => null);
+      if (!res || !res.mu) {
+        this.markMusic(r.id, res && res.gone ? 'gone' : 'fail');
+        fail++;
+      } else {
+        const out = this.musicFile(r);
+        if (isInside(SOURCE_ROOT, out) && await this.download(res.mu, out)) {
+          this.db.prepare(`UPDATE work SET music_path=?, music_title=?, music_duration_ms=?, music_at=?,
+            music_state='ok' WHERE id=?`).run(out, res.title || '', 0, Date.now(), r.id);
+          ok++;
+        } else fail++;
+      }
+      if (onProgress && (done % 20 === 0 || done === total)) onProgress({ done, total, ok, fail });
+    }
+    return { total, ok, fail };
   }
 
   async ensureAvatar(authorId) {

@@ -14,6 +14,7 @@ let win = null;
 let miniWin = null;
 let lib = null;
 let scanning = false;
+let musicCollecting = false;
 let syncing = false;
 
 protocol.registerSchemesAsPrivileged([
@@ -175,6 +176,12 @@ app.whenReady().then(async () => {
         if (!isInside(SOURCE_ROOT, row.abs_path)) return new Response('forbidden', { status: 403 });
         return serveFile(row.abs_path, request.headers.get('range'));
       }
+      if (u.host === 'music') {
+        const row = lib.db.prepare('SELECT music_path FROM work WHERE id=?').get(id);
+        if (!row || !row.music_path || !fs.existsSync(row.music_path)) return new Response('not found', { status: 404 });
+        if (!isInside(SOURCE_ROOT, row.music_path)) return new Response('forbidden', { status: 403 });
+        return serveFile(row.music_path, request.headers.get('range'));
+      }
       if (u.host === 'avatar') {
         const file = await lib.ensureAvatar(id);
         if (!file || !fs.existsSync(file)) return new Response('not found', { status: 404 });
@@ -235,6 +242,27 @@ app.whenReady().then(async () => {
     const d = await lib.fetchDetail(row.douyin_id).catch(() => null);
     if (!d) return null;
     return { likes: d.likes, desc: d.desc, title: d.desc };
+  });
+  ipcMain.handle('music:get', async (_e, id) => {
+    const m = await lib.albumMusic(id).catch(() => null);
+    if (!m) return null;
+    return { url: 'idy://music/' + encodeURIComponent(id), title: m.title, author: m.author };
+  });
+  ipcMain.handle('music:stats', () => ({
+    album: lib.db.prepare("SELECT count(*) n FROM work WHERE kind='album'").get().n,
+    withId: lib.db.prepare("SELECT count(*) n FROM work WHERE kind='album' AND length(douyin_id)>0").get().n,
+    ok: lib.db.prepare('SELECT count(*) n FROM work WHERE music_path IS NOT NULL').get().n
+  }));
+  ipcMain.handle('music:collect', async (e) => {
+    if (musicCollecting) return { running: true };
+    musicCollecting = true;
+    const sender = e.sender;
+    try {
+      const r = await lib.collectAlbumMusic((p) => {
+        try { if (!sender.isDestroyed()) sender.send('music:progress', p); } catch { }
+      });
+      return r;
+    } finally { musicCollecting = false; }
   });
   ipcMain.handle('mini:open', (_e, id) => { createMini(id); return true; });
   ipcMain.on('mini:close', () => { if (miniWin) miniWin.close(); });
