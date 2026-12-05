@@ -21,6 +21,12 @@ protocol.registerSchemesAsPrivileged([
   { scheme: 'idy', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, bypassCSP: true } }
 ]);
 
+// 主进程异常只写日志，不弹 Electron 默认的「A JavaScript error occurred」窗口
+process.on('uncaughtException', (e) => {
+  try { fs.appendFileSync(path.join(DATA_DIR, 'error.log'), `${new Date().toISOString()} ${e && e.stack || e}\n`); } catch (_) { }
+});
+process.on('unhandledRejection', () => { });
+
 function createMini(workId) {
   if (miniWin) { miniWin.focus(); return; }
   miniWin = new BrowserWindow({
@@ -147,13 +153,24 @@ app.on('web-contents-created', (_e, wc) => {
     return true;
   };
   wc.on('will-navigate', (e, url) => { if (deny(url, 'will-navigate')) e.preventDefault(); });
+  wc.on('will-redirect', (e, url) => { if (deny(url, 'will-redirect')) e.preventDefault(); });
   wc.on('will-frame-navigate', (e) => { if (deny(e.url, 'will-frame-navigate')) e.preventDefault(); });
+  // 抖音页面会主动跳自家 App 的自定义协议（bytedance:// / snssdk:// …），
+  // 只要有一条漏网，Windows 就会弹「获取打开此链接的应用」。这里兜底全拦。
   wc.setWindowOpenHandler(({ url }) => (deny(url, 'window-open') ? { action: 'deny' } : { action: 'allow' }));
 });
 
 app.whenReady().then(async () => {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   lib = new Library(DATA_DIR);
+
+  // 把抖音/AI 客户端爱用的自定义协议直接接管成空响应：
+  // 不接管的话，任何一次漏网的跳转都会交给 Windows，弹出「获取打开此链接的应用」
+  for (const s of [session.defaultSession, session.fromPartition('persist:douyin')]) {
+    for (const sch of ['bytedance', 'snssdk', 'snssdk1128', 'douyin', 'aweme', 'musically', 'bitbrowser', 'wscript']) {
+      try { s.protocol.handle(sch, () => new Response('', { status: 204 })); } catch (e) { }
+    }
+  }
 
   // 抖音图片（头像/封面）在自家页面之外会被防盗链挡掉，补个 Referer 就能直连显示
   session.defaultSession.webRequest.onBeforeSendHeaders((details, cb) => {

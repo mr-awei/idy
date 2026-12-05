@@ -245,12 +245,13 @@ class Douyin {
       .then((r) => (r ? { items: (r.followers || []).map(normalizeUser), hasMore: !!r.has_more, total: r.total || 0 } : null));
   }
 
-  // 登录：先清掉被抓狠了的旧身份（否则抖音不给登录入口），再在原分区里扫码，
-  // 扫码成功后 sessionid 落在同一分区，数据窗口直接就能用
+  // 登录：抖音对被抓狠的身份不给登录入口，所以先清身份再在同一分区扫码；
+  // 清之前把旧 cookie 存一份，扫码取消/超时就还回去，别把已登录的人踢下线
   async login() {
     const { BrowserWindow: BW } = require('electron');
     if (this.win && !this.win.isDestroyed()) { this.win.destroy(); this.win = null; }
     this.ready = false;
+    const snap = await this.ses.cookies.get({ domain: '.douyin.com' }).catch(() => []);
     await this.ses.clearStorageData({ storages: ['cookies', 'localstorage', 'indexdb'] }).catch(() => { });
     const win = new BW({
       width: 520, height: 800, title: '登录抖音', autoHideMenuBar: true,
@@ -301,8 +302,21 @@ class Douyin {
       const user = await this.self().catch(() => null);
       return { ...r, user };
     }
+    // 取消了就恢复原身份（含 sessionid），避免误伤已登录用户
+    if (snap.length) await this.restoreCookies(snap).catch(() => { });
     await this.ensure().catch(() => { });
     return r;
+  }
+
+  async restoreCookies(list) {
+    for (const c of list) {
+      const host = String(c.domain || 'www.douyin.com').replace(/^\./, '');
+      await this.ses.cookies.set({
+        url: 'https://' + host + (c.path || '/'), name: c.name, value: c.value,
+        domain: c.domain, path: c.path || '/', secure: !!c.secure, httpOnly: !!c.httpOnly,
+        sameSite: c.sameSite || 'unspecified', expirationDate: c.expirationDate || undefined
+      }).catch(() => { });
+    }
   }
 
   async logout() {

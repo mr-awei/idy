@@ -164,19 +164,24 @@ function feedPage(mode) {
   const title = mode === 'featured' ? '精选' : '推荐';
   const sub = mode === 'featured' ? '每位作者取最新 4 条，每次进入重新洗牌' : '每次进入重新洗牌 · 没看过的优先 · 看完的降权';
   return `<div class="feed-head"><div class="feed-title"><h2>${title}</h2><div class="desc">${sub}</div>
-    <div class="right-tools"><span class="muted" id="feedCount"></span></div></div>
+    <div class="right-tools"><span class="muted" id="feedCount"></span><button class="btn sm" id="feedRefresh" title="换一批">↻ 刷新</button></div></div>
     <div class="chips"><div class="chip active" data-kind="">全部</div><div class="chip" data-kind="video">视频</div><div class="chip" data-kind="album">图集</div></div></div>
     <div class="vwrap"><div class="vspace" id="vspace"><div class="vgrid" id="vgrid"></div></div></div>`;
 }
 
 function startFeed(mode) {
-  const kind = $('.chip.active')?.dataset.kind || '';
-  feed = new VirtualFeed($('#page'), { mode, sort: 'new', kind: kind || null });
+  const build = () => {
+    const kind = $('.chip.active')?.dataset.kind || '';
+    if (feed) feed.destroy();
+    $('#page').scrollTop = 0;
+    feed = new VirtualFeed($('#page'), { mode, sort: 'new', kind: kind || null });
+  };
   $$('.chip').forEach((c) => c.onclick = () => {
     $$('.chip').forEach((x) => x.classList.toggle('active', x === c));
-    if (feed) feed.destroy();
-    feed = new VirtualFeed($('#page'), { mode, sort: 'new', kind: c.dataset.kind || null });
+    build();
   });
+  const rf = $('#feedRefresh');
+  if (rf) rf.onclick = () => build();
   const c = $('#feedCount');
   if (c) c.textContent = `${fmtCount(STATE.stats.works || 0)} 条本地作品`;
 }
@@ -555,11 +560,20 @@ function bumpStage(dir) {
 /* 图集背景音乐 */
 let bgmOn = true;
 let albumTimer = 0;
+let albumPaused = false;
 function stopAlbumAuto() {
   if (albumTimer) { clearInterval(albumTimer); albumTimer = 0; }
 }
+function setAlbumPaused(v) {
+  albumPaused = v;
+  const b = $('#albumPause');
+  if (!b) return;
+  b.querySelector('.ra-ico').textContent = v ? '▶' : '⏸';
+  $('#albumPauseTxt').textContent = v ? '继续' : '暂停';
+}
 function startAlbumAuto() {
   stopAlbumAuto();
+  if (albumPaused) return;
   albumTimer = setInterval(() => {
     const imgs = (playerWork && playerWork.images) || [];
     if (playerWork && playerWork.kind === 'album' && imgs.length > 1) {
@@ -594,6 +608,18 @@ async function playAlbumBgm(w) {
   $('#bgmName').textContent = m.title ? (m.title.length > 10 ? m.title.slice(0, 10) + '…' : m.title) : '原声';
   a.play().catch(() => { });
 }
+$('#albumPause').onclick = () => {
+  const a = $('#bgm');
+  if (albumPaused) {
+    setAlbumPaused(false);
+    startAlbumAuto();
+    if (bgmOn && a && a.src) a.play().catch(() => { });
+  } else {
+    setAlbumPaused(true);
+    stopAlbumAuto();
+    if (a) a.pause();
+  }
+};
 $('#bgmBtn').onclick = () => {
   bgmOn = !bgmOn;
   const a = $('#bgm');
@@ -635,6 +661,8 @@ function openPlayer(w, keepPos = false, refetched = false) {
 
   if (w.kind === 'album') {
     albumIndex = 0;
+    setAlbumPaused(false);
+    $('#albumPause').classList.remove('hidden');
     $('#vid').pause();
     $('#vid').removeAttribute('src');
     $('#vid').load();
@@ -643,6 +671,8 @@ function openPlayer(w, keepPos = false, refetched = false) {
     playAlbumBgm(w);
     startAlbumAuto();
   } else {
+    $('#albumPause').classList.add('hidden');
+    setAlbumPaused(false);
     $('#vid').src = w.media;
     $('#vid').currentTime = 0;
     setVolume(savedVolume());
