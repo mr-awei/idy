@@ -126,6 +126,48 @@ async function renderCollect() {
     paintAuthors();
   };
 
+  // 路径/空间小工具（作者页脚、右键菜单用）
+  const joinRoot = (rel) => {
+    const root = String(STATE.sourceRoot || '').replace(/[\\/]+$/, '');
+    const r = String(rel || '').replace(/\//g, '\\').replace(/^\\+/, '');
+    return root && r ? root + '\\' + r : (root || '');
+  };
+  const fmtGB = (n) => (n / 1073741824).toFixed(1) + ' GB';
+
+  // 作者行右键菜单：目录 / 主页 / 采集 / 状态 / 复制
+  $('#caList').addEventListener('contextmenu', (e) => {
+    const row = e.target.closest('.cl-row');
+    if (!row) return;
+    e.preventDefault(); e.stopPropagation();
+    const a = caItems.find((x) => x.id === row.dataset.id);
+    if (!a) return;
+    const usable = !!(a.secUid && a.dirRel);
+    const selIds = caItems.filter((x) => x.secUid && x.dirRel && picked.has(x.id)).map((x) => x.id);
+    const items = [];
+    if (a.dirRel) {
+      const dir = joinRoot(a.dirRel);
+      items.push({ label: '打开保存目录', run: async () => { const ok = await window.idy.reveal(dir); if (!ok) toast('目录不存在：' + dir); } });
+      items.push({ label: '查看保存目录剩余空间', run: async () => {
+        const r = await window.idy.dirSpace(dir).catch(() => null);
+        if (!r) return toast('拿不到目录空间信息');
+        toast(`可用 ${fmtGB(r.free)} / 共 ${fmtGB(r.total)} · ${r.dir}`);
+      } });
+      items.push({ sep: true });
+    }
+    items.push({ label: '打开作者主页', run: () => { location.hash = '#/author/' + encodeURIComponent(a.id); } });
+    if (a.secUid) items.push({ label: '打开抖音主页', run: () => window.idy.openExternal('https://www.douyin.com/user/' + a.secUid) });
+    items.push({ sep: true });
+    if (usable && !caRunning) {
+      items.push({ label: '采集该作者', run: () => startCollect({ onlyPending: false, authorIds: [a.id] }, () => `已开始采集「${a.name}」`) });
+      if (picked.has(a.id) && selIds.length > 1) items.push({ label: `采集选中作者（${selIds.length} 位）`, run: () => startCollect({ onlyPending: false, authorIds: selIds }, (r) => `已开始采集 ${r.started} 位作者`) });
+    }
+    items.push({ label: '重置该作者采集状态', run: async () => { await window.idy.collectStateReset(a.id).catch(() => { }); await refreshAuthors(); toast('已重置「' + a.name + '」的采集状态'); } });
+    items.push({ sep: true });
+    items.push({ label: '复制作者名称', run: () => navigator.clipboard.writeText(a.name || '').then(() => toast('已复制')) });
+    if (a.secUid) items.push({ label: '复制 SEC_UID', run: () => navigator.clipboard.writeText(a.secUid).then(() => toast('已复制')) });
+    showCtx(e.clientX, e.clientY, items);
+  });
+
   // —— 右：下载列表（逐条实时更新）——
   let recentRows = [];
   const paintRecent = () => {
@@ -155,6 +197,49 @@ async function renderCollect() {
     recentRows = (await window.idy.collectRecent().catch(() => [])) || [];
     if ($('#collectList')) paintRecent();
   };
+
+  // 下载列表右键菜单：播放 / 定位文件与作者 / 打开网页 / 复制
+  const locateAuthor = (authorId) => {
+    const row = $('#caList') && $('#caList').querySelector(`.cl-row[data-id="${authorId}"]`);
+    if (!row) return toast('左侧列表里没有这位作者');
+    row.scrollIntoView({ block: 'center' });
+    row.classList.add('hl');
+    setTimeout(() => { try { row.classList.remove('hl'); } catch { } }, 1800);
+  };
+  $('#collectList').addEventListener('contextmenu', (e) => {
+    const row = e.target.closest('.cl-row');
+    if (!row) return;
+    e.preventDefault(); e.stopPropagation();
+    const idx = Array.prototype.indexOf.call(row.parentNode.children, row);
+    const r = recentRows[idx];
+    if (!r) return;
+    const author = caItems.find((x) => x.name === r.author) || null;
+    const url = r.awemeId ? ('https://www.douyin.com/' + (r.kind === 'album' ? 'note/' : 'video/') + r.awemeId) : '';
+    const items = [
+      { label: '播放作品', run: async () => {
+        if (!r.awemeId) return toast('没有作品 ID');
+        const id = await window.idy.dyLocalWork(r.awemeId).catch(() => null);
+        if (!id) return toast(r.status === 'done' ? '本地库里没有这条（可先扫描素材目录）' : '还没下载成功，无法播放');
+        openWork(id);
+      } },
+      { label: '打开文件所在位置', run: async () => {
+        const p = r.file || (r.dir ? joinRoot(r.dir) : '');
+        if (!p) return toast('没有保存路径记录');
+        const ok = await window.idy.reveal(p);
+        if (!ok) toast('文件不存在：' + p);
+      } },
+      { label: '定位采集项目', run: () => { if (author) locateAuthor(author.id); else toast('左侧列表里没有这位作者'); } },
+      { sep: true },
+      { label: '打开作品网页', run: () => { if (url) window.idy.openExternal(url); else toast('没有作品 ID'); } },
+      { label: '打开对应作者抖音主页', run: () => { if (author && author.secUid) window.idy.openExternal('https://www.douyin.com/user/' + author.secUid); else toast('这位作者没有 SEC_UID'); } },
+      { label: '查看作者主页', run: () => { if (author) location.hash = '#/author/' + encodeURIComponent(author.id); else toast('左侧列表里没有这位作者'); } },
+      { sep: true },
+      { label: '复制作品文案', run: () => navigator.clipboard.writeText(r.desc || '').then(() => toast('已复制文案')) },
+      ...(url ? [{ label: '复制抖音链接', run: () => navigator.clipboard.writeText(url).then(() => toast('已复制链接')) }] : []),
+      ...(r.reason ? [{ label: '复制失败原因', run: () => navigator.clipboard.writeText(r.reason).then(() => toast('已复制')) }] : [])
+    ];
+    showCtx(e.clientX, e.clientY, items);
+  });
   window.idy.onCollectItem((e) => {
     if (!$('#collectList') || !e) return;
     const i = recentRows.findIndex((x) => x.rid && x.rid === e.rid);

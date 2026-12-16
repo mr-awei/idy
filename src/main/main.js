@@ -194,6 +194,13 @@ function createMini(workId) {
   miniWin.on('closed', () => { miniWin = null; });
 }
 
+// 统一重启入口：必须先放开单实例锁再 relaunch，否则新进程抢不到锁直接退出（表现就是「重启后没了」）
+function relaunchApp() {
+  try { app.releaseSingleInstanceLock(); } catch { }
+  try { app.relaunch({ args: process.argv.slice(1) }); } catch { }
+  app.exit(0);
+}
+
 // ---------- 开发模式热重载 ----------
 // 以前改完代码必须手动停掉再 npm start，这里加个零依赖的监听：
 // 改 src/main 下的进程代码 → 自动重启；改 src/renderer / preload → 自动刷新窗口
@@ -205,11 +212,11 @@ function setupDevReload() {
   let relaunching = false;
   const fire = () => {
     if (relaunching) return;
+    if (!app.isReady() || !BrowserWindow.getAllWindows().some((x) => !x.isDestroyed())) return;
     if (mainDirty) {
       relaunching = true;
       console.log('[dev] 主进程代码已更新，正在重启…');
-      app.relaunch();
-      app.exit(0);
+      relaunchApp();
       return;
     }
     const w = BrowserWindow.getAllWindows().find((x) => !x.isDestroyed() && !x.getParentWindow());
@@ -844,8 +851,18 @@ app.whenReady().then(async () => {
     return { loggedIn: true, user };
   });
   rpc('shell:reveal', (_e, p) => {
-    if (!p || !fs.existsSync(p)) return;
+    if (!p || !fs.existsSync(p)) return false;
     if (fs.statSync(p).isDirectory()) shell.openPath(p); else shell.showItemInFolder(p);
+    return true;
+  });
+  rpc('shell:dirSpace', (_e, dir) => {
+    try {
+      let p = String(dir || '');
+      while (p && !fs.existsSync(p)) { const up = path.dirname(p); if (up === p) break; p = up; }
+      if (!p || !fs.existsSync(p)) return null;
+      const s = fs.statfsSync(p);
+      return { dir: p, free: Number(s.bavail) * Number(s.bsize), total: Number(s.blocks) * Number(s.bsize) };
+    } catch { return null; }
   });
   rpc('shell:openExternal', (_e, url) => {
     if (!/^https?:/i.test(String(url || ''))) return false;
@@ -1479,7 +1496,12 @@ app.whenReady().then(async () => {
     });
   }
   rpc('collect:list', () => ({ running: collectState.running, items: collectAuthorsList() }));
-  rpc('collect:stateReset', () => { authorStateMap = {}; saveAuthorState(); return true; });
+  rpc('collect:stateReset', (_e, id) => {
+    if (id) { delete authorStateMap[id]; broadcast('collect:author', { id }); }
+    else authorStateMap = {};
+    saveAuthorState();
+    return true;
+  });
 
   // 采集列表全部作者的全部作品：后台顺序跑，跳过本地已有，按年/季存进各自现有目录
   rpc('collect:all', (_e, opt = {}) => {
@@ -1973,7 +1995,7 @@ app.whenReady().then(async () => {
       fs.writeFileSync(LOCATION_FILE, JSON.stringify({ dataDir: target, at: Date.now() }, null, 2), 'utf8');
       taskFinish(task, 'done', '即将重启');
       broadcast('library:reloaded', { at: Date.now(), reason: 'datadir' });
-      setTimeout(() => { app.relaunch(); app.exit(0); }, 600);
+      setTimeout(() => relaunchApp(), 600);
       return { ok: true, target, files: total };
     } catch (e) {
       taskFinish(task, 'error', e.message);
