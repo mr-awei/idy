@@ -248,6 +248,7 @@ function openPlayer(w, keepPos = false, refetched = false) {
   $('#shotBtn').classList.toggle('hidden', !!w.remote);
   for (const sel of ['#favBtn', '#likeBtn', '#shareBtn', '#colBtn']) $(sel).classList.toggle('hidden', !!w.remote);
   $('#vid').playbackRate = 1;
+  if ($('#speedBtn')) $('#speedBtn').textContent = '1x';
   renderQueue();
   renderPlayerInfo(w);
   $('#pAuthorName').textContent = w.author;

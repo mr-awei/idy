@@ -123,6 +123,7 @@ async function renderRoute() {
   stopHoverPreview();
   if (feed) { feed.destroy(); feed = null; }
   if (paged) { paged.destroy(); paged = null; }
+  if (window.__idyDyScroll) { window.__idyDyScroll.page.removeEventListener('scroll', window.__idyDyScroll.fn); window.__idyDyScroll = null; }
   pageQueue = [];   // 换页必须清空，否则会拿上一页的顺序去连播
   const token = ++renderSeq;
   const hash = location.hash || '#/home';

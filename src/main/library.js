@@ -834,10 +834,10 @@ class Library {
     return work;
   }
 
-  // 作者库：支持搜索、排序、只看已关注、只看有新作品，并返回真实总数
+  // 作者库：支持搜索、排序、只看已关注、只看有新作品，并返回真实总数（虚拟分组「我的点赞/我的收藏」不算作者）
   listAuthors({ offset = 0, limit = 60, q: kw = '', sort = 'recent', subscribedOnly = false, hasNew = false } = {}) {
     const like = '%' + String(kw || '').trim() + '%';
-    const where = ['COALESCE(hidden,0)=0'];
+    const where = ["COALESCE(hidden,0)=0", "dir_rel <> '我的点赞'", "dir_rel NOT LIKE '我的点赞/%'", "dir_rel <> '我的收藏'", "dir_rel NOT LIKE '我的收藏/%'"];
     const args = [];
     if (String(kw || '').trim()) { where.push('(name LIKE ? OR dy_nickname LIKE ? OR douyin_id LIKE ?)'); args.push(like, like, like); }
     if (subscribedOnly) where.push('subscribed=1');
@@ -858,7 +858,7 @@ class Library {
   // 多选采集用：把当前筛选条件下的全部作者 ID 一次取出来（不受分页限制）
   authorIds({ q: kw = '', sort = 'recent', subscribedOnly = false, hasNew = false, limit = 5000 } = {}) {
     const like = '%' + String(kw || '').trim() + '%';
-    const where = ['COALESCE(hidden,0)=0'];
+    const where = ["COALESCE(hidden,0)=0", "dir_rel <> '我的点赞'", "dir_rel NOT LIKE '我的点赞/%'", "dir_rel <> '我的收藏'", "dir_rel NOT LIKE '我的收藏/%'"];
     const args = [];
     if (String(kw || '').trim()) { where.push('(name LIKE ? OR dy_nickname LIKE ? OR douyin_id LIKE ?)'); args.push(like, like, like); }
     if (subscribedOnly) where.push('subscribed=1');

@@ -128,7 +128,7 @@ async function renderSettings() {
           <div class="panel-row"><span class="k">发布时间范围<small>留空不限 · 翻到起始日期之前自动停</small></span><span class="v"><input id="csStart" type="date" value="${esc(cs.startDate || '')}"><span class="muted">至</span><input id="csEnd" type="date" value="${esc(cs.endDate || '')}"></span></div>
           <div class="panel-row"><span class="k">作品类型</span><span class="v"><select id="csKind" class="ipt">
               ${[[0, '横竖均采 + 图集'], [1, '仅横屏视频'], [2, '仅竖屏视频'], [3, '只采图集']].map(([v, t]) => `<option value="${v}" ${Number(cs.videoKind) === v ? 'selected' : ''}>${t}</option>`).join('')}
-            </select><label><input id="csAlbums" type="checkbox" ${ck('albums')}> 下载图集</label></span></div>
+            </select><label><input id="csAlbums" type="checkbox" ${(cs.albums || Number(cs.videoKind) === 3) ? 'checked' : ''} ${Number(cs.videoKind) === 3 ? 'disabled' : ''}> 下载图集</label></span></div>
           <div class="panel-row"><span class="k">视频最长时长<small>0 = 不限</small></span><span class="v"><input id="csMaxDur" type="number" min="0" value="${Number(cs.maxDur) || 0}" style="width:90px"><span class="muted">秒</span></span></div>
         </div>
         <div class="set-group-t">内容过滤</div>
@@ -227,7 +227,7 @@ async function renderSettings() {
     startDate: $('#csStart').value || '',
     endDate: $('#csEnd').value || '',
     videoKind: Number($('#csKind').value) || 0,
-    albums: $('#csAlbums').checked,
+    albums: Number($('#csKind').value) === 3 ? true : $('#csAlbums').checked,
     maxDur: Math.max(0, Number($('#csMaxDur').value) || 0),
     minLikes: Math.max(0, Number($('#csMinLikes').value) || 0),
     excludeWords: $('#csExWords').value.trim().slice(0, 300),
@@ -248,6 +248,9 @@ async function renderSettings() {
     forceAll: $('#csForce').checked,
   });
   $$('[data-sec="collect"] input, [data-sec="collect"] select').forEach((el) => el.addEventListener('change', async () => {
+    const kind3 = Number($('#csKind').value) === 3;
+    if (kind3) $('#csAlbums').checked = true;
+    $('#csAlbums').disabled = kind3;
     const r = await window.idy.collectSettings(csPatch()).catch(() => null);
     if (r && $('#csByQuarter')) {
       $('#csByQuarter').checked = !!r.byQuarter;   // 不分年时季度会被强制关掉

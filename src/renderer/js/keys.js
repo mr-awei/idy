@@ -58,10 +58,14 @@ const KEY_ACTIONS = {
 };
 // Esc 分层关闭：先关最上层弹层，没有弹层再关播放器
 function closeTopLayer() {
+  // 采集总结弹窗必须由用户手动确认，Esc 不关闭也不穿透到播放器
+  if ($('#collectDoneModal') && !$('#collectDoneModal').classList.contains('hidden')) return true;
   for (const sel of ['#inputModal', '#tlModal', '#commentModal', '#pickModal', '#helpModal', '#taskDrawer']) {
     const el = $(sel);
     if (el && !el.classList.contains('hidden')) {
       if (sel === '#tlModal') { closeTimeline(); return true; }
+      if (sel === '#pickModal') { const b = $('#pickClose'); if (b) b.click(); else el.classList.add('hidden'); return true; }
+      if (sel === '#inputModal') { const b = $('#inputCancel'); if (b) b.click(); else el.classList.add('hidden'); return true; }
       el.classList.add('hidden');
       return true;
     }

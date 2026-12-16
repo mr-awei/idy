@@ -359,7 +359,12 @@ async function renderCollect() {
   };
   $('#caPending').onclick = () => startCollect({ onlyPending: true }, (r) => `继续采集 ${r.started} 位未完成作者`);
   $('#caStop').onclick = async () => { await window.idy.dyCollectStop(); toast('已请求停止，当前这条下完就收手'); };
-  $('#caReset').onclick = async () => { await window.idy.collectStateReset().catch(() => { }); await refreshAuthors(); toast('已重置采集状态'); };
+  $('#caReset').onclick = async () => {
+    if (!confirm('重置所有作者的采集状态？（不会删除已下载作品）')) return;
+    await window.idy.collectStateReset().catch(() => { });
+    await refreshAuthors();
+    toast('已重置采集状态');
+  };
   $('#colSettingsBtn').onclick = () => { settingsSec = 'collect'; location.hash = '#/settings'; };
   $('#colExtraBtn').onclick = () => { location.hash = '#/extra'; };
   $('#colProjectsBtn').onclick = () => { location.hash = '#/projects'; };
@@ -722,12 +727,15 @@ async function renderAuthor(id) {
   const body = $('#authorBody');
   let curFeed = null;
   const showWorks = () => {
+    if (curFeed) { curFeed.destroy(); curFeed = null; feed = null; }
+    $('#aTimeline').classList.remove('hidden');
     body.innerHTML = `<div class="vwrap" style="padding-right:${tl.length ? 34 : 0}px"><div class="vspace" id="vspace"><div class="vgrid" id="vgrid"></div></div></div>`;
     feed = new VirtualFeed(page, { authorId: a.id, sort: 'new' });
     curFeed = feed;
     markTl(0);
   };
   const showMixes = () => {
+    if (curFeed) { curFeed.destroy(); curFeed = null; }
     if (feed) { feed.destroy(); feed = null; }
     $('#aTimeline').classList.add('hidden');
     body.innerHTML = a.mixes.length ? `<div class="mix-row" style="flex-wrap:wrap">${a.mixes.map((m) => `
@@ -825,8 +833,12 @@ async function renderSearch(query, tab = 'all', authorId = null, authorName = ''
 
 async function renderMe() {
   const stats = STATE.stats;
-  const his = (await window.idy.history(0, 6).catch(() => ({ items: [] }))).items || [];
-  const favs = (await window.idy.favs(0, 6).catch(() => ({ items: [] }))).items || [];
+  const hisHead = await window.idy.history(0, 6).catch(() => ({ items: [], total: 0 }));
+  const his = hisHead.items || [];
+  const hisTotal = Number.isFinite(Number(hisHead.total)) ? Number(hisHead.total) : his.length;
+  const favsHead = await window.idy.favs(0, 6).catch(() => ({ items: [], total: 0 }));
+  const favs = favsHead.items || [];
+  const favsTotal = Number.isFinite(Number(favsHead.total)) ? Number(favsHead.total) : favs.length;
   const dy = await window.idy.dyStatus().catch(() => ({ loggedIn: false, syncedAt: 0 }));
   const mine = await window.idy.dyMine().catch(() => ({ loggedIn: false }));
   const me = mine.user || null;
@@ -845,7 +857,7 @@ async function renderMe() {
       <div class="stat-cell" data-dylist="following"><b>${fmtCount(me.followingCount)}</b><span>关注</span></div>
       <div class="stat-cell"><b>${fmtCount(me.followerCount)}</b><span>粉丝</span></div>
       <div class="stat-cell" data-dylist="collections" id="dyColCell"><b>…</b><span>我的收藏</span></div>` : ''}
-      <div class="stat-cell"><b>${fmtCount(his.length)}</b><span>观看过</span></div><div class="stat-cell"><b>${fmtCount(favs.length)}</b><span>本地收藏</span></div>
+      <div class="stat-cell"><b>${fmtCount(hisTotal)}</b><span>观看过</span></div><div class="stat-cell"><b>${fmtCount(favsTotal)}</b><span>本地收藏</span></div>
       <div class="stat-cell"><b>${fmtCount(stats.works)}</b><span>本地视频</span></div><div class="stat-cell"><b>${fmtCount(stats.authors)}</b><span>作者</span></div></div>
     <div class="panel" style="margin-top:20px"><div class="panel-row"><span class="k">抖音数据同步</span><span class="v" id="dySyncVal">${dy.syncedAt ? '上次 ' + new Date(dy.syncedAt).toLocaleString() : '尚未同步'} · ${dy.authors} 位作者可用</span><button class="btn sm" id="meDySync">同步</button></div>
     <div class="panel-row"><span class="k">继续观看</span><span class="v">${his.length ? esc(his[0].title) : '暂无记录'}</span>${his.length ? `<button class="btn sm" data-work="${his[0].id}">继续</button>` : ''}</div>
@@ -989,9 +1001,14 @@ async function renderDyList(kind) {
   let cursor = 0, hasMore = true, busy = false, all = [];
   $('#dyListBody').innerHTML = '<div class="grid" id="dyGrid"></div>';
   const grid = $('#dyGrid');
+  const updateDlAll = () => {
+    const b = $('#dyDlAll');
+    if (b && !b.disabled) b.textContent = `下载已加载的 ${all.length} 条`;
+  };
   const append = (items) => {
-    if (!items.length) return;
+    if (!items.length || !grid.isConnected) return;
     all = all.concat(items);
+    updateDlAll();
     grid.insertAdjacentHTML('beforeend', items.map((w) => `
       <div class="card" data-dyopen="${esc(w.awemeId || '')}">
         <div class="cover">
@@ -1010,6 +1027,7 @@ async function renderDyList(kind) {
       const r = kind === 'liked'
         ? await window.idy.dyLiked(cursor, 30).catch(() => null)
         : await window.idy.dyCollections(cursor, 30).catch(() => null);
+      if (!grid.isConnected) return;
       const items = (r && r.items) || [];
       append(items);
       cursor = (r && r.cursor) || cursor + items.length;
@@ -1022,10 +1040,14 @@ async function renderDyList(kind) {
     } finally { busy = false; }
   };
   await load();
-  $('#page').addEventListener('scroll', () => {
+  if (window.__idyDyScroll) window.__idyDyScroll.page.removeEventListener('scroll', window.__idyDyScroll.fn);
+  const dyScroll = () => {
+    if (!grid.isConnected) return;
     const near = $('#page').scrollHeight - $('#page').scrollTop - $('#page').clientHeight < 700;
     if (near) load();
-  }, { passive: true });
+  };
+  $('#page').addEventListener('scroll', dyScroll, { passive: true });
+  window.__idyDyScroll = { page: $('#page'), fn: dyScroll };
   $('#dyGrid').onclick = async (e) => {
     const dl = e.target.closest('[data-dydl]');
     if (dl) {

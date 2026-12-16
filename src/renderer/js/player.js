@@ -14,7 +14,7 @@ function setVolume(v) {
   const n = Math.min(1, Math.max(0, Number(v) || 0));
   localStorage.setItem(VOL_KEY, String(n));
   const vid = $('#vid');
-  if (vid) vid.volume = n;
+  if (vid) { vid.volume = n; if (n > 0 && vid.muted) vid.muted = false; }
   const bgm = $('#bgm');
   if (bgm) bgm.volume = n;
   const slider = $('#vol');
@@ -225,7 +225,12 @@ $('#queueBtn').onclick = () => {
 };
 $('#colBtn').onclick = () => { closeMore(); playerWork && openCollectionPicker(playerWork.id); };
 $('#commentBtn').onclick = () => { closeMore(); if (playerWork && !playerWork.remote) showComments(playerWork.id); };
-$('#dyJumpBtn').onclick = () => { closeMore(); playerWork && playerWork.dyId && window.idy.openExternal('https://www.douyin.com/video/' + playerWork.dyId); };
+$('#dyJumpBtn').onclick = () => {
+  closeMore();
+  if (!playerWork) return;
+  if (!playerWork.dyId) return toast('这条没有作品 ID');
+  window.idy.openExternal('https://www.douyin.com/' + (playerWork.kind === 'album' ? 'note/' : 'video/') + playerWork.dyId);
+};
 // 右侧只留「收藏 / 截帧 / GIF」，其余收进「更多」
 function closeMore() {
   const p = $('#pMore');

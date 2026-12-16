@@ -301,13 +301,18 @@ $('#player').addEventListener('contextmenu', (e) => {
   if (!playerWork) return;
   e.preventDefault();
   const w = playerWork;
+  const dyUrl = w.dyId ? 'https://www.douyin.com/' + (w.kind === 'album' ? 'note/' : 'video/') + w.dyId : '';
   showCtx(e.clientX, e.clientY, [
-    { label: '打开文件所在位置', run: () => window.idy.reveal(w.absPath) },
-    { label: '复制完整路径', run: () => navigator.clipboard.writeText(w.absPath).then(() => toast('已复制路径')) },
-    { sep: true },
+    ...(w.remote ? [] : [
+      { label: '打开文件所在位置', run: () => window.idy.reveal(w.absPath) },
+      { label: '复制完整路径', run: () => navigator.clipboard.writeText(w.absPath || '').then(() => toast('已复制路径')) },
+      { sep: true },
+    ]),
     { label: '复制作品文案', run: () => navigator.clipboard.writeText(w.desc || w.title || '').then(() => toast('已复制文案')) },
-    { label: '复制抖音链接', run: () => navigator.clipboard.writeText('https://www.douyin.com/video/' + w.dyId).then(() => toast('已复制链接')) },
-    { label: '用浏览器打开抖音原视频', run: () => window.idy.openExternal('https://www.douyin.com/video/' + w.dyId) },
+    ...(dyUrl ? [
+      { label: '复制抖音链接', run: () => navigator.clipboard.writeText(dyUrl).then(() => toast('已复制链接')) },
+      { label: w.kind === 'album' ? '用浏览器打开抖音原图集' : '用浏览器打开抖音原视频', run: () => window.idy.openExternal(dyUrl) },
+    ] : []),
     { sep: true },
     {
       label: '重新抓取抖音数据', run: async () => {
@@ -375,7 +380,7 @@ function cycleSpeed() {
   const cur = $('#vid').playbackRate || 1;
   const next = rates[(rates.indexOf(cur) + 1) % rates.length] || 1;
   $('#vid').playbackRate = next;
-  $('#speedBtn').textContent = String(next).replace(/0$/, '') + 'x';
+  $('#speedBtn').textContent = Number(next.toFixed(2)) + 'x';
   toast('倍速 ' + next + 'x');
 }
 $('#speedBtn').onclick = cycleSpeed;
@@ -392,7 +397,12 @@ $('#likeBtn').onclick = async () => {
   $('#likeBtn').classList.toggle('on', r.liked);
   toast(r.liked ? '已点赞（本地）' : '已取消点赞');
 };
-$('#shareBtn').onclick = () => { if (playerWork) { navigator.clipboard.writeText(playerWork.relPath || '').then(() => toast('已复制素材路径')); } };
+$('#shareBtn').onclick = () => {
+  if (!playerWork) return;
+  const p = playerWork.absPath || playerWork.relPath || '';
+  if (!p) return toast('这条没有本地文件路径');
+  navigator.clipboard.writeText(p).then(() => toast('已复制素材路径')).catch(() => toast('复制失败'));
+};
 $('#miniBtn').onclick = () => {
   if (!playerWork) return;
   const id = playerWork.id;

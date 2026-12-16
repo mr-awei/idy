@@ -456,7 +456,7 @@ async function renderHealth() {
   };
   $('#hcRepair').onclick = () => { location.hash = '#/repair'; };
   $('#hcTrash').onclick = () => { location.hash = '#/trash'; };
-  $('#hcCache').onclick = () => { location.hash = '#/settings'; };
+  $('#hcCache').onclick = () => { settingsSec = 'store'; location.hash = '#/settings'; };
   $('#hcWipe').onclick = async () => { if (!confirm('清空全部观看记录？')) return; await window.idy.historyClear(); toast('已清空'); renderHealth(); };
   $$('[data-hcfix]').forEach((b) => b.onclick = async () => {
     if (b.dataset.hcfix === 'thumbs') {
@@ -517,9 +517,9 @@ function askText(title, opt = {}) {
     setTimeout(() => { area.focus(); area.select(); }, 30);
     const done = (v) => { m.classList.add('hidden'); cleanup(); resolve(v); };
     const onKey = (e) => {
-      if (e.key === 'Escape') { e.preventDefault(); done(null); }
-      if (e.key === 'Enter' && !opt.multiline && !e.shiftKey) { e.preventDefault(); done(area.value.trim()); }
-      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); done(area.value.trim()); }
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(null); }
+      if (e.key === 'Enter' && !opt.multiline && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); done(area.value.trim()); }
+      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); e.stopPropagation(); done(area.value.trim()); }
     };
     const onMask = (e) => { if (e.target === m) done(null); };
     function cleanup() {
