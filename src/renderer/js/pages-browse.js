@@ -44,6 +44,15 @@ async function renderCollect() {
           <span class="muted" id="collectSum" style="margin-left:8px"></span></span></div>
       </div>
       <div class="panel" style="margin-top:14px">
+        <div class="panel-row"><span class="k">采集列表（作者）</span><span class="v muted" id="caSum">加载中…</span>
+          <button class="btn sm" id="caAll">开始采集全部</button>
+          <button class="btn sm ghost" id="caPending" style="margin-left:6px">续采未完成</button>
+          <button class="btn sm ghost" id="caStop" style="margin-left:6px">停止</button>
+          <button class="btn sm ghost" id="caReset" style="margin-left:6px">重置状态</button></div>
+        <div class="muted" style="font-size:11px;padding:0 18px 6px">对列表里每位作者翻完所有作品：本地已有（按作品 ID 或现有文件去重）自动跳过，新作品按上面「保存方式」分年/季存进该作者现有目录</div>
+        <div class="collect-log" id="caList" style="max-height:300px;overflow:auto"><div class="muted" style="padding:2px 0">加载中…</div></div>
+      </div>
+      <div class="panel" style="margin-top:14px">
         <div class="panel-row"><span class="k">下载列表</span><span class="v muted" id="collectListSum">最近 400 条</span><button class="btn sm ghost" id="collectListClear">清空记录</button></div>
         <div class="collect-log" id="collectList" style="max-height:260px;overflow:auto"><div class="muted" style="padding:2px 0">还没有记录</div></div>
       </div>
@@ -156,6 +165,75 @@ async function renderCollect() {
   };
   $('#collectStop').onclick = async () => { await window.idy.dyCollectStop(); toast('已请求停止，当前这条下完就收手'); };
   $('#collectListClear').onclick = async () => { await window.idy.collectRecentClear().catch(() => { }); paintList(); toast('已清空下载列表'); };
+
+  // —— 采集列表（作者）全量采集：状态来自主进程 collect-authors.json，轮询刷新 ——
+  const caState = { items: [], running: false };
+  const caDetail = (a) => {
+    if (a.group && !a.dirRel) return ['', '虚拟分组，跳过'];
+    if (!a.secUid) return ['✕', '缺 SEC_UID，跳过'];
+    if (a.status === 'running') return ['…', '采集中'];
+    if (a.status === 'wait') return ['', '等待采集'];
+    if (a.status === 'done') return ['✓', a.fresh ? `新采 ${a.fresh} · 跳过 ${a.skipped || 0}` + (a.failed ? ` · 失败 ${a.failed}` : '') : '已是最新'];
+    if (a.status === 'fail') return ['✕', String(a.reason || '失败').slice(0, 60)];
+    return ['', '未采集'];
+  };
+  const paintAuthors = () => {
+    const box = $('#caList');
+    if (!box) return;
+    const items = caState.items || [];
+    const avail = items.filter((a) => a.secUid && a.dirRel);
+    const sum = $('#caSum');
+    if (sum) sum.textContent = `共 ${items.length} 位 · 可采 ${avail.length} · 完成 ${avail.filter((a) => a.status === 'done').length} · 失败 ${avail.filter((a) => a.status === 'fail').length}`;
+    box.innerHTML = '';
+    for (const a of items) {
+      const [icon, txt] = caDetail(a);
+      const d = document.createElement('div');
+      d.className = 'collect-line ' + (icon === '✕' ? 'bad' : icon === '✓' ? 'ok' : '');
+      d.textContent = `${icon ? icon + ' ' : ''}${a.name} · 本地 ${a.workCount || 0} 条${a.dirRel ? ' → ' + a.dirRel : ''} · ${txt}`;
+      box.appendChild(d);
+    }
+  };
+  const refreshAuthors = async () => {
+    const r = await window.idy.collectList().catch(() => null);
+    if (!r || !$('#caList')) return;
+    caState.items = r.items || [];
+    caState.running = !!r.running;
+    $('#caAll').disabled = caState.running;
+    $('#caPending').disabled = caState.running;
+    $('#caStop').disabled = !caState.running;
+    paintAuthors();
+  };
+  let pollTimer = 0;
+  const ensurePoll = () => {
+    clearInterval(pollTimer);
+    pollTimer = setInterval(() => { if (!$('#caList')) clearInterval(pollTimer); else if (caState.running) refreshAuthors(); }, 2500);
+  };
+  refreshAuthors().then(ensurePoll);
+  window.idy.onCollect((p) => { if ($('#caList') && (p.type === 'done' || p.summary)) refreshAuthors(); });
+
+  $('#caAll').onclick = async () => {
+    const total = (caState.items || []).filter((a) => a.secUid && a.dirRel).length;
+    if (!total) return toast('采集列表里没有带 SEC_UID 的作者');
+    const sv = formValues();
+    if (!confirm(`采集列表里全部 ${total} 位作者的所有作品？\n\n· 已下载的自动跳过（按作品 ID / 现有文件去重）\n· 新作品按当前保存方式（${sv.byYear ? '分年' : '不分年'}${sv.byQuarter ? '、分季度' : ''}）存进各自现有目录\n· 按当前请求间隔慢速翻页，可随时停止；下次点「续采未完成」接着采`)) return;
+    await window.idy.collectSettings(sv).catch(() => { });
+    const r = await window.idy.collectAll({ onlyPending: false }).catch((e) => ({ ok: false, error: e.message }));
+    if (!r || !r.ok) return toast('启动失败：' + ((r && r.error) || '未知原因'));
+    toast(`已开始采集 ${r.started} 位作者`);
+    await refreshAuthors();
+    ensurePoll();
+  };
+  $('#caPending').onclick = async () => {
+    const sv = formValues();
+    await window.idy.collectSettings(sv).catch(() => { });
+    const r = await window.idy.collectAll({ onlyPending: true }).catch((e) => ({ ok: false, error: e.message }));
+    if (!r || !r.ok) return toast((r && r.error) || '启动失败');
+    toast(`继续采集 ${r.started} 位未完成作者`);
+    await refreshAuthors();
+    ensurePoll();
+  };
+  $('#caStop').onclick = async () => { await window.idy.dyCollectStop(); toast('已请求停止，当前这条下完就收手'); };
+  $('#caReset').onclick = async () => { await window.idy.collectStateReset().catch(() => { }); await refreshAuthors(); toast('已重置采集状态'); };
 }
 
 let authorFilter = { q: '', sort: 'recent', subscribedOnly: false, hasNew: false };

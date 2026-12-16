@@ -1445,6 +1445,44 @@ app.whenReady().then(async () => {
   }
   rpc('collect:recent', () => collectRecent.slice(0, 400));
   rpc('collect:recentClear', () => { collectRecent = []; recentDirty = true; recentSave(); return true; });
+
+  // 采集列表（作者）状态：每位作者上次采集结果，落 data/collect-authors.json，断点续采靠它
+  const AUTH_STATE_FILE = path.join(DATA_DIR, 'collect-authors.json');
+  let authorStateMap = {};
+  try { authorStateMap = JSON.parse(fs.readFileSync(AUTH_STATE_FILE, 'utf8')) || {}; } catch { authorStateMap = {}; }
+  function saveAuthorState() {
+    try { fs.writeFileSync(AUTH_STATE_FILE, JSON.stringify(authorStateMap)); } catch { }
+  }
+  function authorStateSet(id, patch) {
+    if (!id) return;
+    authorStateMap[id] = { ...(authorStateMap[id] || {}), ...patch, at: Date.now() };
+    saveAuthorState();
+    broadcast('collect:author', { id, ...authorStateMap[id] });
+  }
+  function collectAuthorsList() {
+    const rows = lib.db.prepare("SELECT id,name,sec_uid,dir_rel,work_count FROM author WHERE COALESCE(hidden,0)=0 ORDER BY name COLLATE NOCASE").all();
+    return rows.map((r) => {
+      const group = /^(我的点赞|我的收藏)(?:\/|$)/.test(r.dir_rel || '');
+      return { id: r.id, name: r.name, secUid: r.sec_uid || '', dirRel: group ? '' : (r.dir_rel || ''), group: group ? r.dir_rel.split('/')[0] : '', workCount: r.work_count || 0, ...(authorStateMap[r.id] || {}) };
+    });
+  }
+  rpc('collect:list', () => ({ running: collectState.running, items: collectAuthorsList() }));
+  rpc('collect:stateReset', () => { authorStateMap = {}; saveAuthorState(); return true; });
+
+  // 采集列表全部作者的全部作品：后台顺序跑，跳过本地已有，按年/季存进各自现有目录
+  rpc('collect:all', (_e, opt = {}) => {
+    if (collectState.running) return { ok: false, error: '已有采集任务在进行中' };
+    const onlyPending = !!opt.onlyPending;
+    const allow = Array.isArray(opt.authorIds) && opt.authorIds.length ? new Set(opt.authorIds) : null;
+    const list = collectAuthorsList().filter((a) => a.secUid && a.dirRel);
+    const wanted = allow ? list.filter((a) => allow.has(a.id)) : list;
+    const picked = onlyPending ? wanted.filter((a) => a.status !== 'done') : wanted;
+    if (!picked.length) return { ok: false, error: onlyPending ? '没有未完成的作者（可点「全部重采」）' : '采集列表里没有带 SEC_UID 的作者' };
+    for (const a of picked) authorStateSet(a.id, { status: 'wait', fresh: 0, skipped: 0, failed: 0, reason: '' });
+    const targets = picked.map((a) => ({ type: 'author', id: a.id, secUid: a.secUid, name: a.name, dirHint: a.dirRel, raw: a.name }));
+    runCollect(targets, { limit: 0, forceAll: true, skipExisting: true }).catch(() => { });
+    return { ok: true, total: list.length, started: targets.length };
+  });
   function extractUrl(line) {
     const s = String(line || '').trim();
     if (!s) return '';
@@ -1498,6 +1536,7 @@ app.whenReady().then(async () => {
     const st = collectSettings();
     if (opt.limit !== undefined && opt.limit !== null && opt.limit !== '') st.maxNew = Math.max(0, Number(opt.limit) || 0);
     if (opt.skipExisting !== undefined) st.skipExisting = !!opt.skipExisting;
+    if (opt.forceAll !== undefined) st.forceAll = !!opt.forceAll;
     const limit = st.maxNew;        // 0 = 该作者全部
     const skipExisting = st.skipExisting;
     const group = ['我的点赞', '我的收藏'].includes(opt.group) ? opt.group : '';
@@ -1518,6 +1557,23 @@ app.whenReady().then(async () => {
       const row = lib.db.prepare('SELECT abs_path,status FROM work WHERE douyin_id=? LIMIT 1').get(String(awemeId));
       if (!row || row.status !== 'ok' || !row.abs_path) return false;
       return fs.existsSync(row.abs_path);
+    };
+    // 索引可能还没扫到刚下/旧工具刚下的文件：再按作者目录里的「ID_…」文件名/图集目录名查重（含年份/季度子目录）
+    const diskIdCache = new Map();
+    const diskIdsFor = (authorDirName) => {
+      if (diskIdCache.has(authorDirName)) return diskIdCache.get(authorDirName);
+      const set = new Set();
+      const walk = (dir, depth) => {
+        let es; try { es = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+        for (const e of es) {
+          const m = e.name.match(/^(\d{8,})/);
+          if (m) set.add(m[1]);
+          if (e.isDirectory() && depth < 4) walk(path.join(dir, e.name), depth + 1);
+        }
+      };
+      walk(path.join(lib.sourceRoot, authorDirName), 0);
+      diskIdCache.set(authorDirName, set);
+      return set;
     };
     // —— 采集设置过滤（对标旧工具的「采集条件」：日期区间 / 图集 / 时长 / 横竖屏）——
     const startMs = st.startDate ? new Date(st.startDate + 'T00:00:00').getTime() : 0;
@@ -1645,7 +1701,9 @@ app.whenReady().then(async () => {
         }
         const dirHint = (t.dirHint && !/[\\/]/.test(t.dirHint)) ? t.dirHint : existingAuthorDir(t.secUid, authorName);
         const authorDirName = dirHint || Library.safeName(authorName || '抖音下载') || '抖音下载';
-        let cursor = 0, seen = 0, fresh = 0, page = 0, stopAuthor = false, oldStreak = 0;
+        const diskIds = skipExisting ? diskIdsFor(authorDirName) : null;
+        if (t.id) authorStateSet(t.id, { status: 'running', reason: '' });
+        let cursor = 0, seen = 0, fresh = 0, page = 0, stopAuthor = false, oldStreak = 0, authorFailed = 0, lastErrMsg = '';
         while (!stopAuthor && !stopped() && page < 300) {
           page++;
           const p = await fetchPosts(t.secUid, cursor);
@@ -1667,16 +1725,17 @@ app.whenReady().then(async () => {
             } else oldStreak = 0;
             const why = filterReason(it);
             if (why) { skipped++; continue; }
-            if (skipExisting && hasLocal(it.awemeId)) { skipped++; continue; }
+            if (skipExisting && (hasLocal(it.awemeId) || (diskIds && diskIds.has(String(it.awemeId))))) { skipped++; continue; }
             const full = { ...it, nickname: it.nickname || authorName, authorName: it.nickname || authorName };
             const dir = dirFor(authorDirName, it);
             try {
               const res = await downloadOne(full, dir);
               downloaded++; fresh++; pageFresh++;
+              if (diskIds) diskIds.add(String(it.awemeId));
               recentPush({ at: Date.now(), awemeId: it.awemeId, author: authorName, desc: it.desc || '', durationMs: it.durationMs || 0, status: 'done', reason: '', kind: isAlbumItem(it) ? 'album' : 'video', file: res && res.file });
               push({ target: it.awemeId, ok: true, author: full.authorName, title: it.desc });
             } catch (err) {
-              failed++; fresh++; pageFresh++;
+              failed++; fresh++; pageFresh++; authorFailed++; lastErrMsg = err.message;
               recentPush({ at: Date.now(), awemeId: it.awemeId, author: authorName, desc: it.desc || '', durationMs: it.durationMs || 0, status: 'fail', reason: err.message });
               push({ target: it.awemeId, ok: false, author: full.authorName, reason: err.message });
             }
@@ -1690,10 +1749,18 @@ app.whenReady().then(async () => {
           cursor = p.cursor;
           if (!stopAuthor) await sleep(jitter(pace.pageMin, pace.pageSpan));
         }
+        const interrupted = stopped() && !stopAuthor;
         if (!seen) {
           failed++;
-          push({ target: t.raw || authorName, ok: false, author: authorName, reason: '没拉到作品：可能需要先登录抖音，或该作者作品不可见' });
+          const reason = interrupted ? '已停止，下次继续' : '没拉到作品：可能需要先登录抖音，或该作者作品不可见';
+          if (t.id) authorStateSet(t.id, { status: interrupted ? 'wait' : 'fail', fresh, skipped: 0, failed: authorFailed, reason, dir: authorDirName });
+          push({ target: t.raw || authorName, ok: false, author: authorName, reason });
         } else {
+          const okNew = fresh - authorFailed;
+          if (t.id) authorStateSet(t.id, {
+            status: interrupted ? 'wait' : (okNew > 0 || fresh === 0 ? 'done' : 'fail'),
+            fresh: okNew, skipped: seen - fresh, failed: authorFailed, reason: interrupted ? '已停止，下次继续' : lastErrMsg, dir: authorDirName,
+          });
           push({ target: t.raw || authorName, ok: true, author: authorName, summary: `本次新采 ${fresh} 条 · 跳过 ${seen - fresh} 条` });
         }
         taskUpdate(task, { percent: ((ti + 1) / targets.length) * 100 });
@@ -1730,7 +1797,7 @@ app.whenReady().then(async () => {
       .filter(Boolean);
     const noSec = rows.filter((r) => !r.sec_uid).map((r) => r.name);
     const targets = rows.filter((r) => r.sec_uid).map((r) => ({
-      type: 'author', secUid: r.sec_uid, name: r.name, dirHint: r.dir_rel || '', raw: r.name,
+      type: 'author', id: r.id, secUid: r.sec_uid, name: r.name, dirHint: r.dir_rel || '', raw: r.name,
     }));
     if (!targets.length) return { ok: false, error: '选中的作者都缺 SEC_UID，先在作者页同步一次抖音资料' };
     const r = await runCollect(targets, opt);
