@@ -538,6 +538,7 @@ async function renderAuthors() {
   const head = await window.idy.authors({ ...authorFilter, limit: 1 }).catch(() => ({ total: 0, items: [] }));
   if (!routeAlive(epoch)) return;
   page.innerHTML = pageShell('关注', '本地作者库 · 可多选作者批量采集其全部作品', `<span class="muted" id="authorTotal">${fmtCount(head.total || 0)} 位作者</span>
+    <button class="btn sm ghost" id="authorRefreshProfiles">刷新抖音数据</button>
     <button class="btn sm ghost" id="authorCatchUp">检查更新</button>
     <button class="btn sm ghost" id="authorPickMode">多选采集</button>`) +
     `<div class="pg">
@@ -598,20 +599,66 @@ async function renderAuthors() {
   };
   $('#authorCatchUp').onclick = async (e) => {
     const b = e.currentTarget;
+    if (b.disabled) return;
     b.disabled = true; b.textContent = '检查中…';
-    const r = await window.idy.dyCatchUp().catch((err) => ({ ok: false, error: err.message }));
-    b.disabled = false; b.textContent = '检查更新';
-    toast(r.ok ? `新作品 ${r.found} 条，下载 ${r.downloaded} 条` : '检查失败：' + (r.error || ''));
-    if (r.ok && r.found) mountList();
+    try {
+      const ids = await window.idy.authorIds(authorFilter).catch(() => []);
+      if (!ids.length) { toast('当前列表没有可检查的作者'); return; }
+      const r = await window.idy.dyCatchUp({ ids }).catch((err) => ({ ok: false, error: err.message }));
+      if (!r || r.ok === false) { toast('检查失败：' + ((r && r.error) || '未知原因')); return; }
+      if (r.noEligible) toast('当前作者都缺少 SEC_UID，无法检查更新');
+      else if (r.cancelled) toast(`已停止：检查 ${r.authors} 位，新作品 ${r.found} 条，失败 ${r.failed}`);
+      else toast(`检查 ${r.authors} 位：新作品 ${r.found} 条${r.downloaded ? `，下载 ${r.downloaded} 条` : ''}${r.failed ? `，失败 ${r.failed}` : ''}`);
+      mountList();
+    } finally {
+      if (b.isConnected) { b.disabled = false; b.textContent = '检查更新'; }
+    }
   };
+  $('#authorRefreshProfiles').onclick = async (e) => {
+    const b = e.currentTarget;
+    if (b.disabled) return;
+    b.disabled = true;
+    const oldText = '刷新抖音数据';
+    let off = null;
+    try {
+      const ids = await window.idy.authorIds(authorFilter).catch(() => []);
+      if (!ids.length) { toast('当前列表没有可刷新的作者'); return; }
+      off = window.idy.onProfilesProgress((p) => {
+        if (!b.isConnected || !p || p.phase !== 'progress') return;
+        b.textContent = `资料 ${p.done}/${p.total}`;
+      });
+      const r = await window.idy.dyRefreshProfiles({ ids }).catch((err) => ({ ok: false, error: err.message }));
+      if (!r || r.ok === false) { toast('刷新失败：' + ((r && r.error) || '未知原因')); return; }
+      if (r.noEligible) toast('当前作者都缺少 SEC_UID，无法刷新抖音资料');
+      else if (r.riskAbort) toast(`连续失败已熔断：成功 ${r.updated}，失败 ${r.failed}。请冷却后再试`);
+      else if (r.cancelled) toast(`已停止：资料成功 ${r.updated}，失败 ${r.failed}`);
+      else toast(`抖音资料刷新完成：成功 ${r.updated} 位${r.failed ? `，失败 ${r.failed} 位` : ''}`);
+      mountList();
+    } finally {
+      if (off) off();
+      if (b.isConnected) { b.disabled = false; b.textContent = oldText; }
+    }
+  };
+
+  const profileStat = (a, dyKey, oldKey) => {
+    const n = Number(a[dyKey] || 0);
+    if (n > 0) return fmtCount(n);
+    const old = Number(a[oldKey] || 0);
+    if (old > 0) return fmtCount(old);
+    return a.syncedAt ? '0' : '--';
+  };
+  const dyWorkStat = (a) => Number(a.dyWorkCount || 0) > 0 ? fmtCount(a.dyWorkCount) : (a.syncedAt ? '0' : '--');
 
   const renderAuthorRows = (arr) => (arr.length ? arr.map((a) => {
     const picked = authorPick.has(a.id);
     return `<div class="author-row-card${authorPickOn ? ' selectable' : ''}${picked ? ' picked' : ''}" data-author="${a.id}">
         ${authorPickOn ? `<span class="pick-box" data-pickbox="${a.id}">${picked ? '✓' : ''}</span>` : ''}
         ${avatarHTML(a.name, '', a.id)}
-        <div style="min-width:0;flex:1"><div style="font-weight:600">${esc(a.name)}${a.group ? ` <span class="badge gray">${esc(a.group)}</span>` : ''}${a.dyNewCount ? ` <span class="badge">+${a.dyNewCount}</span>` : ''}</div>
-        <div class="muted" style="font-size:11px">${a.group ? `${fmtCount(a.workCount)} 本地作品 · 本地分组` : `${fmtCount(a.workCount)} 作品 · ${fmtCount(a.followerCount)} 粉丝`}${a.lastAt ? ' · ' + fmtDate(a.lastAt) : ''}</div></div>
+        <div style="min-width:0;flex:1">
+          <div style="font-weight:600">${esc(a.name)}${a.group ? ` <span class="badge gray">${esc(a.group)}</span>` : ''}${a.dyNewCount ? ` <span class="badge">+${a.dyNewCount}</span>` : ''}</div>
+          ${a.group ? `<div class="muted author-meta-line" style="font-size:11px">${fmtCount(a.workCount)} 本地作品 · 本地分组${a.lastAt ? ' · ' + fmtDate(a.lastAt) : ''}</div>` : `<div class="muted author-meta-line" style="font-size:11px">本地作品 <b>${fmtCount(a.workCount)}</b> · 抖音作品 <b>${dyWorkStat(a)}</b>${a.lastAt ? ' · ' + fmtDate(a.lastAt) : ''}</div>
+          <div class="muted author-meta-line" style="font-size:11px">粉丝 ${profileStat(a, 'dyFollowerCount', 'followerCount')} · 关注 ${profileStat(a, 'dyFollowingCount', 'followingCount')} · 获赞 ${profileStat(a, 'dyLikeCount', 'likeCount')}</div>`}
+        </div>
         ${a.group ? '' : `<button class="btn sm ${a.subscribed ? '' : 'ghost'}" data-sub="${a.id}">${a.subscribed ? '已关注' : '关注'}</button>`}
         <button class="btn sm ghost" data-ahide="${a.id}" title="从库中移除该作者">移除</button>
       </div>`;

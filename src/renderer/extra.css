@@ -105,6 +105,8 @@
 .pick-box{width:20px;height:20px;flex:0 0 20px;border-radius:4px;border:1px solid var(--line);display:grid;place-items:center;
   font-size:12px;line-height:1;color:#fff;background:var(--panel2)}
 .author-row-card.picked .pick-box{background:var(--red);border-color:var(--red)}
+.author-meta-line{line-height:1.55;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.author-meta-line b{font-weight:600;color:var(--txt2)}
 
 /* ---------- 采集页 ---------- */
 .collect-input{width:100%;box-sizing:border-box;resize:vertical;background:var(--panel2);border:1px solid var(--line);color:var(--txt);

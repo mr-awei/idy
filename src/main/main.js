@@ -49,6 +49,8 @@ let pinsRunning = false;
 let downloading = false;
 let downloadStop = false;
 let catchUpStop = false;
+let profileRunning = false;
+let profileStop = false;
 let archiveStop = false;
 let coverStop = false;
 let coverRunning = false;
@@ -1325,6 +1327,7 @@ app.whenReady().then(async () => {
     else if (t.type === 'collect') collectState.stop = true;
     else if (t.type === 'dyDownload') downloadStop = true;
     else if (t.type === 'dyCatchUp') catchUpStop = true;
+    else if (t.type === 'dyProfiles') profileStop = true;
     else if (t.type === 'archive') archiveStop = true;
     else return false;
     taskUpdate(t, { note: '正在停止…' });
@@ -1474,47 +1477,157 @@ app.whenReady().then(async () => {
     return row ? row.id : null;
   });
 
-  // 关注作者自动追更：拉到新作品后按需下载
-  rpc('dy:catchUp', async () => {
-    const authors = lib.db.prepare(`SELECT * FROM author
-      WHERE subscribed=1 AND COALESCE(hidden,0)=0 AND COALESCE(collect_removed,0)=0 AND COALESCE(collect_dismissed,0)=0 AND sec_uid<>''`).all();
-    if (!authors.length) return { ok: true, authors: 0, found: 0, downloaded: 0 };
+  // 关注页检查更新：默认检查已订阅；从关注页手动触发时按当前筛选出的作者 ID 检查。
+  rpc('dy:catchUp', async (_e, opt = {}) => {
+    const requestedIds = Array.isArray(opt.ids)
+      ? [...new Set(opt.ids.map((x) => String(x || '').trim()).filter(Boolean))].slice(0, 5000)
+      : [];
+    const visibleWhere = `COALESCE(hidden,0)=0
+      AND dir_rel <> '我的点赞' AND dir_rel NOT LIKE '我的点赞/%'
+      AND dir_rel <> '我的收藏' AND dir_rel NOT LIKE '我的收藏/%'
+      AND sec_uid<>''`;
+    let authors;
+    if (requestedIds.length) {
+      const ph = requestedIds.map(() => '?').join(',');
+      authors = lib.db.prepare(`SELECT * FROM author WHERE ${visibleWhere} AND id IN (${ph})`).all(...requestedIds);
+    } else {
+      authors = lib.db.prepare(`SELECT * FROM author
+        WHERE subscribed=1 AND COALESCE(hidden,0)=0 AND COALESCE(collect_removed,0)=0
+          AND COALESCE(collect_dismissed,0)=0 AND sec_uid<>''`).all();
+    }
+    if (!authors.length) {
+      return { ok: true, authors: 0, requested: requestedIds.length, found: 0, downloaded: 0, failed: 0, noEligible: true };
+    }
     const auto = config.get('autoDownload', false);
     catchUpStop = false;
-    const task = taskStart('dyCatchUp', '关注作者追更', { total: authors.length });
+    const task = taskStart('dyCatchUp', requestedIds.length ? '关注页检查更新' : '关注作者追更', { total: authors.length });
     let found = 0, downloaded = 0, failed = 0;
+    const errors = [];
     try {
       for (let i = 0; i < authors.length; i++) {
         if (catchUpStop) break;
         const a = authors[i];
         taskUpdate(task, { percent: (i / authors.length) * 100, note: a.name });
-        const chk = await verifyAuthorBinding(a);
-        if (!chk.ok) { failed++; continue; }
-        let posts = null;
-        try { posts = await dy.posts(a.sec_uid, 0, 12); } catch { continue; }
-        if (!posts || !posts.items) continue;
-        const fresh = posts.items.filter((w) => {
-          if (!w.awemeId) return false;
-          if (w.secUid && a.sec_uid && w.secUid !== a.sec_uid) return false;
-          const had = lib.db.prepare('SELECT 1 FROM work WHERE douyin_id=?').get(w.awemeId);
-          return !had;
-        });
-        found += fresh.length;
-        if (fresh.length) lib.db.prepare('UPDATE author SET dy_new_count=? WHERE id=?').run(fresh.length, a.id);
-        if (auto) {
-          for (const w of fresh.slice(0, 5)) {
-            if (catchUpStop) break;
-            const full = { ...w, nickname: a.name, authorName: a.name };
-            try { await lib.downloadAweme(full, () => { }, { expectedSecUid: a.sec_uid }); downloaded++; } catch { failed++; }
+        try {
+          const chk = await verifyAuthorBinding(a);
+          if (!chk.ok) { failed++; errors.push(`${a.name}：${chk.reason || '身份核验失败'}`); continue; }
+          let posts = null;
+          try {
+            posts = await Promise.race([
+              dy.posts(a.sec_uid, 0, 12),
+              new Promise((_, reject) => setTimeout(() => reject(new Error('作品列表请求超时')), 20000)),
+            ]);
+          } catch (err) {
+            failed++;
+            if (errors.length < 8) errors.push(`${a.name}：${err.message || '拉取失败'}`);
+            await new Promise((r) => setTimeout(r, 1200));
+            continue;
           }
+          if (!posts || !Array.isArray(posts.items)) { failed++; continue; }
+          const fresh = posts.items.filter((w) => {
+            if (!w.awemeId) return false;
+            if (w.secUid && a.sec_uid && w.secUid !== a.sec_uid) return false;
+            const had = lib.db.prepare('SELECT 1 FROM work WHERE douyin_id=?').get(w.awemeId);
+            return !had;
+          });
+          found += fresh.length;
+          if (fresh.length) lib.db.prepare('UPDATE author SET dy_new_count=? WHERE id=?').run(fresh.length, a.id);
+          if (auto) {
+            for (const w of fresh.slice(0, 5)) {
+              if (catchUpStop) break;
+              const full = { ...w, nickname: a.name, authorName: a.name };
+              try { await lib.downloadAweme(full, () => { }, { expectedSecUid: a.sec_uid }); downloaded++; }
+              catch (err) { failed++; if (errors.length < 8) errors.push(`${a.name}：${err.message || '下载失败'}`); }
+            }
+          }
+        } catch (err) {
+          failed++;
+          if (errors.length < 8) errors.push(`${a.name}：${err.message || '检查失败'}`);
         }
+        if (i < authors.length - 1) await new Promise((r) => setTimeout(r, 900 + Math.round(Math.random() * 900)));
       }
-      taskFinish(task, catchUpStop ? 'cancelled' : 'done', `新作品 ${found} 条 · 下载 ${downloaded} 条`);
+      taskFinish(task, catchUpStop ? 'cancelled' : (failed ? 'error' : 'done'), `新作品 ${found} 条 · 下载 ${downloaded} 条 · 失败 ${failed}`);
       if (downloaded) broadcast('library:reloaded', { at: Date.now(), reason: 'catchup' });
-      return { ok: true, authors: authors.length, found, downloaded, failed, auto, cancelled: catchUpStop };
+      return { ok: true, authors: authors.length, requested: requestedIds.length, found, downloaded, failed, errors, auto, cancelled: catchUpStop };
     } catch (e) {
       taskFinish(task, 'error', e.message);
       return { ok: false, error: e.message };
+    }
+  });
+
+  // 关注页批量刷新资料：只请求用户资料接口，不翻作品列表，避免和采集抢分页额度。
+  rpc('dy:refreshProfiles', async (e, opt = {}) => {
+    if (profileRunning) return { ok: false, error: '作者资料刷新已在进行中', running: true };
+    const collectBusy = [...tasks.values()].some((t) => ['collect', 'dyCatchUp', 'dySync'].includes(t.type) && t.status === 'running');
+    if (collectBusy) return { ok: false, error: '采集/检查更新正在运行，请结束后再刷新作者资料' };
+
+    const requestedIds = Array.isArray(opt.ids)
+      ? [...new Set(opt.ids.map((x) => String(x || '').trim()).filter(Boolean))].slice(0, 5000)
+      : [];
+    const where = `COALESCE(hidden,0)=0
+      AND dir_rel <> '我的点赞' AND dir_rel NOT LIKE '我的点赞/%'
+      AND dir_rel <> '我的收藏' AND dir_rel NOT LIKE '我的收藏/%'
+      AND sec_uid<>''`;
+    let authors;
+    if (requestedIds.length) {
+      const ph = requestedIds.map(() => '?').join(',');
+      authors = lib.db.prepare(`SELECT id,name,sec_uid FROM author WHERE ${where} AND id IN (${ph})`).all(...requestedIds);
+    } else {
+      authors = lib.db.prepare(`SELECT id,name,sec_uid FROM author WHERE ${where}`).all();
+    }
+    if (!authors.length) return { ok: true, total: 0, updated: 0, failed: 0, noEligible: true };
+
+    profileRunning = true;
+    profileStop = false;
+    const sender = e.sender;
+    const task = taskStart('dyProfiles', '刷新作者抖音资料', { total: authors.length });
+    let updated = 0, failed = 0, riskStreak = 0, riskAbort = false;
+    const errors = [];
+    const emit = (done, current) => {
+      const p = { phase: 'progress', done, total: authors.length, current: current || '' };
+      taskUpdate(task, { percent: (done / authors.length) * 100, note: current || '' });
+      try { if (sender && !sender.isDestroyed()) sender.send('profiles:progress', p); } catch { }
+    };
+    try {
+      emit(0, '');
+      for (let i = 0; i < authors.length; i++) {
+        if (profileStop) break;
+        const a = authors[i];
+        emit(i, a.name);
+        try {
+          const prof = await Promise.race([
+            dy.profile(a.sec_uid),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('资料请求超时')), 15000)),
+          ]);
+          if (!prof || !prof.nickname) throw new Error('资料为空，可能需要登录或触发风控');
+          if (prof.secUid && prof.secUid !== a.sec_uid) throw new Error('返回 SEC_UID 与当前作者不一致');
+          const wr = lib.applyAuthorProfile(a.id, prof, 'bulk-profile');
+          if (!wr.ok) throw new Error(wr.error || '写入失败');
+          updated++;
+          riskStreak = 0;
+          lib.ensureAvatar(a.id).catch(() => { });
+        } catch (err) {
+          failed++;
+          riskStreak++;
+          if (errors.length < 10) errors.push(`${a.name}：${err.message || '刷新失败'}`);
+        }
+        if (riskStreak >= 5) { riskAbort = true; break; }
+        if (i < authors.length - 1 && !profileStop) {
+          await new Promise((r) => setTimeout(r, 800 + Math.round(Math.random() * 900)));
+        }
+      }
+      emit(authors.length, '');
+      const status = profileStop ? 'cancelled' : (riskAbort || failed ? 'error' : 'done');
+      const note = `成功 ${updated} · 失败 ${failed}${riskAbort ? ' · 连续失败已熔断' : ''}`;
+      taskFinish(task, status, note);
+      if (updated) broadcast('library:reloaded', { at: Date.now(), reason: 'profiles' });
+      return { ok: true, total: authors.length, updated, failed, errors, cancelled: profileStop, riskAbort };
+    } catch (err) {
+      taskFinish(task, 'error', err.message);
+      return { ok: false, error: err.message, updated, failed, errors };
+    } finally {
+      profileRunning = false;
+      profileStop = false;
     }
   });
 
