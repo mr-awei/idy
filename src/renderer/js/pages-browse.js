@@ -5,235 +5,222 @@
 /* ---------- 批量采集：作者主页 / 单个作品 ---------- */
 async function renderCollect() {
   const page = $('#page');
-  const st = await window.idy.collectSettings().catch(() => ({}));
-  const ck = (k) => (st[k] ? 'checked' : '');
-  page.innerHTML = pageShell('采集', '粘贴作者主页链接或作品链接，一行一个 · 作者会按作品全量采集', '<span class="muted" id="collectState">空闲</span>') +
-    `<div class="me-wrap" style="max-width:920px">
-      <div class="panel">
-        <div style="padding:14px 18px 4px">
-          <textarea id="collectInput" class="collect-input" rows="5" spellcheck="false" placeholder="https://www.douyin.com/user/MS4wLjAB...   ← 作者主页，整号采集&#10;https://www.douyin.com/video/7603908267895387569   ← 单个作品&#10;也支持 v.douyin.com 短链和整段分享文案"></textarea>
-          <div class="muted" style="font-size:11px;margin-top:6px">链接里带 sec_uid 或作品 ID 即可识别；同一行多余文字会自动忽略</div>
+  page.innerHTML = pageShell('采集列表', '全量采集作者作品 · 本地已有自动跳过 · 新作品按年/季存入各自现有目录', `<span class="muted" id="colState">空闲</span>
+    <button class="btn sm ghost" id="colSettingsBtn">采集设置</button>`) +
+    `<div class="cl-wrap">
+      <div class="cl-bar">
+        <label><input id="clAllChk" type="checkbox" checked> 全选</label>
+        <span class="muted" id="clPickSum">选中 0 / 0</span>
+        <button class="btn sm" id="caPick">采集选中</button>
+        <button class="btn sm ghost" id="caAll">全部采集</button>
+        <button class="btn sm ghost" id="caPending">续采未完成</button>
+        <button class="btn sm ghost" id="caStop" disabled>停止</button>
+        <button class="btn sm ghost" id="caReset">重置状态</button>
+        <span style="flex:1"></span>
+        <span class="muted" id="caSum">加载中…</span>
+      </div>
+      <div class="cl-grid">
+        <div class="panel cl-panel">
+          <div class="cl-head"><span class="pi">选</span><span class="nm">作者</span><span class="stt">采集状态</span></div>
+          <div class="cl-body" id="caList"><div class="muted cl-empty">加载中…</div></div>
         </div>
-        <div class="panel-row"><span class="k">每位作者最多新采</span>
-          <span class="v"><input id="cMaxNew" type="number" min="0" step="1" value="${Number(st.maxNew) || 0}" style="width:84px"> 条 · 0 表示不限（已下载的不计数）</span></div>
-        <div class="panel-row"><span class="k">发布时间范围</span>
-          <span class="v"><input id="cStart" type="date" value="${esc(st.startDate || '')}"> 至 <input id="cEnd" type="date" value="${esc(st.endDate || '')}"> <span class="muted">留空不限</span></span></div>
-        <div class="panel-row"><span class="k">作品类型</span>
-          <span class="v"><select id="cKind" class="select">
-              ${[[0, '横竖均采 + 图集'], [1, '仅横屏视频'], [2, '仅竖屏视频'], [3, '只采图集']].map(([v, t]) => `<option value="${v}" ${Number(st.videoKind) === v ? 'selected' : ''}>${t}</option>`).join('')}
-            </select>
-            <label style="margin-left:10px"><input id="cAlbums" type="checkbox" ${ck('albums')}> 下载图集</label>
-            <label style="margin-left:10px">视频最长 <input id="cMaxDur" type="number" min="0" value="${Number(st.maxDur) || 0}" style="width:64px"> 秒（0 不限）</label></span></div>
-        <div class="panel-row"><span class="k">保存方式</span>
-          <span class="v"><label><input id="cByYear" type="checkbox" ${ck('byYear')}> 分年度</label>
-            <label style="margin-left:10px"><input id="cByQuarter" type="checkbox" ${ck('byQuarter')}> 分季度</label>
-            <label style="margin-left:10px"><input id="cSetTime" type="checkbox" ${ck('setFileTime')}> 文件时间=发布时间</label>
-            <label style="margin-left:10px"><input id="cCover" type="checkbox" ${ck('cover')}> 存封面</label>
-            <label style="margin-left:10px"><input id="cMusic" type="checkbox" ${ck('music')}> 存原声</label></span></div>
-        <div class="panel-row"><span class="k">文件名模板</span>
-          <span class="v"><input id="cTpl" value="${esc(st.tpl || '%ID_%Desc')}" style="width:190px"> 文案保留 <input id="cDescLen" type="number" min="0" max="200" value="${st.descLen === undefined ? 88 : Number(st.descLen) || 0}" style="width:60px"> 字
-            <label style="margin-left:10px"><input id="cStrip" type="checkbox" ${ck('strip')}> 去掉 # @ 符号</label></span></div>
-        <div class="panel-row"><span class="k">采集节奏</span>
-          <span class="v">请求间隔 <input id="cGap" type="number" min="300" max="8000" step="100" value="${Number(st.gap) || 1200}" style="width:80px"> 毫秒（越大越慢越稳）
-            <label style="margin-left:10px"><input id="cSkip" type="checkbox" ${ck('skipExisting')}> 已下载跳过</label>
-            <label style="margin-left:10px"><input id="cForce" type="checkbox" ${ck('forceAll')}> 强制翻完所有作品</label></span></div>
-        <div class="muted" style="font-size:11px;padding:0 18px 8px">模板标签：%ID %Desc %Author %Date %Year %Month %Day %Time %Ratio %Digg %Comment %Collect %Share · 分年/季目录与旧工具一致：作者/2026年/第4季度/</div>
-        <div class="panel-row"><span class="k">开始</span>
-          <span class="v"><button class="btn" id="collectGo">开始采集</button>
-          <button class="btn ghost" id="collectStop">停止</button>
-          <span class="muted" id="collectSum" style="margin-left:8px"></span></span></div>
+        <div class="panel cl-panel">
+          <div class="cl-head"><span class="nm2">作者</span><span class="ds">作品文案</span><span class="du">时长</span><span class="stt2">下载状态</span></div>
+          <div class="cl-body" id="collectList"><div class="muted cl-empty">还没有下载记录</div></div>
+        </div>
       </div>
-      <div class="panel" style="margin-top:14px">
-        <div class="panel-row"><span class="k">采集列表（作者）</span><span class="v muted" id="caSum">加载中…</span>
-          <button class="btn sm" id="caAll">开始采集全部</button>
-          <button class="btn sm ghost" id="caPending" style="margin-left:6px">续采未完成</button>
-          <button class="btn sm ghost" id="caStop" style="margin-left:6px">停止</button>
-          <button class="btn sm ghost" id="caReset" style="margin-left:6px">重置状态</button></div>
-        <div class="muted" style="font-size:11px;padding:0 18px 6px">对列表里每位作者翻完所有作品：本地已有（按作品 ID 或现有文件去重）自动跳过，新作品按上面「保存方式」分年/季存进该作者现有目录</div>
-        <div class="collect-log" id="caList" style="max-height:300px;overflow:auto"><div class="muted" style="padding:2px 0">加载中…</div></div>
-      </div>
-      <div class="panel" style="margin-top:14px">
-        <div class="panel-row"><span class="k">下载列表</span><span class="v muted" id="collectListSum">最近 400 条</span><button class="btn sm ghost" id="collectListClear">清空记录</button></div>
-        <div class="collect-log" id="collectList" style="max-height:260px;overflow:auto"><div class="muted" style="padding:2px 0">还没有记录</div></div>
-      </div>
-      <div class="panel" style="margin-top:14px">
-        <div class="panel-row"><span class="k">采集记录</span><span class="v muted">按时间倒序，最多显示 300 条</span></div>
-        <div class="collect-log" id="collectLog"><div class="muted" style="padding:2px 0">还没有记录</div></div>
-      </div>
+      <details class="panel cl-more">
+        <summary>按链接采集（作者主页 / 单个作品，临时采几条）</summary>
+        <div style="padding:4px 16px 14px">
+          <textarea id="collectInput" class="collect-input" rows="3" spellcheck="false" placeholder="https://www.douyin.com/user/MS4wLjAB...   ← 作者主页&#10;https://www.douyin.com/video/7603908267895387569   ← 单个作品&#10;也支持 v.douyin.com 短链和整段分享文案"></textarea>
+          <div style="margin-top:8px;display:flex;align-items:center;gap:10px"><button class="btn sm" id="collectGo">采集链接</button><span class="muted" id="collectSum"></span></div>
+        </div>
+      </details>
     </div>`;
-
-  const log = $('#collectLog');
-  const line = (txt, cls) => {
-    if (!log) return;
-    const first = log.querySelector('.muted');
-    if (first) first.remove();
-    const d = document.createElement('div');
-    d.className = 'collect-line ' + (cls || '');
-    d.textContent = txt;
-    log.prepend(d);
-    while (log.children.length > 300) log.lastElementChild.remove();
-  };
-  const formValues = () => ({
-    maxNew: Math.max(0, Number($('#cMaxNew').value) || 0),
-    startDate: $('#cStart').value || '',
-    endDate: $('#cEnd').value || '',
-    videoKind: Number($('#cKind').value) || 0,
-    albums: $('#cAlbums').checked,
-    maxDur: Math.max(0, Number($('#cMaxDur').value) || 0),
-    byYear: $('#cByYear').checked,
-    byQuarter: $('#cByQuarter').checked,
-    setFileTime: $('#cSetTime').checked,
-    cover: $('#cCover').checked,
-    music: $('#cMusic').checked,
-    tpl: $('#cTpl').value.trim() || '%ID_%Desc',
-    descLen: Math.max(0, Math.min(200, Number($('#cDescLen').value) || 0)),
-    strip: $('#cStrip').checked,
-    gap: Math.max(300, Math.min(8000, Number($('#cGap').value) || 1200)),
-    skipExisting: $('#cSkip').checked,
-    forceAll: $('#cForce').checked,
-  });
-  // 任何一项改动即保存，下次打开/重启沿用
-  let saveTimer = 0;
-  $('#page').querySelectorAll('.panel input, .panel select').forEach((el) => {
-    if (el.id === 'collectInput') return;
-    el.addEventListener('change', () => {
-      clearTimeout(saveTimer);
-      saveTimer = setTimeout(() => window.idy.collectSettings(formValues()).catch(() => { }), 150);
-    });
-  });
 
   const fmtDur = (ms) => {
     const sec = Math.round((Number(ms) || 0) / 1000);
-    if (!sec) return '图集';
+    if (!sec) return '—';
     return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0');
   };
-  const paintList = async () => {
-    const box = $('#collectList');
-    if (!box) return;
-    const rows = await window.idy.collectRecent().catch(() => []);
-    const sum = $('#collectListSum');
-    if (sum) sum.textContent = rows.length ? `${rows.length} 条 · 成功 ${rows.filter((r) => r.status === 'done').length} · 失败 ${rows.filter((r) => r.status === 'fail').length}` : '最近 400 条';
-    if (!rows.length) { box.innerHTML = '<div class="muted" style="padding:2px 0">还没有记录</div>'; return; }
-    box.innerHTML = '';
-    for (const r of rows) {
-      const d = document.createElement('div');
-      d.className = 'collect-line ' + (r.status === 'done' ? 'ok' : 'bad');
-      const t = new Date(r.at || Date.now());
-      const hm = String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0');
-      const head = `${hm} ${r.status === 'done' ? '✓' : '✕'} ${r.author || ''} · ${fmtDur(r.durationMs)} · `;
-      d.textContent = head + String(r.desc || '').slice(0, 56) + (r.status === 'done' ? '' : ' · ' + (r.reason || '失败'));
-      box.appendChild(d);
-    }
-  };
-  paintList();
 
-  window.idy.onCollect((p) => {
-    if (!$('#collectLog')) return;
-    const sum = $('#collectSum');
-    if (sum) sum.textContent = `下载 ${p.downloaded || 0} · 跳过 ${p.skipped || 0} · 失败 ${p.failed || 0}`;
-    if (p.type === 'done') return;
-    if (p.ok === false) line(`✕ ${p.author || p.target || ''} ${p.reason || '失败'}`, 'bad');
-    else if (p.skipped) line(`· 已存在 ${p.author || ''} ${String(p.title || '').slice(0, 40)}`);
-    else if (p.summary) line(`✓ ${p.author || p.target} ${p.summary}`, 'ok');
-    else line(`✓ ${p.author || ''} ${String(p.title || p.target || '').slice(0, 46)}`, 'ok');
-  });
-
-  const running = (on) => {
-    $('#collectGo').disabled = on;
-    $('#collectStop').disabled = !on;
-    $('#collectState').textContent = on ? '采集中…' : '空闲';
-  };
-  running(false);
-
-  $('#collectGo').onclick = async () => {
-    const text = $('#collectInput').value.trim();
-    if (!text) return toast('先粘贴链接');
-    const sv = formValues();
-    await window.idy.collectSettings(sv).catch(() => { });
-    running(true);
-    $('#collectSum').textContent = '正在识别链接…';
-    const r = await window.idy.dyCollect({ text, limit: sv.maxNew, skipExisting: sv.skipExisting }).catch((err) => ({ ok: false, error: err.message }));
-    running(false);
-    paintList();
-    if (!r || !r.ok) {
-      $('#collectSum').textContent = '';
-      return toast('采集失败：' + ((r && r.error) || '未知原因'));
-    }
-    $('#collectSum').textContent = `下载 ${r.downloaded} · 跳过 ${r.skipped} · 失败 ${r.failed}`;
-    toast(`采集完成：下载 ${r.downloaded} 条`);
-    await refreshState();
-  };
-  $('#collectStop').onclick = async () => { await window.idy.dyCollectStop(); toast('已请求停止，当前这条下完就收手'); };
-  $('#collectListClear').onclick = async () => { await window.idy.collectRecentClear().catch(() => { }); paintList(); toast('已清空下载列表'); };
-
-  // —— 采集列表（作者）全量采集：状态来自主进程 collect-authors.json，轮询刷新 ——
-  const caState = { items: [], running: false };
+  // —— 左：采集列表（作者）——
+  let caItems = [];
+  let caRunning = false;
+  const picked = new Set();
   const caDetail = (a) => {
     if (a.group && !a.dirRel) return ['', '虚拟分组，跳过'];
-    if (!a.secUid) return ['✕', '缺 SEC_UID，跳过'];
-    if (a.status === 'running') return ['…', '采集中'];
+    if (!a.secUid) return ['', '缺 SEC_UID，跳过'];
+    if (a.status === 'running') return ['run', `读取第 ${a.page || 1} 页作品列表${a.fresh ? ` · 新采 ${a.fresh}` : ''}`];
     if (a.status === 'wait') return ['', '等待采集'];
-    if (a.status === 'done') return ['✓', a.fresh ? `新采 ${a.fresh} · 跳过 ${a.skipped || 0}` + (a.failed ? ` · 失败 ${a.failed}` : '') : '已是最新'];
-    if (a.status === 'fail') return ['✕', String(a.reason || '失败').slice(0, 60)];
-    return ['', '未采集'];
+    if (a.status === 'done') {
+      if (!a.fresh) return ['ok', `采集完毕，没有新作品${a.failed ? `（失败 ${a.failed}）` : ''}`];
+      return ['ok', `采集完毕，共 ${a.fresh} 新作品，下载成功 ${a.fresh} 个${a.failed ? `（失败 ${a.failed}）` : ''}`];
+    }
+    if (a.status === 'fail') return ['bad', `✕ ${String(a.reason || '失败').slice(0, 60)}`];
+    return ['', '等待采集'];
   };
   const paintAuthors = () => {
     const box = $('#caList');
     if (!box) return;
-    const items = caState.items || [];
-    const avail = items.filter((a) => a.secUid && a.dirRel);
+    const avail = caItems.filter((a) => a.secUid && a.dirRel);
     const sum = $('#caSum');
-    if (sum) sum.textContent = `共 ${items.length} 位 · 可采 ${avail.length} · 完成 ${avail.filter((a) => a.status === 'done').length} · 失败 ${avail.filter((a) => a.status === 'fail').length}`;
+    if (sum) sum.textContent = `共 ${caItems.length} 位 · 可采 ${avail.length} · 完成 ${avail.filter((a) => a.status === 'done').length} · 失败 ${avail.filter((a) => a.status === 'fail').length}`;
+    const ps = $('#clPickSum');
+    if (ps) ps.textContent = `选中 ${avail.filter((a) => picked.has(a.id)).length} / ${avail.length}`;
+    const chk = $('#clAllChk');
+    if (chk) chk.checked = avail.length > 0 && avail.every((a) => picked.has(a.id));
+    const top = box.scrollTop;
     box.innerHTML = '';
-    for (const a of items) {
-      const [icon, txt] = caDetail(a);
-      const d = document.createElement('div');
-      d.className = 'collect-line ' + (icon === '✕' ? 'bad' : icon === '✓' ? 'ok' : '');
-      d.textContent = `${icon ? icon + ' ' : ''}${a.name} · 本地 ${a.workCount || 0} 条${a.dirRel ? ' → ' + a.dirRel : ''} · ${txt}`;
-      box.appendChild(d);
+    if (!caItems.length) { box.innerHTML = '<div class="muted cl-empty">没有作者</div>'; return; }
+    for (const a of caItems) {
+      const [cls, txt] = caDetail(a);
+      const usable = !!(a.secUid && a.dirRel);
+      const row = document.createElement('div');
+      row.className = 'cl-row' + (a.status === 'running' ? ' running' : '') + (usable ? '' : ' dim');
+      row.dataset.id = a.id;
+      const cb = document.createElement('input');
+      cb.type = 'checkbox'; cb.className = 'pi'; cb.disabled = !usable; cb.checked = usable && picked.has(a.id);
+      const nm = document.createElement('div'); nm.className = 'nm';
+      const nmT = document.createElement('div'); nmT.className = 'nm-t'; nmT.textContent = a.name;
+      const nmS = document.createElement('div'); nmS.className = 'nm-s';
+      nmS.textContent = (a.dirRel ? `→ ${a.dirRel}` : (a.group || '—')) + ` · 本地 ${a.workCount || 0} 条`;
+      nm.appendChild(nmT); nm.appendChild(nmS);
+      const st = document.createElement('div');
+      st.className = 'stt ' + (cls === 'ok' ? 'cl-st-ok' : cls === 'run' ? 'cl-st-run' : cls === 'bad' ? 'cl-st-bad' : 'cl-st-wait');
+      st.textContent = txt; st.title = txt;
+      row.appendChild(cb); row.appendChild(nm); row.appendChild(st);
+      box.appendChild(row);
     }
+    box.scrollTop = top;
   };
   const refreshAuthors = async () => {
     const r = await window.idy.collectList().catch(() => null);
     if (!r || !$('#caList')) return;
-    caState.items = r.items || [];
-    caState.running = !!r.running;
-    $('#caAll').disabled = caState.running;
-    $('#caPending').disabled = caState.running;
-    $('#caStop').disabled = !caState.running;
+    const first = !caItems.length;
+    caItems = r.items || [];
+    caRunning = !!r.running;
+    if (first) for (const a of caItems) if (a.secUid && a.dirRel) picked.add(a.id);
+    const ids = new Set(caItems.map((a) => a.id));
+    for (const id of [...picked]) if (!ids.has(id)) picked.delete(id);
+    $('#caAll').disabled = caRunning;
+    $('#caPending').disabled = caRunning;
+    $('#caPick').disabled = caRunning;
+    $('#caStop').disabled = !caRunning;
+    const cs = $('#colState');
+    if (cs) cs.textContent = caRunning ? '采集中…' : '空闲';
     paintAuthors();
   };
+  $('#caList').onclick = (e) => {
+    const row = e.target.closest('.cl-row');
+    if (!row) return;
+    const a = caItems.find((x) => x.id === row.dataset.id);
+    if (!a || !a.secUid || !a.dirRel) return;
+    const on = e.target.tagName === 'INPUT' ? e.target.checked : !picked.has(a.id);
+    if (on) picked.add(a.id); else picked.delete(a.id);
+    paintAuthors();
+  };
+  $('#clAllChk').onchange = (e) => {
+    picked.clear();
+    if (e.target.checked) for (const a of caItems) if (a.secUid && a.dirRel) picked.add(a.id);
+    paintAuthors();
+  };
+
+  // —— 右：下载列表（逐条实时更新）——
+  let recentRows = [];
+  const paintRecent = () => {
+    const box = $('#collectList');
+    if (!box) return;
+    if (!recentRows.length) { box.innerHTML = '<div class="muted cl-empty">还没有下载记录</div>'; return; }
+    const top = box.scrollTop;
+    box.innerHTML = '';
+    for (const r of recentRows.slice(0, 200)) {
+      const row = document.createElement('div'); row.className = 'cl-row';
+      const nm = document.createElement('div'); nm.className = 'nm2'; nm.textContent = r.author || '';
+      const ds = document.createElement('div'); ds.className = 'ds';
+      ds.textContent = r.desc || `（${r.kind === 'album' ? '图集' : r.awemeId ? '视频' : '作品'} ${r.awemeId || ''}）`;
+      ds.title = r.desc || '';
+      const du = document.createElement('div'); du.className = 'du'; du.textContent = fmtDur(r.durationMs);
+      const st = document.createElement('div');
+      let txt = '下载中…', cls = 'cl-st-run';
+      if (r.status === 'done') { txt = '下载成功'; cls = 'cl-st-ok'; }
+      else if (r.status === 'fail') { txt = r.reason ? `失败：${r.reason}` : '下载失败'; cls = 'cl-st-bad'; }
+      st.className = 'stt2 ' + cls; st.textContent = txt; st.title = txt;
+      row.appendChild(nm); row.appendChild(ds); row.appendChild(du); row.appendChild(st);
+      box.appendChild(row);
+    }
+    box.scrollTop = top;
+  };
+  const refreshRecent = async () => {
+    recentRows = (await window.idy.collectRecent().catch(() => [])) || [];
+    if ($('#collectList')) paintRecent();
+  };
+  window.idy.onCollectItem((e) => {
+    if (!$('#collectList') || !e) return;
+    const i = recentRows.findIndex((x) => x.rid && x.rid === e.rid);
+    if (i >= 0) recentRows[i] = e; else recentRows.unshift(e);
+    if (recentRows.length > 400) recentRows.length = 400;
+    paintRecent();
+  });
+  window.idy.onCollectAuthor((a) => {
+    if (!$('#caList') || !a || !a.id) return;
+    const i = caItems.findIndex((x) => x.id === a.id);
+    if (i >= 0) { caItems[i] = { ...caItems[i], ...a }; paintAuthors(); }
+  });
+  window.idy.onCollect((p) => { if ($('#caList') && (p.type === 'done' || p.summary)) refreshAuthors(); });
+
   let pollTimer = 0;
   const ensurePoll = () => {
     clearInterval(pollTimer);
-    pollTimer = setInterval(() => { if (!$('#caList')) clearInterval(pollTimer); else if (caState.running) refreshAuthors(); }, 2500);
+    pollTimer = setInterval(() => {
+      if (!$('#caList')) { clearInterval(pollTimer); return; }
+      if (caRunning) refreshAuthors();
+    }, 1200);
   };
-  refreshAuthors().then(ensurePoll);
-  window.idy.onCollect((p) => { if ($('#caList') && (p.type === 'done' || p.summary)) refreshAuthors(); });
-
-  $('#caAll').onclick = async () => {
-    const total = (caState.items || []).filter((a) => a.secUid && a.dirRel).length;
-    if (!total) return toast('采集列表里没有带 SEC_UID 的作者');
-    const sv = formValues();
-    if (!confirm(`采集列表里全部 ${total} 位作者的所有作品？\n\n· 已下载的自动跳过（按作品 ID / 现有文件去重）\n· 新作品按当前保存方式（${sv.byYear ? '分年' : '不分年'}${sv.byQuarter ? '、分季度' : ''}）存进各自现有目录\n· 按当前请求间隔慢速翻页，可随时停止；下次点「续采未完成」接着采`)) return;
-    await window.idy.collectSettings(sv).catch(() => { });
-    const r = await window.idy.collectAll({ onlyPending: false }).catch((e) => ({ ok: false, error: e.message }));
-    if (!r || !r.ok) return toast('启动失败：' + ((r && r.error) || '未知原因'));
-    toast(`已开始采集 ${r.started} 位作者`);
-    await refreshAuthors();
-    ensurePoll();
-  };
-  $('#caPending').onclick = async () => {
-    const sv = formValues();
-    await window.idy.collectSettings(sv).catch(() => { });
-    const r = await window.idy.collectAll({ onlyPending: true }).catch((e) => ({ ok: false, error: e.message }));
+  const startCollect = async (opts, tip) => {
+    const r = await window.idy.collectAll(opts).catch((e) => ({ ok: false, error: e.message }));
     if (!r || !r.ok) return toast((r && r.error) || '启动失败');
-    toast(`继续采集 ${r.started} 位未完成作者`);
+    toast(tip(r));
     await refreshAuthors();
+    await refreshRecent();
     ensurePoll();
   };
+  $('#caAll').onclick = async () => {
+    const total = caItems.filter((a) => a.secUid && a.dirRel).length;
+    if (!total) return toast('采集列表里没有带 SEC_UID 的作者');
+    if (!confirm(`采集列表里全部 ${total} 位作者的所有作品？\n\n· 已下载的自动跳过（按作品 ID / 现有文件去重）\n· 新作品按「采集设置」分年/季存入各自现有目录\n· 按设置的请求间隔慢速翻页，可随时停止；下次点「续采未完成」接着采`)) return;
+    startCollect({ onlyPending: false }, (r) => `已开始采集 ${r.started} 位作者`);
+  };
+  $('#caPick').onclick = async () => {
+    const ids = caItems.filter((a) => a.secUid && a.dirRel && picked.has(a.id)).map((a) => a.id);
+    if (!ids.length) return toast('先勾选作者');
+    if (!confirm(`采集选中的 ${ids.length} 位作者的所有作品？\n\n· 已下载的自动跳过 · 新作品分年/季存入各自现有目录 · 可随时停止`)) return;
+    startCollect({ onlyPending: false, authorIds: ids }, (r) => `已开始采集 ${r.started} 位作者`);
+  };
+  $('#caPending').onclick = () => startCollect({ onlyPending: true }, (r) => `继续采集 ${r.started} 位未完成作者`);
   $('#caStop').onclick = async () => { await window.idy.dyCollectStop(); toast('已请求停止，当前这条下完就收手'); };
   $('#caReset').onclick = async () => { await window.idy.collectStateReset().catch(() => { }); await refreshAuthors(); toast('已重置采集状态'); };
+  $('#colSettingsBtn').onclick = () => { settingsSec = 'collect'; location.hash = '#/settings'; };
+
+  // —— 按链接临时采集（折叠）——
+  $('#collectGo').onclick = async () => {
+    const text = $('#collectInput').value.trim();
+    if (!text) return toast('先粘贴链接');
+    const btn = $('#collectGo');
+    btn.disabled = true;
+    $('#collectSum').textContent = '采集中…';
+    const r = await window.idy.dyCollect({ text }).catch((err) => ({ ok: false, error: err.message }));
+    btn.disabled = false;
+    if (!r || !r.ok) { $('#collectSum').textContent = ''; return toast('采集失败：' + ((r && r.error) || '未知原因')); }
+    $('#collectSum').textContent = `下载 ${r.downloaded} · 跳过 ${r.skipped} · 失败 ${r.failed}`;
+    toast(`采集完成：下载 ${r.downloaded} 条`);
+    await refreshRecent();
+    await refreshAuthors();
+  };
+
+  refreshAuthors();
+  refreshRecent();
+  ensurePoll();
 }
 
 let authorFilter = { q: '', sort: 'recent', subscribedOnly: false, hasNew: false };

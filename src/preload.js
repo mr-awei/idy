@@ -194,6 +194,7 @@ contextBridge.exposeInMainWorld('idy', {
   collectAll: (opt) => ipcRenderer.invoke('collect:all', opt),
   collectStateReset: () => ipcRenderer.invoke('collect:stateReset'),
   onCollectAuthor: sub('collect:author'),
+  onCollectItem: sub('collect:item'),
   authorIds: (opt) => ipcRenderer.invoke('authors:ids', opt),
   onCollect: sub('collect:progress'),
   dyCatchUp: () => ipcRenderer.invoke('dy:catchUp'),

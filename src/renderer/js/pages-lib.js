@@ -49,9 +49,14 @@ async function renderHistory() {
   };
 }
 
+// 设置页当前分组（采集页「采集设置」按钮会先把它设成 collect 再跳过来）
+let settingsSec = 'look';
 async function renderSettings() {
   const s = STATE.stats;
   const dy = await window.idy.dyStatus().catch(() => ({ loggedIn: false, syncedAt: 0, authors: 0 }));
+  const cs = await window.idy.collectSettings().catch(() => ({}));
+  const csec = (k) => `set-sec${settingsSec === k ? '' : ' hidden'}`;
+  const ck = (k) => (cs[k] ? 'checked' : '');
   const mi = window.idy.mpv.infoSync();
   const engine = mi && mi.available
     ? `libmpv · ${String(mi.bin || 'mpv.exe').split(/[\\/]/).pop()}`
@@ -59,14 +64,11 @@ async function renderSettings() {
   $('#page').innerHTML = `<div class="me-wrap" style="max-width:960px">
     <div class="feed-title"><h2>设置</h2><div class="desc">按用途分组，常用项前置</div></div>
     <div class="set-tabs" id="setTabs">
-      <button data-sec-btn="look" class="on">外观与播放</button>
-      <button data-sec-btn="data">素材与索引</button>
-      <button data-sec-btn="dy">抖音与作者</button>
-      <button data-sec-btn="store">存储与备份</button>
-      <button data-sec-btn="adv">高级与诊断</button>
+      ${[['look', '外观与播放'], ['data', '素材与索引'], ['dy', '抖音与作者'], ['collect', '采集设置'], ['store', '存储与备份'], ['adv', '高级与诊断']]
+        .map(([k, t]) => `<button data-sec-btn="${k}" class="${settingsSec === k ? 'on' : ''}">${t}</button>`).join('')}
     </div>
 
-    <div class="set-sec" data-sec="look"><div class="panel" style="margin-top:10px">
+    <div class="${csec('look')}" data-sec="look"><div class="panel" style="margin-top:10px">
       <div class="panel-row"><span class="k">主题</span><span class="v" id="themeVal">${document.documentElement.dataset.theme === 'dark' ? '深色' : '浅色'}</span><button class="btn sm ghost" id="themeRow">切换</button></div>
       <div class="panel-row"><span class="k">主题色</span><span class="v">强调色，影响按钮与高亮</span>
         <span class="palette" id="palette">${['', '#e5484d', '#0d9488', '#7c3aed', '#c2410c', '#2563eb'].map((c) => `<i data-accent="${c}" style="background:${c || 'var(--ink)'}" class="${(localStorage.getItem('idy-accent') || '') === c ? 'on' : ''}"></i>`).join('')}</span>
@@ -80,7 +82,7 @@ async function renderSettings() {
       <div class="panel-row"><span class="k">版本</span><span class="v">0.1.0-dev · schema v1</span></div>
     </div></div>
 
-    <div class="set-sec hidden" data-sec="data"><div class="panel" style="margin-top:10px">
+    <div class="${csec('data')}" data-sec="data"><div class="panel" style="margin-top:10px">
       <div class="panel-row"><span class="k">素材根目录</span><span class="v">${esc(STATE.sourceRoot || '未设置')}${s.rootExists === false ? ' · <b style="color:#e5484d">不可读</b>' : ''}</span><button class="btn sm" id="rootBtn">选择目录</button></div>
       <div class="panel-row"><span class="k">数据目录</span><span class="v">${esc(STATE.dataDir)}</span><button class="btn sm ghost" id="dataDirBtn">打开</button></div>
       <div class="panel-row"><span class="k">素材体积</span><span class="v">${fmtBytes((s.bytes || 0))}</span></div>
@@ -94,7 +96,7 @@ async function renderSettings() {
       <div class="panel-row"><span class="k">数据体检</span><span class="v">索引/缓存/日志一次检查，给出修复建议</span><button class="btn sm ghost" id="healthBtn">打开</button></div>
     </div></div>
 
-    <div class="set-sec hidden" data-sec="dy"><div class="panel" style="margin-top:10px">
+    <div class="${csec('dy')}" data-sec="dy"><div class="panel" style="margin-top:10px">
       <div class="panel-row"><span class="k">作者资料采集</span><span class="v" id="setDyVal">${dy.syncedAt ? '上次采集 ' + new Date(dy.syncedAt).toLocaleString() : '尚未采集'} · 头像/简介/抖音号按需补齐</span><button class="btn sm" id="dySyncAll">采集/更新</button><button class="btn sm ghost hidden" id="dyStop" style="margin-left:6px">停止</button></div>
       <div class="panel-row"><span class="k">图集背景音乐</span><span class="v" id="musicVal">--</span><button class="btn sm" id="musicBtn">采集音乐</button><button class="btn sm ghost hidden" id="musicStopBtn" style="margin-left:6px">停止</button></div>
       <div class="panel-row"><span class="k">作者置顶补齐</span><span class="v" id="pinsVal">慢速逐位作者拉取，失败会给出原因</span><button class="btn sm" id="pinsBtn">补齐置顶</button><button class="btn sm ghost hidden" id="pinsStop" style="margin-left:6px">停止</button><button class="btn sm ghost" id="pinsBulk" style="margin-left:6px">批量粘链接</button></div>
@@ -106,7 +108,29 @@ async function renderSettings() {
       <div id="probeList" style="padding:2px 18px 12px"></div>
     </div></div>
 
-    <div class="set-sec hidden" data-sec="store"><div class="panel" style="margin-top:10px">
+    <div class="${csec('collect')}" data-sec="collect"><div class="panel" style="margin-top:10px">
+      <div class="panel-row"><span class="k">每位作者最多新采</span><span class="v"><input id="csMaxNew" type="number" min="0" step="1" value="${Number(cs.maxNew) || 0}" style="width:84px"> 条 · 0 表示不限（已下载的不计数）</span></div>
+      <div class="panel-row"><span class="k">发布时间范围</span><span class="v"><input id="csStart" type="date" value="${esc(cs.startDate || '')}"> 至 <input id="csEnd" type="date" value="${esc(cs.endDate || '')}"> <span class="muted">留空不限 · 翻到起始日期之前自动停</span></span></div>
+      <div class="panel-row"><span class="k">作品类型</span><span class="v"><select id="csKind" class="select">
+          ${[[0, '横竖均采 + 图集'], [1, '仅横屏视频'], [2, '仅竖屏视频'], [3, '只采图集']].map(([v, t]) => `<option value="${v}" ${Number(cs.videoKind) === v ? 'selected' : ''}>${t}</option>`).join('')}
+        </select>
+        <label style="margin-left:12px"><input id="csAlbums" type="checkbox" ${ck('albums')}> 下载图集</label>
+        <label style="margin-left:12px">视频最长 <input id="csMaxDur" type="number" min="0" value="${Number(cs.maxDur) || 0}" style="width:64px"> 秒（0 不限）</label></span></div>
+      <div class="panel-row"><span class="k">保存方式</span><span class="v">
+        <label><input id="csByYear" type="checkbox" ${ck('byYear')}> 分年度</label>
+        <label style="margin-left:12px"><input id="csByQuarter" type="checkbox" ${ck('byQuarter')}> 分季度</label>
+        <label style="margin-left:12px"><input id="csSetTime" type="checkbox" ${ck('setFileTime')}> 文件时间=发布时间</label>
+        <label style="margin-left:12px"><input id="csCover" type="checkbox" ${ck('cover')}> 存封面（缓存目录）</label>
+        <label style="margin-left:12px"><input id="csMusic" type="checkbox" ${ck('music')}> 存原声 mp3</label></span></div>
+      <div class="panel-row"><span class="k">文件名模板</span><span class="v"><input id="csTpl" value="${esc(cs.tpl || '%ID_%Desc')}" style="width:190px"> 文案保留 <input id="csDescLen" type="number" min="0" max="200" value="${cs.descLen === undefined ? 88 : Number(cs.descLen) || 0}" style="width:60px"> 字
+        <label style="margin-left:12px"><input id="csStrip" type="checkbox" ${ck('strip')}> 去掉 # @ 符号</label></span></div>
+      <div class="panel-row"><span class="k">采集节奏</span><span class="v">请求间隔 <input id="csGap" type="number" min="300" max="8000" step="100" value="${Number(cs.gap) || 1200}" style="width:80px"> 毫秒（越大越慢越稳，1200 = 默认）
+        <label style="margin-left:12px"><input id="csSkip" type="checkbox" ${ck('skipExisting')}> 已下载跳过</label>
+        <label style="margin-left:12px"><input id="csForce" type="checkbox" ${ck('forceAll')}> 强制翻完所有作品</label></span></div>
+      <div class="muted" style="font-size:11px;padding:4px 18px 12px;line-height:1.7">模板标签：%ID %Desc %Author %Date %Year %Month %Day %Time %Ratio %Digg %Comment %Collect %Share · 分年/季目录与旧工具一致：作者/2026年/第4季度/ID_文案.mp4；图集为 ID_文案/0001.jpg + 原声.mp3 · 改动即保存，采集页生效</div>
+    </div></div>
+
+    <div class="${csec('store')}" data-sec="store"><div class="panel" style="margin-top:10px">
       <div class="panel-row"><span class="k">存储分析</span><span class="v">按作者与类型统计，检测重复文件</span><button class="btn sm ghost" id="storageBtn">查看</button></div>
       <div class="panel-row"><span class="k">缓存管理</span><span class="v" id="cacheVal">--</span><button class="btn sm ghost" id="cacheRefresh">刷新</button></div>
       <div class="panel-row" style="border-top:0"><span class="k" style="width:200px">清理缓存</span><span class="v">${''}</span>
@@ -125,7 +149,7 @@ async function renderSettings() {
       <div class="panel-row"><span class="k">搜索历史</span><span class="v" id="histVal">--</span><button class="btn sm ghost" id="histClear">清空</button></div>
     </div></div>
 
-    <div class="set-sec hidden" data-sec="adv"><div class="panel" style="margin-top:10px">
+    <div class="${csec('adv')}" data-sec="adv"><div class="panel" style="margin-top:10px">
       <div class="panel-row"><span class="k">任务中心</span><span class="v">扫描 / 同步 / 置顶 / 查重 / 备份的进度与取消</span><button class="btn sm ghost" id="taskOpen">打开</button></div>
       <div class="panel-row"><span class="k">运行错误</span><span class="v" id="errVal">--</span><button class="btn sm ghost" id="errBtn">刷新</button><button class="btn sm ghost" id="errOpenBtn">定位日志</button><button class="btn sm ghost" id="errClearBtn">清空</button></div>
       <div id="errList" style="padding:0 18px 12px"></div>
@@ -135,9 +159,34 @@ async function renderSettings() {
   </div>`;
   // 设置分组：只有外观组默认展开，避免一屏塞满
   $$('[data-sec-btn]').forEach((b) => b.onclick = () => {
+    settingsSec = b.dataset.secBtn;
     $$('[data-sec-btn]').forEach((x) => x.classList.toggle('on', x === b));
     $$('[data-sec]').forEach((s) => s.classList.toggle('hidden', s.dataset.sec !== b.dataset.secBtn));
   });
+  // 采集设置：改动即保存
+  const csPatch = () => ({
+    maxNew: Math.max(0, Number($('#csMaxNew').value) || 0),
+    startDate: $('#csStart').value || '',
+    endDate: $('#csEnd').value || '',
+    videoKind: Number($('#csKind').value) || 0,
+    albums: $('#csAlbums').checked,
+    maxDur: Math.max(0, Number($('#csMaxDur').value) || 0),
+    byYear: $('#csByYear').checked,
+    byQuarter: $('#csByQuarter').checked,
+    setFileTime: $('#csSetTime').checked,
+    cover: $('#csCover').checked,
+    music: $('#csMusic').checked,
+    tpl: $('#csTpl').value.trim() || '%ID_%Desc',
+    descLen: Math.max(0, Math.min(200, Number($('#csDescLen').value) || 0)),
+    strip: $('#csStrip').checked,
+    gap: Math.max(300, Math.min(8000, Number($('#csGap').value) || 1200)),
+    skipExisting: $('#csSkip').checked,
+    forceAll: $('#csForce').checked,
+  });
+  $$('[data-sec="collect"] input, [data-sec="collect"] select').forEach((el) => el.addEventListener('change', async () => {
+    const r = await window.idy.collectSettings(csPatch()).catch(() => null);
+    if (r && $('#csByQuarter')) $('#csByQuarter').checked = !!r.byQuarter;   // 不分年时季度会被强制关掉
+  }));
   $('#dataDirBtn').onclick = () => window.idy.reveal(STATE.dataDir);
   $('#shortcutBtn').onclick = () => showHelp();
   $('#healthBtn').onclick = () => { location.hash = '#/health'; };

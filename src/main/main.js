@@ -1428,15 +1428,27 @@ app.whenReady().then(async () => {
     config.set('collectSettings', merged);
     return collectSettings();
   });
-  // 「下载列表」= 最近 400 条采集/下载记录，落盘，重启还能看
+  // 「下载列表」= 最近 400 条采集/下载记录，落盘，重启还能看；每条带 rid，供界面按条实时更新
   const RECENT_FILE = path.join(DATA_DIR, 'collect-recent.json');
   let collectRecent = [];
   try { collectRecent = JSON.parse(fs.readFileSync(RECENT_FILE, 'utf8')) || []; } catch { collectRecent = []; }
+  // 上次异常退出时残留的「下载中」改成失败，别一直转圈
+  for (const r of collectRecent) if (r && r.status === 'downloading') { r.status = 'fail'; r.reason = '上次下载中断'; }
   let recentDirty = false;
+  let recentSeq = 0;
   function recentPush(row) {
-    collectRecent.unshift(row);
+    const e = { rid: 'r' + (++recentSeq) + '_' + Date.now(), at: Date.now(), ...row };
+    collectRecent.unshift(e);
     if (collectRecent.length > 400) collectRecent.length = 400;
     recentDirty = true;
+    try { broadcast('collect:item', { ...e }); } catch { }
+    return e;
+  }
+  function recentUpdate(e, patch) {
+    if (!e) return;
+    Object.assign(e, patch, { at: Date.now() });
+    recentDirty = true;
+    try { broadcast('collect:item', { ...e }); } catch { }
   }
   function recentSave() {
     if (!recentDirty) return;
@@ -1478,9 +1490,11 @@ app.whenReady().then(async () => {
     const wanted = allow ? list.filter((a) => allow.has(a.id)) : list;
     const picked = onlyPending ? wanted.filter((a) => a.status !== 'done') : wanted;
     if (!picked.length) return { ok: false, error: onlyPending ? '没有未完成的作者（可点「全部重采」）' : '采集列表里没有带 SEC_UID 的作者' };
-    for (const a of picked) authorStateSet(a.id, { status: 'wait', fresh: 0, skipped: 0, failed: 0, reason: '' });
+    for (const a of picked) authorStateSet(a.id, { status: 'wait', fresh: 0, skipped: 0, failed: 0, reason: '', page: 0 });
     const targets = picked.map((a) => ({ type: 'author', id: a.id, secUid: a.secUid, name: a.name, dirHint: a.dirRel, raw: a.name }));
-    runCollect(targets, { limit: 0, forceAll: true, skipExisting: true }).catch(() => { });
+    // 默认按「每位作者最多新采」限量（0 = 全部作品）；forceAll 默认开，翻完所有页
+    const lim = opt.limit !== undefined && opt.limit !== null ? Math.max(0, Number(opt.limit) || 0) : collectSettings().maxNew;
+    runCollect(targets, { limit: lim, forceAll: opt.forceAll !== undefined ? !!opt.forceAll : true, skipExisting: true }).catch(() => { });
     return { ok: true, total: list.length, started: targets.length };
   });
   function extractUrl(line) {
@@ -1676,15 +1690,16 @@ app.whenReady().then(async () => {
           if (!item) { push({ target: t.raw, ok: false, reason: '拿不到作品详情（可能需要登录或作品已删除）' }); failed++; continue; }
           if (skipExisting && hasLocal(item.awemeId)) { push({ target: t.raw, ok: true, skipped: true, title: item.desc }); skipped++; continue; }
           const singleDir = dirFor(existingAuthorDir(item.secUid, item.nickname) || Library.safeName(item.nickname || '抖音下载') || '抖音下载', item);
+          const sEntry = recentPush({ awemeId: item.awemeId, author: item.nickname || '', desc: item.desc || '', durationMs: item.durationMs || 0, status: 'downloading', reason: '', kind: isAlbumItem(item) ? 'album' : 'video', dir: singleDir.dirRel });
           try {
             const res = await downloadOne(item, singleDir);
             downloaded++;
-            recentPush({ at: Date.now(), awemeId: item.awemeId, author: item.nickname || '', desc: item.desc || '', durationMs: item.durationMs || 0, status: 'done', reason: '', kind: isAlbumItem(item) ? 'album' : 'video', file: res && res.file });
+            recentUpdate(sEntry, { status: 'done', file: res && res.file });
             recentSave();
             push({ target: t.raw, ok: true, title: item.desc, author: item.nickname });
           } catch (err) {
             failed++;
-            recentPush({ at: Date.now(), awemeId: item.awemeId, author: item.nickname || '', desc: item.desc || '', durationMs: item.durationMs || 0, status: 'fail', reason: err.message });
+            recentUpdate(sEntry, { status: 'fail', reason: err.message });
             recentSave();
             push({ target: t.raw, ok: false, reason: err.message });
           }
@@ -1703,16 +1718,47 @@ app.whenReady().then(async () => {
         const authorDirName = dirHint || Library.safeName(authorName || '抖音下载') || '抖音下载';
         const diskIds = skipExisting ? diskIdsFor(authorDirName) : null;
         if (t.id) authorStateSet(t.id, { status: 'running', reason: '' });
-        let cursor = 0, seen = 0, fresh = 0, page = 0, stopAuthor = false, oldStreak = 0, authorFailed = 0, lastErrMsg = '';
+        // 旧 SEC_UID 可能截断/过期（例：长度 53 的正常应是 55）→ 列表空返回时自动修：
+        // 先用本地作品详情反查，再退回按昵称搜索（昵称不严格命中宁可不改）
+        const repairSec = async (cur) => {
+          try {
+            const cands = t.id ? lib.db.prepare("SELECT douyin_id FROM work WHERE author_id=? AND douyin_id<>'' ORDER BY mtime DESC LIMIT 3").all(t.id) : [];
+            for (const c of cands) {
+              const d = await Promise.race([dy.detail(c.douyin_id).catch(() => null), new Promise((r) => setTimeout(() => r(null), 15000))]);
+              if (d && d.secUid && d.secUid !== cur && /^MS4w[A-Za-z0-9_-]{30,}$/.test(d.secUid)) {
+                if (t.id) lib.setAuthorSec(t.id, d.secUid);
+                return d.secUid;
+              }
+              await sleep(1200);
+            }
+            const byName = await Promise.race([dy.secByName(authorName), new Promise((r) => setTimeout(() => r(null), 30000))]);
+            if (byName && byName.sec && byName.sec !== cur && /^MS4w[A-Za-z0-9_-]{30,}$/.test(byName.sec)) {
+              if (t.id) lib.setAuthorSec(t.id, byName.sec);
+              await dy.home().catch(() => { });
+              return byName.sec;
+            }
+          } catch { }
+          return '';
+        };
+        let cursor = 0, seen = 0, fresh = 0, page = 0, stopAuthor = false, oldStreak = 0, authorFailed = 0, lastErrMsg = '', secFixed = '';
         while (!stopAuthor && !stopped() && page < 300) {
           page++;
-          const p = await fetchPosts(t.secUid, cursor);
+          let p = await fetchPosts(t.secUid, cursor);
+          if (!p && page === 1 && t.id) {
+            const fixed = await repairSec(t.secUid);
+            if (fixed) {
+              secFixed = fixed; t.secUid = fixed;
+              push({ target: authorName, ok: true, author: authorName, summary: '原 SEC_UID 失效，已自动修正' });
+              p = await fetchPosts(t.secUid, 0);
+            }
+          }
           if (!p) {
             streakFail++;
             if (streakFail >= 3) throw new Error('连续 3 次拿不到数据，疑似触发抖音风控，采集已暂停（稍后重试或先登录）');
             break;
           }
           streakFail = 0;
+          if (t.id) authorStateSet(t.id, { status: 'running', page, fresh, skipped: Math.max(0, seen - fresh), failed: authorFailed, dir: authorDirName, reason: '' });
           let pageFresh = 0;
           for (const it of p.items) {
             if (stopped()) break;
@@ -1728,15 +1774,16 @@ app.whenReady().then(async () => {
             if (skipExisting && (hasLocal(it.awemeId) || (diskIds && diskIds.has(String(it.awemeId))))) { skipped++; continue; }
             const full = { ...it, nickname: it.nickname || authorName, authorName: it.nickname || authorName };
             const dir = dirFor(authorDirName, it);
+            const entry = recentPush({ awemeId: it.awemeId, author: authorName, desc: it.desc || '', durationMs: it.durationMs || 0, status: 'downloading', reason: '', kind: isAlbumItem(it) ? 'album' : 'video', dir: dir.dirRel });
             try {
               const res = await downloadOne(full, dir);
               downloaded++; fresh++; pageFresh++;
               if (diskIds) diskIds.add(String(it.awemeId));
-              recentPush({ at: Date.now(), awemeId: it.awemeId, author: authorName, desc: it.desc || '', durationMs: it.durationMs || 0, status: 'done', reason: '', kind: isAlbumItem(it) ? 'album' : 'video', file: res && res.file });
+              recentUpdate(entry, { status: 'done', file: res && res.file });
               push({ target: it.awemeId, ok: true, author: full.authorName, title: it.desc });
             } catch (err) {
               failed++; fresh++; pageFresh++; authorFailed++; lastErrMsg = err.message;
-              recentPush({ at: Date.now(), awemeId: it.awemeId, author: authorName, desc: it.desc || '', durationMs: it.durationMs || 0, status: 'fail', reason: err.message });
+              recentUpdate(entry, { status: 'fail', reason: err.message });
               push({ target: it.awemeId, ok: false, author: full.authorName, reason: err.message });
             }
             recentSave();
@@ -1752,7 +1799,7 @@ app.whenReady().then(async () => {
         const interrupted = stopped() && !stopAuthor;
         if (!seen) {
           failed++;
-          const reason = interrupted ? '已停止，下次继续' : '没拉到作品：可能需要先登录抖音，或该作者作品不可见';
+          const reason = interrupted ? '已停止，下次继续' : (secFixed ? 'SEC_UID 修正后仍拉不到作品：可能需要登录抖音，或该作者作品不可见' : '没拉到作品：可能需要先登录抖音；或 SEC_UID 失效（可在作者页用主页链接重绑）');
           if (t.id) authorStateSet(t.id, { status: interrupted ? 'wait' : 'fail', fresh, skipped: 0, failed: authorFailed, reason, dir: authorDirName });
           push({ target: t.raw || authorName, ok: false, author: authorName, reason });
         } else {
