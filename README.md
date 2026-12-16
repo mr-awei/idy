@@ -6,13 +6,15 @@
 
 首个可运行版本已在 `E:\idy` 落地：Electron + SQLite 索引 + 抖音风格 UI。
 
-- 素材扫描：`F:\抖音工具x64\作品\作者作品`，实测 102 位作者 / 54,563 个视频 / 3,061 个图集 / 123 个合集 / 约 402 GB
+- 素材扫描：默认 `F:\抖音工具x64\作品\作者作品`，可在设置页改为任意目录（写入 `data/config.json`）；实测 102 位作者 / 54,563 个视频 / 3,061 个图集 / 123 个合集 / 约 402 GB
 - 本地库：`E:\idy\data\library.db`（开发版）；安装版在 `%APPDATA%\IDY\data`
 - 已实现：推荐/精选网格、作者主页、搜索、全屏播放、图集、小窗、本地评论、点赞/收藏/历史、深浅主题、索引重建
+- 增量扫描：按作者目录 mtime 跳过未变化目录，重扫只处理新增/修改/删除的素材
 - 封面：优先抖音原封面（`idy://thumb` 首次访问时按 aweme id 拉取详情并缓存），取不到再用 ffmpeg `thumbnail` 滤镜在前 10 秒挑代表帧
-- 抖音数据：`src/main/douyin.js` 在隐藏窗口的页内上下文发请求，复用 douyin.com 自己的 cookie/ttwid/`__ac_signature`，无需自算 `a_bogus`；已打通 `aweme/detail`、`user/profile/other`、`aweme/post`，设置页/作者页可一键同步真实的文案、点赞、收藏、粉丝与头像
+- 抖音数据：在隐藏窗口的页内上下文发请求，复用 douyin.com 自己的 cookie/ttwid 签名；`user/profile/other`、`aweme/post` 稳定可用。`aweme/detail` 常被签名拦截，单条刷新已改为「详情 → 作者作品列表逐页回退」，失败会明确提示
+- 接口版本：COMMON 参数内置 `19.5.0` 与 `29.1.0` 两套版本，旧版本返回空壳时自动换新版重试
 - 作者资料：扫描时读 `作者信息.txt`（SEC_UID / UID / 抖音号 / 作品数 / 获赞 / 粉丝 / 头像地址 / 签名 / 最后作品ID）；没有信息文件的作者用最近作品 id 反查 SEC_UID，头像按需从 CDN 缓存
-- 登录：数据层（`Douyin.loginState()`、`self()`）与 UI 入口均已预留，V1 不启用；点赞/评论目前只写本地库
+- 登录：已启用。「我的」页扫码登录后可拉取点赞/收藏/关注；登录态保存在 `persist:douyin` 分区并在启动时自动回灌
 - 播放内核：首版 Chromium `<video>`；libmpv 作为后续替换点，接口保持不变
 
 ## 开发
@@ -20,7 +22,10 @@
 ```powershell
 cd E:\idy
 npm start          # 启动桌面版
-npm run scan       # 只重建索引
+npm run scan       # 增量扫描（只处理变化目录）
+npm run scan:full  # 全量重建索引
+npm run lint       # 全部 JS 语法检查
+npm test           # 单元测试（node:test）
 npm run dist       # 生成 Windows 安装包到 release\
 ```
 
@@ -33,8 +38,13 @@ npm run dist       # 生成 Windows 安装包到 release\
 | `PRD.md` | 当前有效需求文档 v4.1 |
 | `docs/TECH-DESIGN.md` | 技术设计 v1.1 |
 | `prototype-v2/` | 第二版单页原型 + 截图（仅供比对） |
-| `src/main/` | 主进程：窗口、`idy://` 协议、IPC、扫描 |
+| `src/main/` | 主进程：窗口、`idy://` 协议、IPC、扫描、配置、日志 |
 | `src/renderer/` | 渲染层：抖音风 UI、虚拟网格、播放器、小窗 |
+| `src/main/config.js` | 本地配置（素材根、窗口位置、自动连播） |
+| `src/main/log.js` | 统一错误日志，落 `data/error.log` |
+| `tools/scan.js` | 命令行扫描入口 |
+| `tools/lint.js` | 轻量语法检查 |
+| `test/` | 单元测试 |
 | `data/` | 开发期索引与封面缓存（不提交） |
 | `build/` | 安装包图标 |
 | `release/` | 安装包输出 |
@@ -43,7 +53,7 @@ npm run dist       # 生成 Windows 安装包到 release\
 
 - 素材根只读，零写入；程序、索引、缓存、截图均不得落到素材目录
 - 导航仅 7 项：精选/推荐/关注/我的/收藏/历史/设置；不做直播、放映厅、短剧、热点、游戏
-- 首版含小窗播放、本地评论；账号登录只预留数据层与 UI，V1 不启用
+- 首版含小窗播放、本地评论；账号登录已启用
 - 数据结构预留采集器升级空间：`work` 表保留 `douyin_id/year/quarter/mix_id`，新字段以加列迁移
 
 ## 抖音接口矩阵（自检结果）
@@ -54,7 +64,7 @@ npm run dist       # 生成 Windows 安装包到 release\
 | --- | --- | --- | --- |
 | 用户资料 | `/aweme/v1/web/user/profile/other/` | 可用 | 昵称/签名/作品数/获赞/粉丝/关注/抖音号/头像 |
 | 作品列表 | `/aweme/v1/web/aweme/post/` | 可用 | 每页 8~18 条，带封面/时长/统计/`mix_info` |
-| 作品详情 | `/aweme/v1/web/aweme/detail/` | 可用 | 私密或已删作品返回空体，属正常 |
+| 作品详情 | `/aweme/v1/web/aweme/detail/` | 不稳定 | 常被签名拦截返回空体；单条刷新已加作品列表回退 |
 | 评论列表 | `/aweme/v1/web/comment/list/` | 可用 | 含作者/点赞/回复数，示例作品 2056 条 |
 | 相关推荐 | `/aweme/v1/web/aweme/related/` | 可用 | 每页 10 条 |
 | 合集列表 | `/aweme/v1/web/mix/aweme/` | 可用 | 需 `mix_id`，可取自 post 返回的 `mix_info.mix_id` |
@@ -82,4 +92,21 @@ npm run dist       # 生成 Windows 安装包到 release\
 
 作者姓名永远保持本地目录名：`author.name` 只由扫描写入，抖音改名只更新 `dy_nickname`，作者页标题显示原姓名，副行写「抖音当前昵称：xxx」。
 
-当前覆盖：99/102 位作者有头像文件、简介 96 位；剩下 3 位（49 / Sunshine / 奶瓶不ping）全部作品返回「因作品权限设置，暂时无法查看」，公开接口无法获得身份信息。
+当前覆盖：100/102 位作者有头像文件；置顶数据覆盖 100/102 位，共 187 条置顶作品（其中 8 条因本地未下载无法标记，明细见 `data/pins-missing.json`）。
+
+剩下 2 位（我是一只小小七 / 马思雨大美女）作品全部是「因作品权限设置，暂时无法查看」，作品详情接口、作品页 SSR、昵称搜索都无法定位账号，公开渠道拿不到身份信息。可在「设置 → 账号修复中心」手动粘贴主页链接，或搜索候选账号人工确认后再补头像和置顶。
+
+命令行批量补齐：`electron tools/sync-pins-cli.js all`（参数 `probe` / `pins` / `avatars` / `all`，环境变量 `PIN_DELAY` 控制作者间隔，`PIN_FORCE=0` 只补未同步作者）。
+
+## 数据维护与新能力（2026-12-06）
+
+- 增量扫描：按作者目录 mtime 跳过未变化目录；`npm run scan` 默认增量，`npm run scan:full` 全量重建；设置页对应「增量更新 / 全量重建」
+- 账号修复中心：设置页 → 账号修复中心，集中列出缺 SEC_UID / 缺头像 / 置顶未同步的作者，可粘贴主页链接、搜索候选账号人工确认，并列出本地缺失的置顶作品（打开原片 / 复制链接）
+- 素材根目录：设置页可选择任意目录，目录不可读时首页给出引导卡片而不是空列表
+- 备份与恢复：`data/backups/` 保存 `library-时间戳.db`，设置页可一键备份与恢复
+- 存储分析：按类型/作者统计体积，同尺寸文件比对前 256KB 哈希找重复，给出可释放空间
+- 文案导出：全部作品或单个合集导出 txt（作者 / 标题 / 文案 / 链接）
+- 自动连播：播完自动下一条，可在设置页开关（默认开启）
+- 搜索历史：设置页可一键清空
+- 窗口位置：拖动/缩放后自动保存到 `data/config.json`，下次启动恢复
+- 错误日志：统一写入 `data/error.log`，超过 2MB 自动轮转；未捕获的 Promise 异常也会记录

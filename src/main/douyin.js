@@ -6,9 +6,30 @@ const { BrowserWindow, session } = require('electron');
 const path = require('node:path');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-const COMMON = 'aid=6383&device_platform=web&pc_client_type=1&version_code=190500&version_name=19.5.0' +
-  '&cookie_enabled=true&screen_width=1280&screen_height=900&browser_language=zh-CN&browser_platform=Win32' +
+const COMMON_TAIL = '&cookie_enabled=true&screen_width=1280&screen_height=900&browser_language=zh-CN&browser_platform=Win32' +
   '&browser_name=Chrome&browser_version=131.0.0.0&platform=PC&downlink=10&effective_type=4g&round_trip_time=50';
+// 先试已知可用的旧版本，空壳时自动换新版，避免版本号过期导致整条链路失效
+const VERSIONS = [
+  { code: '190500', name: '19.5.0' },
+  { code: '290100', name: '29.1.0' }
+];
+function commonFor(ver = VERSIONS[0]) {
+  return `aid=6383&device_platform=web&pc_client_type=1&version_code=${ver.code}&version_name=${ver.name}${COMMON_TAIL}`;
+}
+// 置顶标记口径必须全链路一致：is_top / is_top_aweme / isTop 都认，兼容数字 1 / 字符串 '1' / true
+// 同一份逻辑同时注入页内上下文（postsRaw）和 Node 侧（normalizeAweme），避免两条路径判定分叉
+const IS_TOP_JS = `(a) => {
+  if (!a) return 0;
+  const vals = [a.is_top, a.is_top_aweme, a.isTop, a.top, a.is_stick, a.isStick];
+  for (const v of vals) if (v === true || v === 1 || v === '1' || v === 'true') return 1;
+  const lab = a.label_text || a.video_label || a.top_label || '';
+  if (typeof lab === 'string' && /置顶/.test(lab)) return 1;
+  return 0;
+}`;
+const isTopOf = new Function('return ' + IS_TOP_JS)();
+
+// 命中过的可用版本，下次优先用它，减少一半无效请求
+let GOOD_VERSION = VERSIONS[0];
 
 class Douyin {
   constructor() {
@@ -17,12 +38,33 @@ class Douyin {
     this.chain = Promise.resolve();
     this.lastAt = 0;
     this.waiters = [];
+    this.ensuring = null;
+    this.pending = 0;      // 网关里排队/执行中的操作数，供任务中心展示
+    this.paused = false;   // 登录/重建窗口期间独占，其他任务在队列里等
+    this.version = GOOD_VERSION;
+    this.badStreak = 0;
+    this.minGap = 260;     // 两次请求之间的最小间隔，批量采集时会被临时调大
+  }
+
+  // 批量采集时把节奏放慢：连发是最容易触发风控的行为
+  setPacing(gap) {
+    const n = Number(gap) || 0;
+    this.minGap = Math.max(260, Math.min(8000, n));
+    return this.minGap;
   }
 
   get ses() { return session.fromPartition('persist:douyin'); }
 
+  // 抖音操作串行网关：窗口只有一个，导航和 fetch 必须排队，
+  // 否则「搜索作者」会把正在跑的列表请求切走，两边互相打断。
+  get busy() { return this.pending > 0; }
+
+  idle() { return this.chain.catch(() => { }); }
+
   // 连抓太多页面会被降级成只回 HTML 空壳，换个新 ttwid 身份再来
-  async resetSession() {
+  resetSession() { return this.enqueue(() => this._resetSession()); }
+
+  async _resetSession() {
     try {
       const wc = this.win && !this.win.isDestroyed() ? this.win.webContents : null;
       if (wc) await wc.session.clearStorageData({ storages: ['cookies', 'localstorage', 'indexdb'] });
@@ -33,6 +75,13 @@ class Douyin {
 
   async ensure() {
     if (this.ready && this.win && !this.win.isDestroyed()) return true;
+    // 并发调用必须共用同一次加载，否则两个 loadURL 会互相中断
+    if (this.ensuring) return this.ensuring;
+    this.ensuring = this.boot().finally(() => { this.ensuring = null; });
+    return this.ensuring;
+  }
+
+  async boot() {
     if (!this.win || this.win.isDestroyed()) {
       this.ses.setUserAgent(UA);
       this.win = new BrowserWindow({
@@ -48,7 +97,7 @@ class Douyin {
       await this.win.loadURL('https://www.douyin.com/jingxuan', { userAgent: UA });
     } catch { /* 反爬页会 reload，忽略 loadURL 的 abort */ }
     await new Promise((r) => setTimeout(r, 2500));
-    this.ready = !this.win.isDestroyed();
+    this.ready = !!this.win && !this.win.isDestroyed();
     return this.ready;
   }
 
@@ -60,55 +109,93 @@ class Douyin {
 
   // 串行 + 限速，避免触发风控
   enqueue(fn) {
+    this.pending++;
     const p = this.chain.then(async () => {
-      const gap = 260 - (Date.now() - this.lastAt);
+      // 登录独占期间排队等待，绝不和扫码窗抢同一个分区
+      while (this.paused) await new Promise((r) => setTimeout(r, 300));
+      const gap = this.minGap - (Date.now() - this.lastAt);
       if (gap > 0) await new Promise((r) => setTimeout(r, gap));
       this.lastAt = Date.now();
       return fn();
-    }).catch((e) => { throw e; });
+    }).finally(() => { this.pending = Math.max(0, this.pending - 1); });
     this.chain = p.catch(() => { });
     return p;
+  }
+
+  // 优先用上次成功的版本，其余作为回退，保证「接口版本回退」走全，不留死角
+  versions() {
+    return [this.version].concat(VERSIONS.filter((v) => v.code !== this.version.code));
   }
 
   // 空 body 既可能是私密/已删作品，也可能是反爬把整页 fetch 拦了。
   // 连挂若干次后拿热搜接口做探针，探针也空才重建页面刷新 uifid。
   async alive() {
-    try {
-      return await this.evaluate(`(async () => {
-        const r = await fetch('/aweme/v1/web/hot/search/list/?${COMMON}', { credentials: 'include', headers: { referer: 'https://www.douyin.com/' } });
-        const t = await r.text();
-        return !!(t && t[0] === '{' && t.length > 20);
-      })()`);
-    } catch { return false; }
+    for (const ver of this.versions()) {
+      try {
+        const ok = await this.evaluate(`(async () => {
+          const r = await fetch('/aweme/v1/web/hot/search/list/?${commonFor(ver)}', { credentials: 'include', headers: { referer: 'https://www.douyin.com/' } });
+          const t = await r.text();
+          return !!(t && t[0] === '{' && t.length > 20);
+        })()`);
+        if (ok) { this.version = ver; return true; }
+      } catch { }
+    }
+    return false;
+  }
+
+  // 版本相关的 JSON 错误码：参数过期/签名不符，换版本才有意义
+  static versionBad(out) {
+    if (!out || typeof out !== 'object') return false;
+    if (out._bad) return true;
+    const code = Number(out.status_code || 0);
+    return code === 2154 || code === 8 || code === 9 || code === 15;
   }
 
   async api(pathName, params = {}) {
-    const qs = COMMON + '&' + new URLSearchParams(params).toString();
-    try {
-      const out = await this.evaluate(`(async () => {
-        const r = await fetch(${JSON.stringify(pathName)} + '?' + ${JSON.stringify(qs)}, {
-          credentials: 'include', headers: { referer: 'https://www.douyin.com/' }
-        });
-        const text = await r.text();
-        if (!text || text[0] !== '{') return { _bad: r.status || 0, _head: text.slice(0, 120) };
-        return JSON.parse(text);
-      })()`);
-      if (out && out._bad && !out.aweme_detail) {
-        this.badStreak = (this.badStreak || 0) + 1;
-        if (this.badStreak >= 5 || out._bad === 403 || out._bad === 429) {
-          this.badStreak = 0;
-          const alive = await this.alive();
-          if (!alive) { this.ready = false; await this.ensure(); }
-        }
-        return out;
+    const extra = new URLSearchParams(params).toString();
+    const order = this.versions();
+    let lastBad = null;
+    let lastErr = null;
+    for (let vi = 0; vi < order.length; vi++) {
+      const qs = commonFor(order[vi]) + (extra ? '&' + extra : '');
+      let out;
+      try {
+        out = await this.evaluate(`(async () => {
+          const r = await fetch(${JSON.stringify(pathName)} + '?' + ${JSON.stringify(qs)}, {
+            credentials: 'include', headers: { referer: 'https://www.douyin.com/' }
+          });
+          const text = await r.text();
+          if (!text || text[0] !== '{') return { _bad: r.status || 0, _head: text.slice(0, 120) };
+          return JSON.parse(text);
+        })()`);
+      } catch (e) {
+        lastErr = e;
+        this.badStreak++;
+        this.ready = false;
+        if (vi + 1 < order.length) continue;
+        await this.ensure().catch(() => { });
+        throw e;
       }
+      if (Douyin.versionBad(out)) { lastBad = out; continue; }
       this.badStreak = 0;
+      this.version = GOOD_VERSION = order[vi];
       return out;
-    } catch (e) {
-      this.ready = false;
-      await this.ensure();
-      throw e;
     }
+    // 所有版本都失败：既是版本问题也可能是整条链路被拦，先做存活探测
+    this.badStreak++;
+    const hard = lastBad && (lastBad._bad === 403 || lastBad._bad === 429);
+    if (this.badStreak >= 5 || hard) {
+      this.badStreak = 0;
+      const alive = await this.alive();
+      if (!alive) { this.ready = false; await this.ensure().catch(() => { }); }
+    }
+    if (!lastBad && lastErr) throw lastErr;
+    return lastBad;
+  }
+
+  // 供任务中心/诊断用的一行状态
+  state() {
+    return { busy: this.busy, pending: this.pending, version: this.version.name, badStreak: this.badStreak };
   }
 
   detail(awemeId) {
@@ -164,6 +251,12 @@ class Douyin {
     return r && r.user ? normalizeUser(r.user) : null;
   }
 
+  // 队列内部/独占期（登录）专用：直接发请求，不再入队，避免自己等自己
+  async _self() {
+    const r = await this.api('/aweme/v1/web/user/profile/self/', {}).catch(() => null);
+    return r && r.user ? normalizeUser(r.user) : null;
+  }
+
   async loginState() {
     const cookies = await this.ses.cookies.get({ domain: '.douyin.com' });
     const has = cookies.some((c) => c.name === 'sessionid' || c.name === 'sessionid_ss' || c.name === 'sid_tt');
@@ -173,7 +266,8 @@ class Douyin {
   // 无签名的兜底抓取：直接在抖音页面里 fetch，只回传精简字段，避开签名参数导致的空响应
   // 作品详情失效（作品已删）时，用搜索页 DOM 按昵称定位作者主页，拿 SEC_UID
   // 必须昵称严格命中，宁缺勿错（防止把别的作者 SEC_UID 挂到本作者名下）
-  async secByName(name) {
+  secByName(name) {
+    return this.enqueue(async () => {
     await this.ensure();
     const w = this.win;
     if (!w || w.isDestroyed()) return null;
@@ -184,26 +278,40 @@ class Douyin {
         const list = await this.evaluate(`(() => Array.from(document.querySelectorAll('a[href*="/user/MS4w"]')).slice(0, 10)
           .map(a => ({ h: a.getAttribute('href') || '', t: (a.innerText || '').replace(/\\s+/g, ' ').slice(0, 80) })))()`).catch(() => null);
         if (!list || !list.length) continue;
-        const norm = (s) => String(s || '').replace(/\s+/g, '').toLowerCase();
+        // 昵称只比字：去掉空格、下划线、点、连字符，大小写不敏感
+        const norm = (s) => String(s || '').replace(/[\s_\-·.．]+/g, '').toLowerCase();
         const n = norm(name);
-        const tail = /(已关注|关注|认证徽章|抖音号|私密账号|获赞|粉丝)/;
+        const tail = /(已关注|关注|认证徽章|抖音号|私密账号|获赞|粉丝|互相关注)/;
+        const nickOf = (t) => String(t || '').split(tail)[0].trim();
         const hit = list.find((x) => {
-          const tt = norm(x.t);
-          return tt.startsWith(n) && tail.test(tt.slice(n.length, n.length + 6));
+          const nn = norm(nickOf(x.t));
+          if (!nn) return false;
+          const t2 = norm(x.t);
+          // 昵称一致，或短的包含在长的里（至少 4 个字，避免「小兔」这类误配）
+          const same = nn === n;
+          const contains = n.length >= 4 && nn.length >= 4 && (nn.startsWith(n) || n.startsWith(nn));
+          return (same || contains) && tail.test(String(x.t).slice(nickOf(x.t).length, nickOf(x.t).length + 8));
         });
+        const cands = list.map((x) => {
+          const s = (x.h.match(/\/user\/(MS4w[A-Za-z0-9_-]+)/) || [])[1];
+          return { secUid: s || '', nickname: nickOf(x.t) };
+        }).filter((x) => x.secUid).slice(0, 8);
         if (!hit) {
-          if (i >= 3) return { sec: null, candidate: String(list[0].t || '').slice(0, 30) };
+          if (i >= 3) return { sec: null, candidate: String(nickOf(list[0].t) || list[0].t).slice(0, 24), candidates: cands };
           continue;
         }
         const sec = (hit.h.match(/\/user\/(MS4w[A-Za-z0-9_-]+)/) || [])[1];
-        if (sec) return { sec, nickname: hit.t.split(/已关注|关注|认证徽章/)[0].trim() };
+        if (sec) return { sec, nickname: nickOf(hit.t), candidates: cands };
       }
     } catch { }
     return null;
+    });
   }
 
   // 搜索页里直接 fetch 接口会被当成爬虫返回整页 HTML，接口调用前必须回到普通页
-  async home() {
+  home() { return this.enqueue(() => this._home()); }
+
+  async _home() {
     const w = this.win;
     if (!w || w.isDestroyed()) return;
     try {
@@ -214,39 +322,97 @@ class Douyin {
     } catch { }
   }
 
-  async postsRaw(secUid, cursor = 0, count = 18) {
-    try {
-      const out = await this.evaluate(`(async () => {
-        const u = '/aweme/v1/web/aweme/post/?sec_user_id=' + encodeURIComponent(${JSON.stringify(secUid)}) +
-          '&max_cursor=' + ${Number(cursor)} + '&count=' + ${Number(count)} + '&aid=6383';
-        const r = await fetch(u, { credentials: 'include', headers: { referer: 'https://www.douyin.com/' } });
-        const t = await r.text();
-        if (!t || t[0] !== '{') return { items: [], hasMore: false, bad: r.status };
-        const j = JSON.parse(t);
-        const items = (j.aweme_list || []).map((a) => ({
-          awemeId: a.aweme_id, desc: a.desc || '', isTop: a.is_top === 1 || a.is_top === true,
-          createTime: (a.create_time || 0) * 1000,
-          likes: a.statistics && a.statistics.digg_count || 0,
-          comments: a.statistics && a.statistics.comment_count || 0,
-          collects: a.statistics && a.statistics.collect_count || 0,
-          shares: a.statistics && a.statistics.share_count || 0,
-          plays: a.statistics && a.statistics.play_count || 0,
-          coverUrl: a.video && a.video.cover && a.video.cover.url_list && a.video.cover.url_list[0] || '',
-          durationMs: a.video && a.video.duration || 0,
-          isAlbum: !!(a.images && a.images.length),
-          imageCount: a.images ? a.images.length : 0,
-          secUid: a.author && a.author.sec_uid || '',
-          musicUrl: a.music && a.music.play_url && a.music.play_url.url_list && a.music.play_url.url_list[0] || ''
-        }));
-        return { items, hasMore: !!j.has_more, cursor: j.max_cursor || 0 };
-      })()`);
-      if (!out || !out.items) return null;
-      return { items: out.items, hasMore: out.hasMore, cursor: out.cursor };
-    } catch { return null; }
+  // 搜索用户并返回候选账号（昵称/头像/粉丝数/作品数），供人工确认后再绑定，避免挂错作者
+  async searchUsers(keyword) {
+    const kw = String(keyword || '').trim();
+    if (!kw) return [];
+    // 导航类操作也必须进串行队列，否则会把正在跑的置顶/头像请求切走
+    const found = await this.enqueue(async () => {
+      await this.ensure();
+      const w = this.win;
+      if (!w || w.isDestroyed()) return [];
+      const out = [];
+      try {
+        await w.webContents.loadURL('https://www.douyin.com/search/' + encodeURIComponent(kw) + '?type=user');
+        for (let i = 0; i < 6; i++) {
+          await new Promise((r) => setTimeout(r, 1800));
+          const list = await this.evaluate(`(() => Array.from(document.querySelectorAll('a[href*="/user/MS4w"]')).slice(0, 12)
+            .map(a => ({ h: a.getAttribute('href') || '', t: (a.innerText || '').replace(/\\s+/g, ' ').slice(0, 120) })))()`).catch(() => []);
+          for (const x of list) {
+            const sec = (x.h.match(/\/user\/(MS4w[A-Za-z0-9_-]+)/) || [])[1];
+            if (!sec || out.some((o) => o.secUid === sec)) continue;
+            const nick = String(x.t || '').split(/(已关注|关注|认证徽章|抖音号|私密账号|获赞|粉丝|互相关注)/)[0].trim();
+            out.push({ secUid: sec, nickname: nick });
+          }
+          if (out.length >= 6) break;
+        }
+      } catch { }
+      await this._home().catch(() => { });
+      return out;
+    });
+    // 资料补全放在导航任务之后，避免在队列内部再入队造成死锁
+    const enriched = [];
+    for (const c of found.slice(0, 8)) {
+      const p = await this.profile(c.secUid).catch(() => null);
+      enriched.push({
+        secUid: c.secUid,
+        nickname: (p && p.nickname) || c.nickname,
+        avatar: (p && p.avatar) || '',
+        followerCount: (p && p.followerCount) || 0,
+        workCount: (p && p.workCount) || 0
+      });
+    }
+    return enriched;
+  }
+
+  // 无签名兜底通道：逐个版本试，返回合法 JSON 才算命中；
+  // 全部版本只拿到反爬空壳时返回 null，拿到合法但无作品的响应则返回空列表（别让上层误判成风控）
+  postsRaw(secUid, cursor = 0, count = 18) {
+    return this.enqueue(() => this._postsRaw(secUid, cursor, count));
+  }
+
+  async _postsRaw(secUid, cursor, count) {
+    let empty = null;
+    for (const ver of this.versions()) {
+      try {
+        const out = await this.evaluate(`(async () => {
+          const __isTop = ${IS_TOP_JS};
+          const u = '/aweme/v1/web/aweme/post/?' + ${JSON.stringify(commonFor(ver))} +
+            '&sec_user_id=' + encodeURIComponent(${JSON.stringify(secUid)}) +
+            '&max_cursor=' + ${Number(cursor)} + '&count=' + ${Number(count)};
+          const r = await fetch(u, { credentials: 'include', headers: { referer: 'https://www.douyin.com/' } });
+          const t = await r.text();
+          if (!t || t[0] !== '{') return { items: [], hasMore: false, bad: r.status };
+          const j = JSON.parse(t);
+          const items = (j.aweme_list || []).map((a) => ({
+            awemeId: a.aweme_id, desc: a.desc || '', isTop: __isTop(a),
+            createTime: (a.create_time || 0) * 1000,
+            likes: a.statistics && a.statistics.digg_count || 0,
+            comments: a.statistics && a.statistics.comment_count || 0,
+            collects: a.statistics && a.statistics.collect_count || 0,
+            shares: a.statistics && a.statistics.share_count || 0,
+            plays: a.statistics && a.statistics.play_count || 0,
+            coverUrl: a.video && a.video.cover && a.video.cover.url_list && a.video.cover.url_list[0] || '',
+            durationMs: a.video && a.video.duration || 0,
+            isAlbum: !!(a.images && a.images.length),
+            imageCount: a.images ? a.images.length : 0,
+            secUid: a.author && a.author.sec_uid || '',
+            musicUrl: a.music && a.music.play_url && a.music.play_url.url_list && a.music.play_url.url_list[0] || ''
+          }));
+          return { items, hasMore: !!j.has_more, cursor: j.max_cursor || 0 };
+        })()`);
+        if (out && !out.bad && out.items && out.items.length) { this.version = GOOD_VERSION = ver; return { items: out.items, hasMore: out.hasMore, cursor: out.cursor }; }
+        // 合法 JSON 但空列表：可能是该版本返回的裁剪结果，继续试下一个版本，同时留作兜底
+        if (out && !out.bad && out.items && !empty) { empty = { items: [], hasMore: !!out.hasMore, cursor: out.cursor || 0 }; this.version = GOOD_VERSION = ver; }
+      } catch { }
+    }
+    return empty;
   }
 
   // 从作品页 SSR 里提取作者 SEC_UID（详情 API 需要签名，页面 HTML 不需要）
-  async secFromVideo(awemeId) {
+  secFromVideo(awemeId) { return this.enqueue(() => this._secFromVideo(awemeId)); }
+
+  async _secFromVideo(awemeId) {
     try {
       const sec = await this.evaluate(`(async () => {
         const r = await fetch('/video/' + encodeURIComponent(${JSON.stringify(String(awemeId))}), { credentials: 'include' });
@@ -308,16 +474,25 @@ class Douyin {
   async collections(cursor = 0, count = 20) {
     const me = await this.self().catch(() => null);
     if (!me) return { items: [], hasMore: false, cursor: 0, needLogin: true };
-    const body = COMMON + '&' + new URLSearchParams({ count, cursor, source: 'channel_pc_web' }).toString();
-    const r = await this.enqueue(() => this.evaluate(`(async () => {
-      const r = await fetch('/aweme/v1/web/aweme/listcollection/', {
-        method: 'POST', credentials: 'include',
-        headers: { 'content-type': 'application/x-www-form-urlencoded', referer: 'https://www.douyin.com/' },
-        body: ${JSON.stringify(body)}
-      });
-      const t = await r.text();
-      return t && t[0] === '{' ? JSON.parse(t) : null;
-    })()`)).catch(() => null);
+    const extra = new URLSearchParams({ count, cursor, source: 'channel_pc_web' }).toString();
+    // POST 的公共参数同样要按版本回退，不能只用写死的 COMMON
+    const r = await this.enqueue(async () => {
+      for (const ver of this.versions()) {
+        const body = commonFor(ver) + '&' + extra;
+        const out = await this.evaluate(`(async () => {
+          const r = await fetch('/aweme/v1/web/aweme/listcollection/', {
+            method: 'POST', credentials: 'include',
+            headers: { 'content-type': 'application/x-www-form-urlencoded', referer: 'https://www.douyin.com/' },
+            body: ${JSON.stringify(body)}
+          });
+          const t = await r.text();
+          if (!t || t[0] !== '{') return { _bad: r.status || 0 };
+          return JSON.parse(t);
+        })()`).catch(() => null);
+        if (out && !Douyin.versionBad(out)) { this.version = GOOD_VERSION = ver; return out; }
+      }
+      return null;
+    });
     return r ? { items: (r.aweme_list || []).map(normalizeAweme), hasMore: !!r.has_more, cursor: r.cursor || 0 } : null;
   }
 
@@ -337,7 +512,15 @@ class Douyin {
 
   // 登录：抖音对被抓狠的身份不给登录入口，所以先清身份再在同一分区扫码；
   // 清之前把旧 cookie 存一份，扫码取消/超时就还回去，别把已登录的人踢下线
-  async login() {
+  // 先等队列排空再独占窗口（期间 paused 会挡住新任务），避免把抓取任务打断
+  login() {
+    return this.idle().then(async () => {
+      this.paused = true;
+      try { return await this._login(); } finally { this.paused = false; }
+    });
+  }
+
+  async _login() {
     const { BrowserWindow: BW } = require('electron');
     if (this.win && !this.win.isDestroyed()) { this.win.destroy(); this.win = null; }
     this.ready = false;
@@ -389,7 +572,7 @@ class Douyin {
     if (!win.isDestroyed()) win.close();
     if (r.loggedIn) {
       await this.ensure().catch(() => { });
-      const user = await this.self().catch(() => null);
+      const user = await this._self().catch(() => null);
       return { ...r, user };
     }
     // 取消了就恢复原身份（含 sessionid），避免误伤已登录用户
@@ -409,7 +592,14 @@ class Douyin {
     }
   }
 
-  async logout() {
+  logout() {
+    return this.idle().then(async () => {
+      this.paused = true;
+      try { return await this._logout(); } finally { this.paused = false; }
+    });
+  }
+
+  async _logout() {
     await this.ses.clearStorageData({ storages: ['cookies', 'localstorage', 'indexdb'] }).catch(() => { });
     if (this.win && !this.win.isDestroyed()) { this.win.destroy(); this.win = null; this.ready = false; }
     await this.ensure().catch(() => { });
@@ -506,7 +696,11 @@ function normalizeAweme(a) {
     musicAuthor: mu.author || '',
     musicDurationMs: mu.duration || 0,
     imageCount: (a.images && a.images.length) || 0,
-    isTop: (a.is_top || a.is_top_aweme || 0) ? 1 : 0
+    // 下载用：点赞/收藏列表的接口会带 play_addr，可以直接落盘
+    videoUrls: (video.play_addr && video.play_addr.url_list) || (video.play_addr_h264 && video.play_addr_h264.url_list) || [],
+    videoUrl: ((video.play_addr && video.play_addr.url_list) || [])[0] || ((video.play_addr_h264 && video.play_addr_h264.url_list) || [])[0] || '',
+    imageUrls: (a.images || []).map((im) => ((im.url_list && im.url_list[im.url_list.length - 1]) || '')).filter(Boolean),
+    isTop: isTopOf(a)
   };
 }
 
@@ -526,5 +720,5 @@ function normalizeUser(u) {
   };
 }
 
-module.exports = { Douyin, UA };
+module.exports = { Douyin, UA, isTopOf, VERSIONS, commonFor };
 module.exports.default = new Douyin();

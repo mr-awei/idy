@@ -1,0 +1,143 @@
+'use strict';
+
+// 快捷键定义与分发、帮助面板
+// 由 app.js 按原顺序拆出，加载顺序不可调换（见 index.html）。
+const KEY_DEFS = [
+  { id: 'help', label: '快捷键面板', def: '?' },
+  { id: 'play', label: '播放 / 暂停', def: ' ' },
+  { id: 'seekBack', label: '后退 5 秒 / 上一张', def: 'ArrowLeft' },
+  { id: 'seekFwd', label: '前进 5 秒 / 下一张', def: 'ArrowRight' },
+  { id: 'frameBack', label: '逐帧后退', def: ',' },
+  { id: 'frameFwd', label: '逐帧前进', def: '.' },
+  { id: 'volUp', label: '音量 +5%', def: 'ArrowUp' },
+  { id: 'volDown', label: '音量 -5%', def: 'ArrowDown' },
+  { id: 'mute', label: '静音切换', def: 'm' },
+  { id: 'speed', label: '循环倍速', def: 's' },
+  { id: 'full', label: '全屏', def: 'f' },
+  { id: 'collect', label: '加入合集 / 标签', def: 'c' },
+  { id: 'nextWork', label: '下一条', def: 'PageDown' },
+  { id: 'prevWork', label: '上一条', def: 'PageUp' },
+  { id: 'focusSearch', label: '聚焦搜索框', def: '/' },
+  { id: 'jumpNext', label: '下一条（j）', def: 'j' },
+  { id: 'jumpPrev', label: '上一条（k）', def: 'k' },
+  { id: 'close', label: '关闭播放器 / 弹层', def: 'Escape' },
+];
+function keyStore() { try { return JSON.parse(localStorage.getItem('idy-keys') || '{}') || {}; } catch { return {}; } }
+function keyBind(id) {
+  const m = keyStore();
+  const d = KEY_DEFS.find((x) => x.id === id);
+  return m[id] !== undefined ? m[id] : (d ? d.def : '');
+}
+function keySet(id, key) {
+  const m = keyStore();
+  m[id] = key;
+  try { localStorage.setItem('idy-keys', JSON.stringify(m)); } catch { }
+}
+function keyLabel(k) {
+  return ({ ' ': '空格', ArrowLeft: '←', ArrowRight: '→', ArrowUp: '↑', ArrowDown: '↓', Escape: 'Esc' })[k] || k;
+}
+const KEY_ACTIONS = {
+  help: () => showHelp(),
+  play: () => { if (!playerWork) return; if (playerWork.kind === 'album') toggleAlbumPause(); else $('#playBtn').click(); },
+  seekBack: () => { if (!playerWork) return; if (playerWork.kind === 'album') $('#prevBtn').click(); else $('#vid').currentTime -= 5; },
+  seekFwd: () => { if (!playerWork) return; if (playerWork.kind === 'album') $('#nextBtn').click(); else $('#vid').currentTime += 5; },
+  frameBack: () => (tl ? tlStep(-1) : stepFrame(-1)),
+  frameFwd: () => (tl ? tlStep(1) : stepFrame(1)),
+  volUp: () => setVolume(savedVolume() + 0.05),
+  volDown: () => setVolume(savedVolume() - 0.05),
+  mute: () => $('#muteBtn').click(),
+  speed: () => cycleSpeed(),
+  full: () => $('#fullBtn').click(),
+  collect: () => playerWork && openCollectionPicker(playerWork.id),
+  nextWork: () => switchWork(1),
+  prevWork: () => switchWork(-1),
+  focusSearch: () => { const i = $('#searchInput'); if (i) { i.focus(); i.select(); } },
+  jumpNext: () => switchWork(1),
+  jumpPrev: () => switchWork(-1),
+  close: () => closePlayer(),
+};
+// Esc 分层关闭：先关最上层弹层，没有弹层再关播放器
+function closeTopLayer() {
+  for (const sel of ['#inputModal', '#tlModal', '#commentModal', '#pickModal', '#helpModal', '#taskDrawer']) {
+    const el = $(sel);
+    if (el && !el.classList.contains('hidden')) {
+      if (sel === '#tlModal') { closeTimeline(); return true; }
+      el.classList.add('hidden');
+      return true;
+    }
+  }
+  return false;
+}
+document.addEventListener('keydown', (e) => {
+  const t = e.target;
+  if (t && t.matches && t.matches('input,textarea,[contenteditable]')) return;
+  if (e.key === 'Escape') {
+    if (closeTopLayer()) { e.preventDefault(); return; }
+    if (playerWork) { e.preventDefault(); closePlayer(); }
+    return;
+  }
+  const hit = KEY_DEFS.find((d) => keyBind(d.id) === e.key);
+  if (!hit) return;
+  if (hit.id !== 'help' && hit.id !== 'focusSearch' && !playerWork) return;
+  e.preventDefault();
+  const fn = KEY_ACTIONS[hit.id];
+  if (fn) fn();
+});
+
+/* 逐帧 */
+function stepFrame(n) {
+  if (!playerWork || playerWork.kind === 'album') return;
+  const v = $('#vid');
+  v.pause();
+  const step = 1 / 30;
+  v.currentTime = Math.max(0, Math.min(v.duration || 0, v.currentTime + n * step));
+  const ms = Math.round(v.currentTime * 1000);
+  $('#curTime').textContent = fmtTime(v.currentTime) + '.' + String(ms % 1000).padStart(3, '0');
+}
+
+/* 快捷键面板：按键可点击重绑 */
+function showHelp() {
+  const list = $('#keyList');
+  if (!list) return;
+  list.innerHTML = KEY_DEFS.map((d) => `<div class="key-row"><span>${esc(d.label)}</span><kbd data-keyid="${d.id}" title="点击修改">${esc(keyLabel(keyBind(d.id)))}</kbd></div>`).join('');
+  $$('[data-keyid]', list).forEach((el) => el.onclick = () => rebindKey(el));
+  $('#helpModal').classList.remove('hidden');
+}
+function rebindKey(el) {
+  const id = el.dataset.keyid;
+  el.classList.add('editing');
+  el.textContent = '按键…';
+  const once = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    window.removeEventListener('keydown', once, true);
+    if (e.key === 'Escape' && id !== 'close') { showHelp(); return; }
+    const dup = KEY_DEFS.find((d) => d.id !== id && keyBind(d.id) === e.key);
+    if (dup) { toast(`「${keyLabel(e.key)}」已被「${dup.label}」占用`); showHelp(); return; }
+    keySet(id, e.key);
+    toast(`已绑定：${keyLabel(e.key)}`);
+    showHelp();
+  };
+  window.addEventListener('keydown', once, true);
+}
+$('#helpClose').onclick = () => $('#helpModal').classList.add('hidden');
+$('#helpBtn').onclick = showHelp;
+$('#helpModal').onclick = (e) => { if (e.target.id === 'helpModal') $('#helpModal').classList.add('hidden'); };
+
+// 换页一律关掉播放层：原生 mpv surface 不属于 DOM，漏关就会在别的页面留下残影
+window.addEventListener('hashchange', () => {
+  if (playerWork) closePlayer();
+  renderRoute();
+});
+window.addEventListener('resize', () => { if (feed) feed.layout(); });
+window.idy.onDyLogin((p) => {
+  if ($('#loginBtn')) $('#loginBtn').textContent = p.loggedIn ? '已登录' : '登录';
+  if (location.hash === '#/me' || location.hash.startsWith('#/dy/') || location.hash === '#/settings') renderRoute();
+});
+// 启动就把顶栏登录按钮刷成真实状态
+window.idy.dyMine().then((m) => {
+  const b = $('#loginBtn');
+  if (b && m && m.loggedIn) b.textContent = (m.user && m.user.nickname) ? m.user.nickname.slice(0, 6) : '已登录';
+}).catch(() => { });
+
+// 扫描进度条：一直浮在底部，带百分比和取消，扫描不再是「无感黑盒」

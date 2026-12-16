@@ -8,6 +8,11 @@
   "scripts": {
     "start": "electron .",
     "scan": "node tools/scan.js",
+    "scan:full": "node tools/scan.js --full",
+    "lint": "node tools/lint.js",
+    "mpv:check": "node tools/mpv-check.js",
+    "smoke": "node tools/player-smoke.js",
+    "test": "node --test",
     "dist": "electron-builder --win nsis"
   },
   "build": {
@@ -15,6 +20,7 @@
     "productName": "IDY",
     "directories": { "output": "release" },
     "files": ["src/**/*", "package.json", "!data/**/*", "!release/**/*"],
+    "extraResources": [{ "from": "vendor/mpv", "to": "mpv", "filter": ["mpv.exe", "fonts.conf"] }],
     "win": { "icon": "build/icon.ico", "target": [{ "target": "nsis", "arch": ["x64"] }] },
     "nsis": {
       "oneClick": false,

@@ -2,6 +2,29 @@
 
 const { contextBridge, ipcRenderer } = require('electron');
 
+// ---------- 事件订阅：统一多播 ----------
+// 以前这些 on* 有一部分用 removeAllListeners，重新注册一次就把先前注册的监听清掉，
+// 表现是「设置页点一下，页头的进度就再也不更新」。改成多播后多次注册互不影响，
+// 并且返回一个取消订阅的函数，不再依赖「后注册即覆盖」这种隐式约定。
+const listeners = new Map();
+function sub(channel) {
+  return (cb) => {
+    if (typeof cb !== 'function') return () => { };
+    let set = listeners.get(channel);
+    if (!set) {
+      set = new Set();
+      listeners.set(channel, set);
+      ipcRenderer.on(channel, (_e, payload) => {
+        for (const fn of [...set]) {
+          try { fn(payload); } catch (e) { console.error('[idy] 事件回调异常 ' + channel, e); }
+        }
+      });
+    }
+    set.add(cb);
+    return () => set.delete(cb);
+  };
+}
+
 contextBridge.exposeInMainWorld('idy', {
   state: () => ipcRenderer.invoke('app:state'),
   works: (opt) => ipcRenderer.invoke('works:list', opt),
@@ -12,21 +35,34 @@ contextBridge.exposeInMainWorld('idy', {
   dyLiked: (cursor, count) => ipcRenderer.invoke('dy:liked', cursor, count),
   dyCollections: (cursor, count) => ipcRenderer.invoke('dy:collections', cursor, count),
   dyFollowing: (offset, count) => ipcRenderer.invoke('dy:following', offset, count),
-  onDyLogin: (cb) => { ipcRenderer.removeAllListeners('dy:login:done'); ipcRenderer.on('dy:login:done', (_e, p) => cb(p)); },
+  onDyLogin: sub('dy:login:done'),
   authors: (opt) => ipcRenderer.invoke('authors:list', opt),
   author: (id) => ipcRenderer.invoke('authors:get', id),
   work: (id) => ipcRenderer.invoke('works:get', id),
   search: (text, opt) => ipcRenderer.invoke('works:search', text, opt),
   toggleFav: (id) => ipcRenderer.invoke('fav:toggle', id),
-  favs: () => ipcRenderer.invoke('fav:list'),
   isFav: (id) => ipcRenderer.invoke('fav:is', id),
   toggleLike: (id) => ipcRenderer.invoke('like:toggle', id),
   isLiked: (id) => ipcRenderer.invoke('like:is', id),
   saveWatch: (id, pos, dur, done) => ipcRenderer.invoke('watch:save', id, pos, dur, done),
   watch: (id) => ipcRenderer.invoke('watch:get', id),
-  history: () => ipcRenderer.invoke('history:list'),
-  scan: () => ipcRenderer.invoke('scan:start'),
+  scan: (mode) => ipcRenderer.invoke('scan:start', mode),
   scanStatus: () => ipcRenderer.invoke('scan:status'),
+  scanCancel: () => ipcRenderer.invoke('scan:cancel'),
+  sourceRoot: () => ipcRenderer.invoke('settings:sourceRoot'),
+  chooseSourceRoot: () => ipcRenderer.invoke('settings:chooseSourceRoot'),
+  repairList: () => ipcRenderer.invoke('repair:list'),
+  authorCandidates: (name) => ipcRenderer.invoke('author:candidates', name),
+  setSecOnly: (id, sec) => ipcRenderer.invoke('author:setSecOnly', id, sec),
+  dyFillAvatars: () => ipcRenderer.invoke('repair:fillAvatars'),
+  openVideo: (id) => ipcRenderer.invoke('pins:openVideo', id),
+  storageStats: () => ipcRenderer.invoke('storage:stats'),
+  storageDuplicates: () => ipcRenderer.invoke('storage:duplicates'),
+  exportDesc: (scope) => ipcRenderer.invoke('export:desc', scope),
+  backupCreate: () => ipcRenderer.invoke('backup:create'),
+  backupList: () => ipcRenderer.invoke('backup:list'),
+  backupRestore: (file) => ipcRenderer.invoke('backup:restore', file),
+  autoplay: (on) => ipcRenderer.invoke('settings:autoplay', on),
   dyStatus: () => ipcRenderer.invoke('dy:status'),
   dySync: () => ipcRenderer.invoke('dy:sync'),
   dySyncPins: () => ipcRenderer.invoke('author:syncPins'),
@@ -34,10 +70,10 @@ contextBridge.exposeInMainWorld('idy', {
   dySetSec: (id, text) => ipcRenderer.invoke('author:setSec', id, text),
   dySetSecBulk: (text) => ipcRenderer.invoke('author:setSecBulk', text),
   dyShowWindow: () => ipcRenderer.invoke('dy:showWindow'),
-  onPinsProgress: (cb) => ipcRenderer.on('pins:progress', (_e, p) => cb(p)),
+  onPinsProgress: sub('pins:progress'),
   dySyncAuthor: (id) => ipcRenderer.invoke('dy:syncAuthor', id),
-  onDyProgress: (cb) => ipcRenderer.on('dy:progress', (_e, p) => cb(p)),
-  onWorkDy: (cb) => ipcRenderer.on('work:dy', (_e, p) => cb(p)),
+  onDyProgress: sub('dy:progress'),
+  onWorkDy: sub('work:dy'),
   dyLogin: () => ipcRenderer.invoke('dy:login'),
   dyProbe: () => ipcRenderer.invoke('dy:probe'),
   dyMine: () => ipcRenderer.invoke('dy:mine'),
@@ -50,7 +86,7 @@ contextBridge.exposeInMainWorld('idy', {
   pickMusic: (id) => ipcRenderer.invoke('music:pick', id),
   importPaths: (paths) => ipcRenderer.invoke('library:import', paths),
   getFilePath: (file) => { try { return require('electron').webUtils.getPathForFile(file); } catch { return ''; } },
-  onMusicProgress: (cb) => { ipcRenderer.removeAllListeners('music:progress'); ipcRenderer.on('music:progress', (_e, p) => cb(p)); },
+  onMusicProgress: sub('music:progress'),
   miniOpen: (id) => ipcRenderer.invoke('mini:open', id),
   colList: () => ipcRenderer.invoke('col:list'),
   colSave: (name, id, kind) => ipcRenderer.invoke('col:save', name, id, kind),
@@ -64,22 +100,116 @@ contextBridge.exposeInMainWorld('idy', {
   authorTimeline: (id) => ipcRenderer.invoke('author:timeline', id),
   subUpdates: () => ipcRenderer.invoke('author:updates'),
   clearUpdates: () => ipcRenderer.invoke('author:updatesClear'),
-  statsOverview: () => ipcRenderer.invoke('stats:overview'),
   exportCsv: (kind) => ipcRenderer.invoke('export:csv', kind),
   albumExport: (id) => ipcRenderer.invoke('album:export', id),
   saveFrame: (name, dataUrl) => ipcRenderer.invoke('frame:save', name, dataUrl),
   saveAlbumImage: (id, idx) => ipcRenderer.invoke('frame:album', id, idx),
+  framePreview: (id, ms) => ipcRenderer.invoke('frame:preview', id, ms),
+  saveFrameAt: (id, ms) => ipcRenderer.invoke('frame:saveAt', id, ms),
+  gifRange: (id, startMs, endMs) => ipcRenderer.invoke('gif:range', id, startMs, endMs),
   makeGif: (id, from) => ipcRenderer.invoke('gif:make', id, from),
   transcode: (id) => ipcRenderer.invoke('video:transcode', id),
   prewarmThumbs: () => ipcRenderer.invoke('thumbs:prewarm'),
-  onThumbs: (cb) => { ipcRenderer.removeAllListeners('thumbs:progress'); ipcRenderer.on('thumbs:progress', (_e, p) => cb(p)); },
+  coverRebuild: () => ipcRenderer.invoke('cover:rebuild'),
+  onThumbs: sub('thumbs:progress'),
   errorsRecent: () => ipcRenderer.invoke('errors:recent'),
+  errorsClear: () => ipcRenderer.invoke('errors:clear'),
+  errorsOpen: () => ipcRenderer.invoke('errors:open'),
+  // 任务中心
+  tasks: () => ipcRenderer.invoke('task:list'),
+  taskCancel: (id) => ipcRenderer.invoke('task:cancel', id),
+  onTask: sub('task:update'),
+  // 缓存管理
+  cacheStats: () => ipcRenderer.invoke('cache:stats'),
+  cacheClear: (kind) => ipcRenderer.invoke('cache:clear', kind),
+  // 数据体检
+  healthCheck: () => ipcRenderer.invoke('health:check'),
+  healthFix: (kind) => ipcRenderer.invoke('health:fix', kind),
+  // 重复文件检测：进度与取消
+  onDedup: sub('dedup:progress'),
+  dedupCancel: () => ipcRenderer.invoke('storage:dupCancel'),
+  // 备份策略
+  backupPolicy: (next) => ipcRenderer.invoke('backup:policy', next),
+  onBackupProgress: sub('backup:progress'),
+  // 停止类
+  musicStop: () => ipcRenderer.invoke('music:stop'),
+  thumbsStop: () => ipcRenderer.invoke('thumbs:stop'),
+  // 播放页推荐
+  playerSuggest: (id, limit) => ipcRenderer.invoke('player:suggest', id, limit),
+  // 播放内核（libmpv）：available=false 时渲染层继续用内置 <video>
+  mpv: {
+    info: () => ipcRenderer.invoke('mpv:info'),
+    infoSync: () => ipcRenderer.sendSync('mpv:info-sync'),
+    load: (id, startMs) => ipcRenderer.invoke('mpv:load', id, startMs || 0),
+    loadUrl: (url, startMs) => ipcRenderer.invoke('mpv:loadUrl', url, startMs || 0),
+    play: () => ipcRenderer.invoke('mpv:play'),
+    pause: () => ipcRenderer.invoke('mpv:pause'),
+    seek: (ms) => ipcRenderer.invoke('mpv:seek', ms),
+    speed: (n) => ipcRenderer.invoke('mpv:speed', n),
+    volume: (n) => ipcRenderer.invoke('mpv:volume', n),
+    mute: (on) => ipcRenderer.invoke('mpv:mute', on),
+    stop: () => ipcRenderer.invoke('mpv:stop'),
+    shot: () => ipcRenderer.invoke('mpv:shot'),
+    rect: (r) => ipcRenderer.send('mpv:rect', r),
+    overlayRect: (r) => ipcRenderer.send('mpv:orect', r),
+    visible: (on) => ipcRenderer.send('mpv:visible', on),
+    overlay: (html) => ipcRenderer.send('mpv:overlay', html),
+    state: (st) => ipcRenderer.send('mpv:state', st),
+    ctxMenu: (m) => ipcRenderer.send('mpv:ctx', m),
+    onState: sub('mpv:state'),
+    onInput: sub('mpv:input'),
+    onFatal: sub('mpv:fatal'),
+    onReady: sub('mpv:ready'),
+  },
+  dyState: () => ipcRenderer.invoke('dy:state'),
+  // 分页
+  favs: (offset, limit) => ipcRenderer.invoke('fav:list', offset, limit),
+  history: (offset, limit) => ipcRenderer.invoke('history:list', offset, limit),
+  statsOverview: (days) => ipcRenderer.invoke('stats:overview', days),
+  // 回收站
+  workTrash: (ids) => ipcRenderer.invoke('work:trash', ids),
+  workRestore: (ids) => ipcRenderer.invoke('work:restore', ids),
+  trashList: (opt) => ipcRenderer.invoke('work:trashList', opt),
+  purgeTrash: () => ipcRenderer.invoke('work:purgeTrash'),
+  purgeWorks: (ids) => ipcRenderer.invoke('work:purge', ids),
+  authorHide: (id, hidden) => ipcRenderer.invoke('author:hide', id, hidden),
+  // 评论
+  comments: (workId, opt) => ipcRenderer.invoke('work:comments', workId, opt),
+  // 备份时间线
+  backupInspect: (file) => ipcRenderer.invoke('backup:inspect', file),
+  backupRestoreTable: (file, table) => ipcRenderer.invoke('backup:restoreTable', file, table),
+  // 日志 / 看板
+  logsTail: (n) => ipcRenderer.invoke('logs:tail', n),
+  dashboard: () => ipcRenderer.invoke('dashboard:data'),
+  // 抖音下载与追更
+  dyDownload: (items, group) => ipcRenderer.invoke('dy:download', items, group),
+  dyLocalWork: (awemeId) => ipcRenderer.invoke('dy:localWork', awemeId),
+  dyCollect: (opt) => ipcRenderer.invoke('dy:collect', opt),
+  dyCollectAuthors: (opt) => ipcRenderer.invoke('dy:collectAuthors', opt),
+  dyCollectStop: () => ipcRenderer.invoke('dy:collectStop'),
+  authorIds: (opt) => ipcRenderer.invoke('authors:ids', opt),
+  onCollect: sub('collect:progress'),
+  dyCatchUp: () => ipcRenderer.invoke('dy:catchUp'),
+  // 归档与导出
+  archiveWorks: (ids) => ipcRenderer.invoke('work:archive', ids),
+  exportAlbumHtml: (colId, name) => ipcRenderer.invoke('export:albumHtml', colId, name),
+  exportCapcut: (colId, name) => ipcRenderer.invoke('export:capcut', colId, name),
+  // 数据目录与监听
+  migrateDataDir: () => ipcRenderer.invoke('datadir:migrate'),
+  watchFiles: (on) => ipcRenderer.invoke('files:watchSet', on),
+  watchFilesGet: () => ipcRenderer.invoke('files:watchGet'),
+  autoDownload: (on) => ipcRenderer.invoke('settings:autoDownload', on),
+  // 观看历史
+  historyRemove: (id) => ipcRenderer.invoke('history:remove', id),
+  historyClear: () => ipcRenderer.invoke('history:clear'),
+  // 数据库整体重载（恢复备份 / 清缓存后）
+  onLibraryReloaded: sub('library:reloaded'),
   autoScan: () => ipcRenderer.invoke('autoscan:get'),
   setAutoScan: (on) => ipcRenderer.invoke('autoscan:set', on),
   dySyncStop: () => ipcRenderer.invoke('dy:syncStop'),
-  onMiniExpand: (cb) => ipcRenderer.on('mini:expand', (_e, id) => cb(id)),
-  onScan: (cb) => ipcRenderer.on('scan:progress', (_e, p) => cb(p)),
-  onWinState: (cb) => ipcRenderer.on('win:state', (_e, s) => cb(s)),
+  onMiniExpand: sub('mini:expand'),
+  onScan: sub('scan:progress'),
+  onWinState: sub('win:state'),
   winMin: () => ipcRenderer.send('win:min'),
   winMax: () => ipcRenderer.send('win:max'),
   winClose: () => ipcRenderer.send('win:close'),

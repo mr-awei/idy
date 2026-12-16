@@ -2,13 +2,27 @@
 
 const { app, BrowserWindow, ipcMain, protocol, shell, session } = require('electron');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { Readable } = require('node:stream');
-const { Library, SOURCE_ROOT } = require('./library');
+const { Library } = require('./library');
+const { Config } = require('./config');
+const { init: initLog, logError, readRecent, stats: logStats, clear: logClear } = require('./log');
 const dy = require('./douyin').default;
+const { MpvEngine } = require('./mpv');
+let config = null;
 
 const isDev = !app.isPackaged;
-const DATA_DIR = process.env.IDY_DATA_DIR || (isDev ? path.join(__dirname, '..', '..', 'data') : path.join(app.getPath('userData'), 'data'));
+// 数据目录迁移后，新位置记在 userData/location.json，下次启动从这里读
+const LOCATION_FILE = path.join(app.getPath('userData'), 'location.json');
+function dataDirOverride() {
+  try {
+    const j = JSON.parse(fs.readFileSync(LOCATION_FILE, 'utf8'));
+    if (j && typeof j.dataDir === 'string' && j.dataDir) return j.dataDir;
+  } catch { }
+  return '';
+}
+const DATA_DIR = process.env.IDY_DATA_DIR || dataDirOverride() || (isDev ? path.join(__dirname, '..', '..', 'data') : path.join(app.getPath('userData'), 'data'));
 
 let win = null;
 let miniWin = null;
@@ -18,7 +32,91 @@ let musicCollecting = false;
 let syncing = false;
 let thumbWarming = false;
 let autoScanTimer = 0;
+let autoBackupTimer = 0;
 let syncStop = false;
+let dupStop = false;
+let musicStop = false;
+let thumbStop = false;
+let pinsRunning = false;
+let downloading = false;
+let downloadStop = false;
+let catchUpStop = false;
+let archiveStop = false;
+let coverStop = false;
+let coverRunning = false;
+let watcher = null;
+let watchTimer = 0;
+let watchLastRun = 0;
+
+// 单实例：两个进程同时写同一个 SQLite 会互相锁死，抖音窗口也会互相打断
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    try {
+      if (win && !win.isDestroyed()) {
+        if (win.isMinimized()) win.restore();
+        win.show();
+        win.focus();
+      } else if (lib) {
+        // 上一次启动可能中途挂了、留下一个没有窗口的进程：这时补一个窗口，而不是装死
+        createWindow();
+      }
+    } catch { }
+  });
+}
+
+// ---------- 任务中心 ----------
+// 所有长任务（扫描/同步/置顶/音乐/预热/查重/备份）统一登记，前端只认这一份状态
+const tasks = new Map();
+let taskSeq = 0;
+
+// IPC 注册统一入口：通道名重复时只记错并跳过，而不是让 Electron 抛错、
+// 把后面几百行注册全部中断（之前「启动后一半功能消失」就是这么来的）
+const ipcChannels = new Set();
+function rpc(channel, fn) {
+  if (ipcChannels.has(channel)) {
+    logError('ipc', new Error(`通道重复注册，已忽略：${channel}`));
+    return;
+  }
+  ipcChannels.add(channel);
+  ipcMain.handle(channel, fn);
+}
+
+function broadcast(channel, payload) {
+  for (const w of BrowserWindow.getAllWindows()) {
+    if (w.isDestroyed()) continue;
+    try { w.webContents.send(channel, payload); } catch { }
+  }
+}
+
+function taskStart(type, title, extra = {}) {
+  const t = { id: 't' + (++taskSeq), type, title, status: 'running', percent: 0, note: '', startedAt: Date.now(), cancelable: true, ...extra };
+  tasks.set(t.id, t);
+  // 只保留最近 30 条已结束任务，避免任务中心无限膨胀
+  const done = [...tasks.values()].filter((x) => x.status !== 'running');
+  for (const x of done.slice(0, Math.max(0, done.length - 30))) tasks.delete(x.id);
+  broadcast('task:update', t);
+  return t;
+}
+
+function taskUpdate(t, patch) {
+  if (!t) return;
+  Object.assign(t, patch);
+  if (t.percent !== undefined) t.percent = Math.max(0, Math.min(100, Math.round(Number(t.percent) || 0)));
+  broadcast('task:update', t);
+}
+
+function taskFinish(t, status = 'done', note = '') {
+  if (!t) return;
+  t.status = status;
+  t.note = note || t.note || '';
+  if (status === 'done') t.percent = 100;
+  t.endedAt = Date.now();
+  broadcast('task:update', t);
+}
+
+function taskList() { return [...tasks.values()].sort((a, b) => b.startedAt - a.startedAt); }
 
 function ffmpegPath() {
   const cands = ['ffmpeg', 'D:\\ffmpeg\\bin\\ffmpeg.exe', 'C:\\ffmpeg\\bin\\ffmpeg.exe'];
@@ -40,22 +138,53 @@ function armAutoScan() {
   autoScanTimer = setInterval(() => {
     if (scanning || !win || win.isDestroyed()) return;
     lib.meta('autoscan_at', Date.now());
-    startScan(win.webContents);
+    startScan(win.webContents, 'incremental');
   }, 30 * 60 * 1000);
 }
 
+// 自动备份策略：间隔与保留份数可配，只在本机空闲（没有长任务）时跑
+function armAutoBackup() {
+  if (autoBackupTimer) { clearInterval(autoBackupTimer); autoBackupTimer = 0; }
+  if (!lib || config.get('autoBackup', true) === false) return;
+  const hours = Math.max(1, Number(config.get('autoBackupHours', 24)) || 24);
+  const keep = Math.max(1, Number(config.get('autoBackupKeep', 10)) || 10);
+  const tick = () => {
+    try {
+      if (!lib || scanning || syncing) return;
+      if (lib.backingUp) return;
+      const last = Number(lib.meta('last_backup_at') || 0);
+      if (last && Date.now() - last < hours * 3600 * 1000) return;
+      const task = taskStart('backupAuto', '自动备份数据库', { cancelable: false });
+      lib.backupCreate('auto').then((r) => {
+        lib.pruneBackups(keep);
+        taskFinish(task, 'done', r.name);
+      }).catch((e) => { logError('autoBackup', e); taskFinish(task, 'error', e.message); });
+    } catch (e) { logError('autoBackup', e); }
+  };
+  autoBackupTimer = setInterval(tick, Math.min(hours, 6) * 3600 * 1000);
+  setTimeout(tick, 90 * 1000);
+}
+
 protocol.registerSchemesAsPrivileged([
-  { scheme: 'idy', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, bypassCSP: true } }
+  // corsEnabled 必须开：渲染层要把视频画到 canvas 导出截帧，跨域会被判定污染
+  { scheme: 'idy', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, bypassCSP: true, corsEnabled: true } }
 ]);
 
 // 主进程异常只写日志，不弹 Electron 默认的「A JavaScript error occurred」窗口
 process.on('uncaughtException', (e) => {
   try { fs.appendFileSync(path.join(DATA_DIR, 'error.log'), `${new Date().toISOString()} ${e && e.stack || e}\n`); } catch (_) { }
 });
-process.on('unhandledRejection', () => { });
+process.on('unhandledRejection', (e) => { logError('unhandledRejection', e); });
 
 function createMini(workId) {
-  if (miniWin) { miniWin.focus(); return; }
+  if (miniWin && !miniWin.isDestroyed()) {
+    // 小窗已经开着：让它换片（以前只聚焦，点了另一条还是播旧的）
+    try { miniWin.webContents.send('mini:play', workId); } catch { }
+    if (miniWin.isMinimized()) miniWin.restore();
+    miniWin.show();
+    miniWin.focus();
+    return;
+  }
   miniWin = new BrowserWindow({
     width: 360, height: 640, minWidth: 240, minHeight: 420,
     frame: false, alwaysOnTop: true, resizable: true, backgroundColor: '#000',
@@ -65,8 +194,111 @@ function createMini(workId) {
   miniWin.on('closed', () => { miniWin = null; });
 }
 
+// ---------- 开发模式热重载 ----------
+// 以前改完代码必须手动停掉再 npm start，这里加个零依赖的监听：
+// 改 src/main 下的进程代码 → 自动重启；改 src/renderer / preload → 自动刷新窗口
+function setupDevReload() {
+  if (app.isPackaged || !isDev) return;
+  const root = path.join(__dirname, '..');
+  let timer = null;
+  let mainDirty = false;
+  let relaunching = false;
+  const fire = () => {
+    if (relaunching) return;
+    if (mainDirty) {
+      relaunching = true;
+      console.log('[dev] 主进程代码已更新，正在重启…');
+      app.relaunch();
+      app.exit(0);
+      return;
+    }
+    const w = BrowserWindow.getAllWindows().find((x) => !x.isDestroyed() && !x.getParentWindow());
+    if (w) {
+      console.log('[dev] 界面代码已更新，正在刷新窗口…');
+      try { w.webContents.reloadIgnoringCache(); } catch { }
+    }
+  };
+  try {
+    fs.watch(root, { recursive: true }, (_evt, file) => {
+      if (!file) return;
+      const rel = String(file).replace(/\\/g, '/');
+      if (!/\.(js|css|html)$/i.test(rel)) return;
+      if (/^(node_modules|dist|release|data)\//.test(rel)) return;
+      // 主进程 / preload 改动只能靠重启生效，渲染层刷新即可
+      if (rel.startsWith('main/') || rel === 'preload.js') mainDirty = true;
+      clearTimeout(timer);
+      timer = setTimeout(fire, 500);
+    });
+    console.log('[dev] 热重载已开启：改 src/main → 自动重启，改 src/renderer → 自动刷新');
+  } catch (e) {
+    logError('devWatch', e);
+  }
+}
+
+// ---------- 播放内核：libmpv ----------
+let mpv = null;
+let mpvCssRect = null;   // 渲染层传来的视频矩形（CSS px，相对视口）
+let mpvOverlayRect = null; // 渲染层传来的浮层窗口矩形（整个画面区）
+
+function mpvEngine() {
+  if (mpv) return mpv;
+  mpv = new MpvEngine({
+    getWindow: () => win,
+    // 画面窗口（只放 mpv 原生画面）与浮层窗口（压在画面之上、接收鼠标）分开
+    surfaceHtml: path.join(__dirname, '..', 'renderer', 'mpv-video.html'),
+    overlayHtml: path.join(__dirname, '..', 'renderer', 'mpv-surface.html'),
+    resolveFile: (id) => {
+      try {
+        const s = String(id);
+        // 转码产物走 idy://cache/<文件名>，映射回 data/transcode
+        if (s.startsWith('cache/')) {
+          const f = path.join(DATA_DIR, 'transcode', s.slice(6).replace(/[^\w.-]/g, ''));
+          return fs.existsSync(f) ? f : '';
+        }
+        const row = lib.db.prepare('SELECT abs_path FROM work WHERE id=?').get(s);
+        if (!row || !row.abs_path) return '';
+        if (!allowedPath(row.abs_path)) return '';
+        return fs.existsSync(row.abs_path) ? row.abs_path : '';
+      } catch {
+        return '';
+      }
+    },
+  });
+  mpv.on('state', (s) => { if (win && !win.isDestroyed()) win.webContents.send('mpv:state', s); });
+  mpv.on('fatal', (msg) => { if (win && !win.isDestroyed()) win.webContents.send('mpv:fatal', msg); });
+  mpv.on('log', (m) => { if (isDev) console.log('[mpv]', m); });
+  // mpv 子窗口吞掉的鼠标事件由它自己的 input.conf 经 IPC 转回来
+  mpv.on('input', (payload) => {
+    if (win && !win.isDestroyed()) win.webContents.send('mpv:input', payload);
+  });
+  return mpv;
+}
+
+// CSS px（视口坐标）→ 屏幕坐标，画面窗口按这个矩形贴上去
+function applyMpvRect() {
+  if (!mpv || !win || win.isDestroyed()) return;
+  const cb = win.getContentBounds();
+  if (mpvCssRect) {
+    mpv.setSurfaceRect({
+      x: cb.x + mpvCssRect.x,
+      y: cb.y + mpvCssRect.y,
+      width: mpvCssRect.width,
+      height: mpvCssRect.height,
+    });
+  }
+  if (mpvOverlayRect) {
+    mpv.setOverlayRect({
+      x: cb.x + mpvOverlayRect.x,
+      y: cb.y + mpvOverlayRect.y,
+      width: mpvOverlayRect.width,
+      height: mpvOverlayRect.height,
+    });
+  }
+}
+
 function createWindow() {
-  win = new BrowserWindow({
+  const saved = config ? config.get('windowBounds') : null;
+  const opts = {
     width: 1440, height: 900, minWidth: 1080, minHeight: 680,
     show: false, frame: false, backgroundColor: '#161823',
     icon: path.join(__dirname, '..', '..', 'build', 'icon.ico'),
@@ -77,13 +309,42 @@ function createWindow() {
       sandbox: false,
       spellcheck: false
     }
-  });
+  };
+  if (saved && Number.isFinite(saved.width) && Number.isFinite(saved.height)) {
+    opts.width = Math.max(1080, Math.round(saved.width));
+    opts.height = Math.max(680, Math.round(saved.height));
+    if (Number.isFinite(saved.x) && Number.isFinite(saved.y)) { opts.x = Math.round(saved.x); opts.y = Math.round(saved.y); }
+  }
+  win = new BrowserWindow(opts);
   win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
   win.once('ready-to-show', () => win.show());
   win.on('maximize', () => win.webContents.send('win:state', { maximized: true }));
   win.on('unmaximize', () => win.webContents.send('win:state', { maximized: false }));
+  // 画面窗口是独立的原生窗口，主窗口一移动/缩放就得跟着挪，否则视频会错位
+  for (const ev of ['move', 'resize', 'maximize', 'unmaximize', 'restore', 'enter-full-screen', 'leave-full-screen']) {
+    win.on(ev, () => applyMpvRect());
+  }
+  // 主窗口被激活时，系统会把从属窗口按创建顺序抬起来，画面窗口可能盖住浮层窗口，
+  // 这里立刻把浮层重新压到最上层，否则第二次进播放器就没法点画面了
+  win.on('focus', () => { if (mpv) mpv.raiseOverlay(); });
+  // 主窗口最小化时，画面窗口和浮层窗口要跟着收起来：
+  // 它们是从属窗口，正常会被系统一起隐藏，但浮层是透明窗口，
+  // 一旦留在屏幕上就会挡住整块区域、还一直吞鼠标。恢复时再放回去。
+  win.on('minimize', () => { if (mpv) mpv.setHostMinimized(true); });
+  win.on('restore', () => { if (mpv) { mpv.setHostMinimized(false); applyMpvRect(); } });
+  let boundsTimer = 0;
+  const saveBounds = () => {
+    if (!win || win.isDestroyed() || win.isMaximized() || win.isFullScreen()) return;
+    clearTimeout(boundsTimer);
+    boundsTimer = setTimeout(() => {
+      try { if (config) config.set('windowBounds', win.getBounds()); } catch { }
+    }, 400);
+  };
+  win.on('moved', saveBounds);
+  win.on('resized', saveBounds);
   win.on('closed', () => {
     win = null;
+    if (mpv) { try { mpv.destroy(); } catch { } mpv = null; }
     dy.destroy();
     if (process.platform !== 'darwin') app.quit();
   });
@@ -91,8 +352,17 @@ function createWindow() {
 
 function mimeOf(file) {
   const ext = path.extname(file).toLowerCase();
-  return ({ '.mp4': 'video/mp4', '.mkv': 'video/x-matroska', '.webm': 'video/webm', '.mov': 'video/quicktime',
-    '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.avif': 'image/avif' })[ext] || 'application/octet-stream';
+  return ({
+    '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mkv': 'video/x-matroska', '.webm': 'video/webm', '.mov': 'video/quicktime',
+    '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.avif': 'image/avif', '.gif': 'image/gif',
+    '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.aac': 'audio/aac', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.flac': 'audio/flac'
+  })[ext] || 'application/octet-stream';
+}
+
+// 允许读取的本地目录：素材根（只读）与数据目录（缩略图/音乐/转码产物）
+function allowedPath(p) {
+  if (!p) return false;
+  return isInside(lib.sourceRoot, p) || isInside(DATA_DIR, p) || (lib.dataDir && isInside(lib.dataDir, p));
 }
 
 function serveFile(file, rangeHeader) {
@@ -119,6 +389,9 @@ function serveFile(file, rangeHeader) {
       'Content-Type': mimeOf(file),
       'Accept-Ranges': 'bytes',
       'Content-Length': String(end - start + 1),
+      // 允许 canvas 读取像素（截帧 / GIF 预览）
+      'Access-Control-Allow-Origin': '*',
+      'Cross-Origin-Resource-Policy': 'cross-origin',
       ...(status === 206 ? { 'Content-Range': `bytes ${start}-${end}/${size}` } : {})
     }
   });
@@ -130,27 +403,45 @@ function isInside(root, file) {
   return f.startsWith(r + path.sep) || f === r;
 }
 
-async function startScan(sender) {
-  if (scanning) return;
+async function startScan(sender, mode = 'full') {
+  if (scanning) return { started: false, reason: '扫描已在进行中' };
   scanning = true;
+  const task = taskStart('scan', mode === 'incremental' ? '增量扫描素材目录' : '全量重建索引', { mode });
   try {
-    await lib.scan((p) => { if (sender && !sender.isDestroyed()) sender.send('scan:progress', p); });
-    const n = await lib.backfillAuthors().catch(() => 0);
-    if (n && sender && !sender.isDestroyed()) sender.send('scan:progress', { phase: 'backfill', authors: n });
+    await lib.scan((p) => {
+      if (sender && !sender.isDestroyed()) sender.send('scan:progress', p);
+      const label = p.phase === 'write' ? '写入索引' : p.phase === 'skip' ? '跳过' : p.phase === 'start' ? '准备' : '扫描';
+      taskUpdate(task, { percent: p.percent || 0, note: `${label} ${p.current || ''} ${p.done || 0}/${p.total || 0}`.replace(/\s+/g, ' ') });
+    }, { incremental: mode === 'incremental' });
+    // 回填作者资料最多等 60 秒：个别文件读不出来（网盘占位符等）时不能把整个扫描任务挂死
+    const n = await Promise.race([
+      lib.backfillAuthors().catch((e) => { logError('backfillAuthors', e); return 0; }),
+      new Promise((r) => setTimeout(() => r(0), 60000)),
+    ]);
+    if (n) {
+      if (sender && !sender.isDestroyed()) sender.send('scan:progress', { phase: 'backfill', authors: n });
+      taskUpdate(task, { note: `回填作者资料 ${n} 位` });
+    }
+    taskFinish(task, 'done');
+    return { started: true };
   } catch (e) {
+    logError('scan', e);
     if (sender && !sender.isDestroyed()) sender.send('scan:progress', { phase: 'error', message: e.message });
+    taskFinish(task, 'error', e.message);
+    return { started: true, error: e.message };
   } finally {
     scanning = false;
   }
 }
 
 async function syncAll(sender) {
-  if (syncing) return;
+  if (syncing) return { started: false, reason: '同步已在进行中' };
   syncing = true;
   syncStop = false;
   const authors = lib.authorsForSync();
   const sum = { authors: 0, works: 0 };
   const send = (p) => { if (sender && !sender.isDestroyed()) sender.send('dy:progress', p); };
+  const task = taskStart('dySync', '同步抖音作品数据', { total: authors.length });
   try {
     send({ phase: 'start', total: authors.length, done: 0 });
     for (let i = 0; i < authors.length; i++) {
@@ -160,13 +451,22 @@ async function syncAll(sender) {
         sum.authors += r.author || 0;
         sum.works += r.works || 0;
       } catch (e) { send({ phase: 'item-error', name: a.name, message: e.message }); }
-      if (syncStop) { send({ phase: 'done', stopped: true, ...sum }); break; }
+      if (syncStop) {
+        send({ phase: 'done', stopped: true, ...sum });
+        taskFinish(task, 'cancelled', `已同步 ${sum.authors} 位作者`);
+        return { started: true, stopped: true };
+      }
       send({ phase: 'progress', total: authors.length, done: i + 1, current: a.name, works: sum.works });
+      taskUpdate(task, { percent: (i + 1) / Math.max(1, authors.length) * 100, note: `${a.name} · 已回填 ${sum.works} 条` });
     }
     lib.meta('dy_synced_at', Date.now());
     send({ phase: 'done', ...sum });
+    taskFinish(task, 'done', `${sum.authors} 位作者 / ${sum.works} 条作品`);
+    return { started: true };
   } catch (e) {
     send({ phase: 'error', message: e.message });
+    taskFinish(task, 'error', e.message);
+    return { started: true, error: e.message };
   } finally {
     syncing = false;
   }
@@ -191,13 +491,18 @@ app.on('web-contents-created', (_e, wc) => {
 
 app.whenReady().then(async () => {
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  lib = new Library(DATA_DIR);
+  initLog(DATA_DIR);
+  config = new Config(DATA_DIR);
+  lib = new Library(DATA_DIR, { sourceRoot: config.get('sourceRoot', '') });
+  // 老库里作者/合集条数可能是 0（增量扫描只重算扫到的部分），启动自愈一次
+  try { lib.refreshCounts(); } catch (e) { logError('refreshCounts', e); }
 
   // 抖音登录态：cookie 额外备份一份，session 被清/升级后自动回灌
   const COOKIE_FILE = path.join(DATA_DIR, 'douyin-cookies.json');
+  // 抓取实际跑在 persist:douyin 分区，备份/回灌必须对准同一个分区，否则登录态根本没被保存
   const saveCookies = async () => {
     try {
-      const cs = await session.defaultSession.cookies.get({ domain: '.douyin.com' });
+      const cs = await dy.ses.cookies.get({ domain: '.douyin.com' });
       fs.writeFileSync(COOKIE_FILE, JSON.stringify(cs.map((c) => ({ name: c.name, value: c.value, domain: c.domain, path: c.path, secure: c.secure, httpOnly: c.httpOnly, expirationDate: c.expirationDate }))));
     } catch { }
   };
@@ -206,7 +511,7 @@ app.whenReady().then(async () => {
       if (!fs.existsSync(COOKIE_FILE)) return;
       const list = JSON.parse(fs.readFileSync(COOKIE_FILE, 'utf8'));
       for (const c of list) {
-        await session.defaultSession.cookies.set({ url: 'https://' + (c.domain || '.douyin.com').replace(/^\./, ''), name: c.name, value: c.value, domain: c.domain, path: c.path || '/', secure: !!c.secure, httpOnly: !!c.httpOnly, expirationDate: c.expirationDate }).catch(() => { });
+        await dy.restoreCookies([c]);
       }
     } catch { }
   };
@@ -222,9 +527,9 @@ app.whenReady().then(async () => {
     }
   }
 
-  // 抖音图片（头像/封面）在自家页面之外会被防盗链挡掉，补个 Referer 就能直连显示
+  // 抖音图片（头像/封面）与视频 CDN 在自家页面之外会被防盗链挡掉，补个 Referer 就能直连
   session.defaultSession.webRequest.onBeforeSendHeaders((details, cb) => {
-    if (/douyinpic\.com|douyin\.com/.test(details.url)) {
+    if (/douyinpic\.com|douyin\.com|douyinvod\.com|douyincdn\.com|byteimg\.com|zjcdn\.com|amemv\.com/i.test(details.url)) {
       details.requestHeaders.Referer = 'https://www.douyin.com/';
     }
     cb({ requestHeaders: details.requestHeaders });
@@ -237,7 +542,7 @@ app.whenReady().then(async () => {
       if (u.host === 'media') {
         const row = lib.db.prepare('SELECT abs_path FROM work WHERE id=?').get(id);
         if (!row || !fs.existsSync(row.abs_path)) return new Response('not found', { status: 404 });
-        if (!isInside(SOURCE_ROOT, row.abs_path)) return new Response('forbidden', { status: 403 });
+        if (!allowedPath(row.abs_path)) return new Response('forbidden', { status: 403 });
         return serveFile(row.abs_path, request.headers.get('range'));
       }
       if (u.host === 'thumb') {
@@ -248,13 +553,14 @@ app.whenReady().then(async () => {
       if (u.host === 'image') {
         const row = lib.db.prepare('SELECT abs_path FROM work_image WHERE work_id=? AND idx=?').get(id, Number(u.searchParams.get('i') || 0));
         if (!row || !fs.existsSync(row.abs_path)) return new Response('not found', { status: 404 });
-        if (!isInside(SOURCE_ROOT, row.abs_path)) return new Response('forbidden', { status: 403 });
+        if (!allowedPath(row.abs_path)) return new Response('forbidden', { status: 403 });
         return serveFile(row.abs_path, request.headers.get('range'));
       }
       if (u.host === 'music') {
         const row = lib.db.prepare('SELECT music_path FROM work WHERE id=?').get(id);
         if (!row || !row.music_path || !fs.existsSync(row.music_path)) return new Response('not found', { status: 404 });
-        if (!isInside(SOURCE_ROOT, row.music_path)) return new Response('forbidden', { status: 403 });
+        // 音乐落在 data/music，素材根是只读的，两者都要放行
+        if (!allowedPath(row.music_path)) return new Response('forbidden', { status: 403 });
         return serveFile(row.music_path, request.headers.get('range'));
       }
       if (u.host === 'avatar') {
@@ -274,54 +580,243 @@ app.whenReady().then(async () => {
     }
   });
 
-  ipcMain.handle('app:state', () => ({ stats: lib.stats(), scanning, isDev, dataDir: DATA_DIR, sourceRoot: SOURCE_ROOT }));
-  ipcMain.handle('works:list', (_e, opt) => lib.listWorks(opt || {}));
-  ipcMain.handle('works:featured', (_e, limit, offset) => lib.listFeatured(limit || 40, offset || 0));
-  ipcMain.handle('authors:list', (_e, opt) => lib.listAuthors(opt || {}));
-  ipcMain.handle('authors:get', (_e, id) => lib.getAuthor(id));
-  ipcMain.handle('works:get', (_e, id) => lib.getWork(id));
-  ipcMain.handle('works:search', (_e, text, opt) => lib.search(text, opt || {}));
-  ipcMain.handle('feed:start', (_e, opt) => lib.startFeed(opt || {}));
-  ipcMain.handle('feed:page', (_e, feedId, offset, limit) => lib.feedPage(feedId, offset, limit));
-  ipcMain.handle('fav:toggle', (_e, id) => ({ liked: lib.toggleFav(id) }));
-  ipcMain.handle('fav:list', () => lib.listFavs());
-  ipcMain.handle('fav:is', (_e, id) => lib.isFav(id));
-  ipcMain.handle('like:toggle', (_e, id) => ({ liked: lib.toggleLike(id) }));
-  ipcMain.handle('like:is', (_e, id) => lib.isLiked(id));
-  ipcMain.handle('watch:save', (_e, id, pos, dur, done) => lib.saveWatch(id, pos, dur, done));
-  ipcMain.handle('watch:get', (_e, id) => lib.getWatch(id));
-  ipcMain.handle('history:list', () => lib.listHistory());
-  ipcMain.handle('scan:start', (e) => { startScan(e.sender); return true; });
-  ipcMain.handle('scan:status', () => ({ scanning, stats: lib.stats() }));
-  ipcMain.handle('dy:status', async () => {
+  // ---------- 播放内核：libmpv ----------
+  // 渲染层只跟适配器打交道；找不到 mpv.exe 时 available=false，整条链路回退到 <video>
+  rpc('mpv:info', () => mpvEngine().info);
+  rpc('mpv:load', (_e, id, startMs) => mpvEngine().load(String(id), Math.max(0, Math.round(startMs || 0))));
+  rpc('mpv:loadUrl', (_e, url, startMs) => mpvEngine().loadUrl(String(url || ''), Math.max(0, Math.round(startMs || 0))));
+  rpc('mpv:play', () => { mpvEngine().play(); return true; });
+  rpc('mpv:pause', () => { mpvEngine().pause(); return true; });
+  rpc('mpv:seek', (_e, ms) => { mpvEngine().seek(Math.max(0, Math.round(ms || 0))); return true; });
+  rpc('mpv:speed', (_e, n) => { mpvEngine().setSpeed(n); return true; });
+  rpc('mpv:volume', (_e, n) => { mpvEngine().setVolume(n); return true; });
+  rpc('mpv:mute', (_e, on) => { mpvEngine().setMute(!!on); return true; });
+  rpc('mpv:stop', () => { mpvEngine().stop(); return true; });
+  // 截帧：mpv 截完顺手读成 dataURL，渲染层拿去当 canvas 的替代品
+  rpc('mpv:shot', async () => {
+    const r = await mpvEngine().screenshot();
+    if (!r || !r.path) return r || { error: '截图失败' };
+    try {
+      const buf = fs.readFileSync(r.path);
+      return { path: r.path, dataUrl: 'data:image/png;base64,' + buf.toString('base64') };
+    } catch (e) {
+      return { error: e.message };
+    }
+  });
+
+  // 画面窗口跟随 #vid 的实际位置，用 send 而不是 invoke：拖动窗口时每帧都在更新
+  ipcMain.on('mpv:rect', (_e, r) => {
+    if (!r || !Number.isFinite(r.x) || !Number.isFinite(r.width)) return;
+    mpvCssRect = r;
+    applyMpvRect();
+  });
+  // 浮层窗口铺满整个画面区（比视频窗口大），压在画面之上并接收鼠标
+  ipcMain.on('mpv:orect', (_e, r) => {
+    if (!r || !Number.isFinite(r.x) || !Number.isFinite(r.width)) return;
+    mpvOverlayRect = r;
+    applyMpvRect();
+  });
+  // 渲染层在脚本加载期就要知道能不能用 mpv（异步会与首次播放抢跑）
+  ipcMain.on('mpv:info-sync', (e) => { e.returnValue = mpvEngine().info; });
+  ipcMain.on('mpv:visible', (_e, on) => { if (mpv) mpv.setSurfaceVisible(!!on); });
+  // 中间浮层画到画面窗口里（原生画面之上），进度/时间这类状态单独走轻量通道
+  ipcMain.on('mpv:overlay', (_e, html) => { if (mpv) mpv.sendOverlay(html); });
+  ipcMain.on('mpv:state', (_e, st) => { if (mpv) mpv.sendState(st); });
+  ipcMain.on('mpv:ctx', (_e, menu) => { if (mpv) mpv.sendCtx(menu); });
+  // 浮层窗口页面就绪：让渲染层把浮层 HTML/状态重发一次（否则刚创建时会推空）
+  ipcMain.on('mpv:ready', () => { if (win && !win.isDestroyed()) win.webContents.send('mpv:ready'); });
+  // surface 窗口盖在画面上，鼠标事件要回传给渲染层，才能继续走原来那套点击/滚轮逻辑
+  ipcMain.on('mpv:input', (_e, payload) => {
+    if (win && !win.isDestroyed()) win.webContents.send('mpv:input', payload);
+  });
+
+  rpc('app:state', () => ({ stats: lib.stats(), scanning, isDev, dataDir: DATA_DIR, sourceRoot: lib.sourceRoot, autoplay: config.get('autoplay', true) }));
+  rpc('works:list', (_e, opt) => lib.listWorks(opt || {}));
+  rpc('works:featured', (_e, limit, offset) => lib.listFeatured(limit || 40, offset || 0));
+  rpc('authors:list', (_e, opt) => lib.listAuthors(opt || {}));
+  rpc('authors:get', (_e, id) => lib.getAuthor(id));
+  rpc('works:get', (_e, id) => lib.getWork(id));
+  rpc('works:search', (_e, text, opt) => lib.search(text, opt || {}));
+  rpc('feed:start', (_e, opt) => lib.startFeed(opt || {}));
+  rpc('feed:page', (_e, feedId, offset, limit) => lib.feedPage(feedId, offset, limit));
+  rpc('fav:toggle', (_e, id) => ({ liked: lib.toggleFav(id) }));
+  rpc('fav:list', (_e, offset, limit) => lib.listFavs(offset || 0, limit || 60));
+  rpc('fav:is', (_e, id) => lib.isFav(id));
+  rpc('like:toggle', (_e, id) => ({ liked: lib.toggleLike(id) }));
+  rpc('like:is', (_e, id) => lib.isLiked(id));
+  rpc('watch:save', (_e, id, pos, dur, done) => lib.saveWatch(id, pos, dur, done));
+  rpc('watch:get', (_e, id) => lib.getWatch(id));
+  rpc('history:list', (_e, offset, limit) => lib.listHistory(offset || 0, limit || 60));
+  rpc('scan:start', (e, mode) => startScan(e.sender, mode === 'incremental' ? 'incremental' : 'full'));
+  rpc('scan:cancel', () => { lib.cancelScan(); return true; });
+  rpc('scan:status', () => ({ scanning, progress: lib.scanProgress, stats: lib.stats() }));
+
+  // ---------- 素材根目录 ----------
+  rpc('settings:sourceRoot', () => ({ sourceRoot: lib.sourceRoot, exists: !!(lib.sourceRoot && fs.existsSync(lib.sourceRoot)) }));
+  rpc('settings:chooseSourceRoot', async () => {
+    const { dialog } = require('electron');
+    const r = await dialog.showOpenDialog(win, { title: '选择素材根目录（作者作品文件夹）', properties: ['openDirectory'] });
+    if (r.canceled || !r.filePaths[0]) return { ok: false, canceled: true };
+    const dir = r.filePaths[0];
+    config.set('sourceRoot', dir);
+    lib.sourceRoot = dir;
+    lib.meta('source_root', dir);
+    // 换了根目录，旧的目录指纹全部作废，否则增量会误跳过
+    lib.meta('author_mtimes', '{}');
+    lib.meta('author_sigs', '{}');
+    lib.storageCache = null;
+    try { armWatcher(); } catch { }
+    return { ok: true, sourceRoot: dir };
+  });
+
+  // ---------- 账号修复中心 ----------
+  rpc('repair:list', () => lib.repairList());
+  rpc('author:candidates', (_e, name) => dy.searchUsers(name).catch((e) => { logError('searchUsers', e); return []; }));
+  rpc('author:setSecOnly', (_e, id, sec) => lib.setAuthorSec(id, sec));
+  rpc('repair:fillAvatars', async () => {
+    try { return await lib.fillAvatars(); } catch (e) { logError('fillAvatars', e); return { total: 0, ok: 0, error: e.message }; }
+  });
+  rpc('pins:openVideo', (_e, awemeId) => {
+    const id = String(awemeId || '').replace(/\D/g, '');
+    if (!id) return false;
+    shell.openExternal('https://www.douyin.com/video/' + id);
+    return true;
+  });
+
+  // ---------- 存储分析 ----------
+  rpc('storage:stats', () => lib.storageStats());
+  // 查重要跑几万次文件读取，必须登记成任务、给出进度、允许取消，否则界面像卡死
+  rpc('storage:duplicates', async (e) => {
+    const task = taskStart('dedup', '检测重复文件', { cancelable: true });
+    dupStop = false;
+    try {
+      const groups = await lib.duplicateGroups(
+        (p) => {
+          const percent = p.total ? Math.round(p.done / p.total * 100) : 0;
+          taskUpdate(task, { percent, note: `已比对 ${p.done}/${p.total} 个候选文件` });
+          try { if (!e.sender.isDestroyed()) e.sender.send('dedup:progress', { ...p, percent }); } catch { }
+        },
+        () => dupStop,
+      );
+      taskFinish(task, dupStop ? 'cancelled' : 'done', `${groups.length} 组重复`);
+      return groups;
+    } catch (err) {
+      taskFinish(task, 'error', err.message);
+      return [];
+    }
+  });
+  rpc('storage:dupCancel', () => { dupStop = true; return true; });
+
+  // ---------- 文案导出 ----------
+  rpc('export:desc', async (_e, scope) => {
+    const { dialog } = require('electron');
+    const rows = lib.exportDescriptions(scope || {});
+    const r = await dialog.showSaveDialog(win, { title: '导出文案', defaultPath: 'IDY-文案.txt', filters: [{ name: '文本', extensions: ['txt'] }] });
+    if (r.canceled || !r.filePath) return null;
+    const text = rows.map((x) => [x.author, x.title, x.desc, x.url].filter(Boolean).join(' | ')).join('\n');
+    await require('node:fs/promises').writeFile(r.filePath, text, 'utf8');
+    return { path: r.filePath, n: rows.length };
+  });
+
+  // ---------- 备份 / 恢复 ----------
+  rpc('backup:create', async (e) => {
+    const task = taskStart('backup', '备份数据库', { cancelable: false });
+    try {
+      const r = await lib.backupCreate('manual', (p) => {
+        taskUpdate(task, { percent: p.percent || 0, note: '正在复制数据库' });
+        try { if (!e.sender.isDestroyed()) e.sender.send('backup:progress', p); } catch { }
+      });
+      taskFinish(task, 'done', r.name);
+      return { ok: true, ...r };
+    } catch (err) {
+      logError('backup', err);
+      taskFinish(task, 'error', err.message);
+      return { ok: false, error: err.message };
+    }
+  });
+  rpc('backup:list', () => lib.backupList());
+  rpc('backup:restore', async (_e, file) => {
+    const task = taskStart('restore', '恢复数据库备份', { cancelable: false });
+    try {
+      const r = await lib.backupRestore(file, (p) => taskUpdate(task, { percent: p.percent || 0, note: p.phase === 'restore' ? '正在覆盖当前库' : '正在快照当前库' }));
+      taskFinish(task, 'done', '已恢复');
+      // 恢复后所有窗口的页面状态都要失效，否则还在显示旧数据
+      broadcast('library:reloaded', { at: Date.now(), snapshot: r && r.snapshot ? r.snapshot.name : '' });
+      return { ok: true, snapshot: r && r.snapshot };
+    } catch (e) {
+      logError('restore', e);
+      taskFinish(task, 'error', e.message);
+      return { ok: false, error: e.message };
+    }
+  });
+  rpc('backup:policy', (_e, next) => {
+    if (next === undefined) {
+      return {
+        on: config.get('autoBackup', true) !== false,
+        hours: Number(config.get('autoBackupHours', 24)) || 24,
+        keep: Number(config.get('autoBackupKeep', 10)) || 10,
+        last: Number(lib.meta('last_backup_at') || 0),
+        list: lib.backupList(),
+      };
+    }
+    if (next.on !== undefined) config.set('autoBackup', !!next.on);
+    if (next.hours) config.set('autoBackupHours', Math.max(1, Number(next.hours) || 24));
+    if (next.keep) config.set('autoBackupKeep', Math.max(1, Number(next.keep) || 10));
+    armAutoBackup();
+    return { on: config.get('autoBackup', true) !== false, hours: Number(config.get('autoBackupHours', 24)), keep: Number(config.get('autoBackupKeep', 10)) };
+  });
+
+  // ---------- 自动连播 ----------
+  rpc('settings:autoplay', (_e, on) => {
+    if (on === undefined) return { on: config.get('autoplay', true) };
+    config.set('autoplay', !!on);
+    return { on: !!on };
+  });
+  rpc('dy:status', async () => {
     const s = await dy.loginState().catch(() => ({ loggedIn: false }));
     if (s.loggedIn && global.__idySaveCookies) await global.__idySaveCookies();
     return { ...s, syncing, syncedAt: Number(lib.meta('dy_synced_at') || 0), authors: lib.authorsForSync().length };
   });
-  ipcMain.handle('dy:sync', (e) => { syncAll(e.sender); return true; });
-  ipcMain.handle('dy:syncStop', () => { syncStop = true; return true; });
+  rpc('dy:sync', (e) => syncAll(e.sender));
+  rpc('dy:syncStop', () => { syncStop = true; return true; });
   let pinsStop = false;
-  ipcMain.handle('author:syncPins', async (e) => {
+  rpc('author:syncPins', async (e) => {
+    // 置顶任务必须防重入：连点两次会同时开两条 8 秒间隔的抓取，直接把账号打进风控
+    if (pinsRunning) return { ok: false, error: '置顶补齐已在进行中', running: true };
+    pinsRunning = true;
     pinsStop = false;
-    const r = await lib.syncPins(dy, {
-      delay: 8000,
-      onProgress: (p) => { try { e.sender.send('pins:progress', p); } catch { } },
-      shouldStop: () => pinsStop,
-    });
-    return r;
+    const task = taskStart('pins', '补齐作者置顶', { cancelable: true });
+    try {
+      const r = await lib.syncPins(dy, {
+        delay: 8000,
+        onProgress: (p) => {
+          try { e.sender.send('pins:progress', p); } catch { }
+          const percent = p.total ? Math.round((p.done || 0) / p.total * 100) : 0;
+          taskUpdate(task, { percent, note: `${p.name || ''}${p.reason ? ' · ' + p.reason : ''} · 已补 ${p.tops || 0} 条` });
+        },
+        shouldStop: () => pinsStop,
+      });
+      taskFinish(task, pinsStop ? 'cancelled' : (r && r.failed ? 'done' : 'done'), `${(r && r.ok) || 0}/${(r && r.total) || 0} 位作者`);
+      return r;
+    } catch (err) {
+      taskFinish(task, 'error', err.message);
+      throw err;
+    } finally {
+      pinsRunning = false;
+    }
   });
-  ipcMain.handle('author:pinsStop', () => { pinsStop = true; return true; });
-  ipcMain.handle('author:setSec', async (e, id, text) => lib.setSecAndSync(dy, id, text));
-  ipcMain.handle('author:setSecBulk', async (e, text) => lib.setSecBulk(dy, text));
-  ipcMain.handle('dy:showWindow', async () => {
+  rpc('author:pinsStop', () => { pinsStop = true; return true; });
+  rpc('author:setSec', async (e, id, text) => lib.setSecAndSync(dy, id, text));
+  rpc('author:setSecBulk', async (e, text) => lib.setSecBulk(dy, text));
+  rpc('dy:showWindow', async () => {
     try {
       await dy.ensure();
       if (dy.win && !dy.win.isDestroyed()) { dy.win.show(); dy.win.focus(); return { shown: true, url: dy.win.webContents.getURL() }; }
     } catch (err) { return { shown: false, error: err.message }; }
     return { shown: false };
   });
-  ipcMain.handle('dy:syncAuthor', async (_e, id) => lib.syncAuthor(id, dy, 2));
-  ipcMain.handle('dy:login', async (e) => {
+  rpc('dy:syncAuthor', async (_e, id) => lib.syncAuthor(id, dy, 2));
+  rpc('dy:login', async (e) => {
     const r = await dy.login().catch((err) => ({ loggedIn: false, error: err.message }));
     if (r && r.loggedIn) {
       const user = r.user || await dy.self().catch(() => null);
@@ -332,44 +827,44 @@ app.whenReady().then(async () => {
     }
     return r;
   });
-  ipcMain.handle('dy:logout', async () => {
+  rpc('dy:logout', async () => {
     await dy.logout().catch(() => { });
     if (global.__idyClearCookies) global.__idyClearCookies();
     lib.meta('dy_login_at', '0');
     return { loggedIn: false };
   });
-  ipcMain.handle('dy:liked', async (_e, cursor = 0, count = 20) => dy.liked(cursor, count).catch(() => null));
-  ipcMain.handle('dy:collections', async (_e, cursor = 0, count = 20) => dy.collections(cursor, count).catch(() => null));
-  ipcMain.handle('dy:following', async (_e, offset = 0, count = 20) => dy.following(offset, count).catch(() => null));
-  ipcMain.handle('dy:probe', async () => dy.probe());
-  ipcMain.handle('dy:mine', async () => {
+  rpc('dy:liked', async (_e, cursor = 0, count = 20) => dy.liked(cursor, count).catch(() => null));
+  rpc('dy:collections', async (_e, cursor = 0, count = 20) => dy.collections(cursor, count).catch(() => null));
+  rpc('dy:following', async (_e, offset = 0, count = 20) => dy.following(offset, count).catch(() => null));
+  rpc('dy:probe', async () => dy.probe());
+  rpc('dy:mine', async () => {
     const st = await dy.loginState().catch(() => ({ loggedIn: false }));
     if (!st.loggedIn) return { loggedIn: false };
     const user = await dy.self().catch(() => null);
     return { loggedIn: true, user };
   });
-  ipcMain.handle('shell:reveal', (_e, p) => {
+  rpc('shell:reveal', (_e, p) => {
     if (!p || !fs.existsSync(p)) return;
     if (fs.statSync(p).isDirectory()) shell.openPath(p); else shell.showItemInFolder(p);
   });
-  ipcMain.handle('shell:openExternal', (_e, url) => {
+  rpc('shell:openExternal', (_e, url) => {
     if (!/^https?:/i.test(String(url || ''))) return false;
     shell.openExternal(url);
     return true;
   });
-  ipcMain.handle('work:dyRefresh', async (_e, id) => {
-    const row = lib.db.prepare('SELECT douyin_id FROM work WHERE id=?').get(id);
-    if (!row || !row.douyin_id) return null;
-    const d = await lib.fetchDetail(row.douyin_id).catch(() => null);
-    if (!d) return null;
-    return { likes: d.likes, desc: d.desc, title: d.desc };
+  rpc('work:dyRefresh', async (_e, id) => {
+    const r = await lib.refreshWorkFromDouyin(id, dy).catch((e) => { logError('dyRefresh', e); return { ok: false, reason: e.message }; });
+    if (r && r.ok && win && !win.isDestroyed()) {
+      try { win.webContents.send('work:dy', r.work); } catch { }
+    }
+    return r;
   });
-  ipcMain.handle('music:get', async (_e, id) => {
+  rpc('music:get', async (_e, id) => {
     const m = await lib.albumMusic(id).catch(() => null);
     if (!m) return null;
     return { url: 'idy://music/' + encodeURIComponent(id), title: m.title, author: m.author };
   });
-  ipcMain.handle('music:stats', () => ({
+  rpc('music:stats', () => ({
     album: lib.db.prepare("SELECT count(*) n FROM work WHERE kind='album'").get().n,
     withId: lib.db.prepare("SELECT count(*) n FROM work WHERE kind='album' AND length(douyin_id)>0").get().n,
     ok: lib.db.prepare('SELECT count(*) n FROM work WHERE music_path IS NOT NULL').get().n,
@@ -377,18 +872,26 @@ app.whenReady().then(async () => {
     gone: lib.db.prepare("SELECT count(*) n FROM work WHERE music_state='gone'").get().n,
     nomusic: lib.db.prepare("SELECT count(*) n FROM work WHERE music_state='nomusic'").get().n
   }));
-  ipcMain.handle('music:collect', async (e) => {
+  rpc('music:collect', async (e) => {
     if (musicCollecting) return { running: true };
     musicCollecting = true;
+    musicStop = false;
     const sender = e.sender;
+    const task = taskStart('music', '采集图集背景音乐', { cancelable: true });
     try {
       const r = await lib.collectAlbumMusic((p) => {
         try { if (!sender.isDestroyed()) sender.send('music:progress', p); } catch { }
-      });
+        taskUpdate(task, { percent: p.total ? p.done / p.total * 100 : 0, note: `${p.done}/${p.total} · 成功 ${p.ok}` });
+      }, () => musicStop);
+      taskFinish(task, musicStop ? 'cancelled' : 'done', `${r.ok}/${r.total} 条`);
       return r;
+    } catch (err) {
+      taskFinish(task, 'error', err.message);
+      throw err;
     } finally { musicCollecting = false; }
   });
-  ipcMain.handle('music:pick', async (_e, id) => {
+  rpc('music:stop', () => { musicStop = true; return true; });
+  rpc('music:pick', async (_e, id) => {
     const { dialog } = require('electron');
     const r = await dialog.showOpenDialog(win, {
       title: '选择图集背景音乐', properties: ['openFile'],
@@ -398,28 +901,28 @@ app.whenReady().then(async () => {
     const out = lib.setMusicFile(id, r.filePaths[0]);
     return out && out.ok ? { url: 'idy://music/' + encodeURIComponent(id), title: out.title, author: '本地' } : out;
   });
-  ipcMain.handle('library:import', async (_e, paths) => lib.importPaths(Array.isArray(paths) ? paths : []));
-  ipcMain.handle('mini:open', (_e, id) => { createMini(id); return true; });
+  rpc('library:import', async (_e, paths) => lib.importPaths(Array.isArray(paths) ? paths : []));
+  rpc('mini:open', (_e, id) => { createMini(id); return true; });
 
   // ---------- 合集 / 标签 ----------
-  ipcMain.handle('col:list', () => lib.listCollections());
-  ipcMain.handle('col:save', (_e, name, id, kind) => lib.saveCollection(name, id, kind || 'collection'));
-  ipcMain.handle('col:del', (_e, id) => lib.deleteCollection(id));
-  ipcMain.handle('col:add', (_e, colId, workId) => lib.collectionAdd(colId, workId));
-  ipcMain.handle('col:remove', (_e, colId, workId) => lib.collectionRemove(colId, workId));
-  ipcMain.handle('col:works', (_e, id, offset, limit) => lib.collectionWorks(id, offset || 0, limit || 60));
-  ipcMain.handle('col:ofWork', (_e, workId) => lib.collectionsOfWork(workId));
+  rpc('col:list', () => lib.listCollections());
+  rpc('col:save', (_e, name, id, kind) => lib.saveCollection(name, id, kind || 'collection'));
+  rpc('col:del', (_e, id) => lib.deleteCollection(id));
+  rpc('col:add', (_e, colId, workId) => lib.collectionAdd(colId, workId));
+  rpc('col:remove', (_e, colId, workId) => lib.collectionRemove(colId, workId));
+  rpc('col:works', (_e, id, offset, limit) => lib.collectionWorks(id, offset || 0, limit || 60));
+  rpc('col:ofWork', (_e, workId) => lib.collectionsOfWork(workId));
 
   // ---------- 订阅 / 统计 ----------
-  ipcMain.handle('author:sub', (_e, id) => lib.toggleSubscribe(id));
-  ipcMain.handle('author:pin', (_e, id, workId, on) => lib.setAuthorPin(id, workId, on));
-  ipcMain.handle('author:timeline', (_e, id) => lib.timeline(id));
-  ipcMain.handle('author:updates', () => lib.subscribedUpdates());
-  ipcMain.handle('author:updatesClear', () => lib.clearUpdates());
-  ipcMain.handle('stats:overview', () => lib.statsOverview());
+  rpc('author:sub', (_e, id) => lib.toggleSubscribe(id));
+  rpc('author:pin', (_e, id, workId, on) => lib.setAuthorPin(id, workId, on));
+  rpc('author:timeline', (_e, id) => lib.timeline(id));
+  rpc('author:updates', () => lib.subscribedUpdates());
+  rpc('author:updatesClear', () => lib.clearUpdates());
+  rpc('stats:overview', (_e, days) => lib.statsOverview(days || 14));
 
   // ---------- 导出 ----------
-  ipcMain.handle('export:csv', async (_e, kind) => {
+  rpc('export:csv', async (_e, kind) => {
     const { dialog } = require('electron');
     const nameMap = { works: '作品列表', authors: '作者列表', watch: '观看记录' };
     const r = await dialog.showSaveDialog(win, {
@@ -440,7 +943,7 @@ app.whenReady().then(async () => {
   });
 
   // ---------- 图集整本导出 ----------
-  ipcMain.handle('album:export', async (_e, id) => {
+  rpc('album:export', async (_e, id) => {
     const { dialog } = require('electron');
     const row = lib.db.prepare('SELECT title,douyin_id FROM work WHERE id=?').get(id);
     const imgs = lib.db.prepare('SELECT abs_path,idx FROM work_image WHERE work_id=? ORDER BY idx').all(id);
@@ -458,7 +961,7 @@ app.whenReady().then(async () => {
   });
 
   // ---------- 截帧 / GIF ----------
-  ipcMain.handle('frame:save', async (_e, name, dataUrl) => {
+  rpc('frame:save', async (_e, name, dataUrl) => {
     const { dialog } = require('electron');
     const r = await dialog.showSaveDialog(win, { title: '保存这一帧', defaultPath: name + '.png', filters: [{ name: 'PNG', extensions: ['png'] }] });
     if (r.canceled || !r.filePath) return null;
@@ -466,7 +969,7 @@ app.whenReady().then(async () => {
     await require('node:fs/promises').writeFile(r.filePath, buf);
     return { path: r.filePath };
   });
-  ipcMain.handle('frame:album', async (_e, id, idx) => {
+  rpc('frame:album', async (_e, id, idx) => {
     const { dialog } = require('electron');
     const row = lib.db.prepare('SELECT abs_path FROM work_image WHERE work_id=? AND idx=?').get(id, idx || 0);
     if (!row) return null;
@@ -476,7 +979,79 @@ app.whenReady().then(async () => {
     await require('node:fs/promises').copyFile(row.abs_path, r.filePath);
     return { path: r.filePath };
   });
-  ipcMain.handle('gif:make', async (_e, id, fromSec) => {
+  // 时间条预览：按毫秒抽一帧，返回 dataURL（canvas 被污染时的兜底方案）
+  rpc('frame:preview', async (_e, id, ms) => {
+    const row = lib.db.prepare('SELECT abs_path FROM work WHERE id=?').get(id);
+    if (!row || !fs.existsSync(row.abs_path)) return { error: 'no-file' };
+    const ff = ffmpegPath();
+    if (!ff) return { error: 'no-ffmpeg' };
+    const tmp = path.join(os.tmpdir(), 'idy-prev-' + process.pid + '.jpg');
+    await new Promise((res) => {
+      require('node:child_process').execFile(ff, ['-y', '-v', 'error',
+        '-ss', String(Math.max(0, (ms || 0) / 1000)), '-i', row.abs_path,
+        '-frames:v', '1', '-vf', 'scale=480:-2', '-q:v', '4', tmp],
+      { timeout: 20000, windowsHide: true }, () => res());
+    });
+    try {
+      if (!fs.existsSync(tmp)) return { error: 'failed' };
+      const b = fs.readFileSync(tmp);
+      fs.rmSync(tmp, { force: true });
+      return { dataUrl: 'data:image/jpeg;base64,' + b.toString('base64') };
+    } catch (e) { return { error: e.message }; }
+  });
+
+  // 按毫秒保存一帧（帧级精确，绕开播放器当前时间的偏差）
+  rpc('frame:saveAt', async (_e, id, ms) => {
+    const row = lib.db.prepare('SELECT abs_path,douyin_id FROM work WHERE id=?').get(id);
+    if (!row || !fs.existsSync(row.abs_path)) return { error: 'no-file' };
+    const ff = ffmpegPath();
+    if (!ff) return { error: 'no-ffmpeg' };
+    const { dialog } = require('electron');
+    const sec = (Math.max(0, ms || 0) / 1000).toFixed(2);
+    const r = await dialog.showSaveDialog(win, {
+      title: '保存这一帧',
+      defaultPath: `IDY_${row.douyin_id || id}_${sec.replace('.', '_')}s.png`,
+      filters: [{ name: 'PNG', extensions: ['png'] }]
+    });
+    if (r.canceled || !r.filePath) return null;
+    await new Promise((res) => {
+      require('node:child_process').execFile(ff, ['-y', '-v', 'error',
+        '-ss', sec, '-i', row.abs_path, '-frames:v', '1', r.filePath],
+      { timeout: 30000, windowsHide: true }, () => res());
+    });
+    return fs.existsSync(r.filePath) ? { path: r.filePath } : { error: 'failed' };
+  });
+
+  // 区间 GIF：两遍调色板，画质比直接 -loop 好很多
+  rpc('gif:range', async (_e, id, startMs, endMs) => {
+    const row = lib.db.prepare('SELECT abs_path,douyin_id FROM work WHERE id=?').get(id);
+    if (!row || !fs.existsSync(row.abs_path)) return { error: 'no-file' };
+    const ff = ffmpegPath();
+    if (!ff) return { error: 'no-ffmpeg' };
+    const from = Math.max(0, (startMs || 0) / 1000);
+    const span = Math.max(0.2, Math.min(30, ((endMs || 0) - (startMs || 0)) / 1000));
+    const { dialog } = require('electron');
+    const r = await dialog.showSaveDialog(win, {
+      title: '导出 GIF 片段',
+      defaultPath: `IDY_${row.douyin_id || id}_${from.toFixed(1)}-${(from + span).toFixed(1)}s.gif`,
+      filters: [{ name: 'GIF', extensions: ['gif'] }]
+    });
+    if (r.canceled || !r.filePath) return null;
+    const palette = path.join(os.tmpdir(), 'idy-pal-' + process.pid + '.png');
+    const filter = 'fps=12,scale=480:-2:flags=lanczos';
+    const run = (args) => new Promise((res) => {
+      require('node:child_process').execFile(ff, args, { timeout: 120000, windowsHide: true }, () => res());
+    });
+    await run(['-y', '-v', 'error', '-ss', String(from), '-t', String(span), '-i', row.abs_path,
+      '-vf', filter + ',palettegen=stats_mode=diff', palette]);
+    await run(['-y', '-v', 'error', '-ss', String(from), '-t', String(span), '-i', row.abs_path,
+      '-i', palette, '-lavfi', filter + '[x];[x][1:v]paletteuse=dither=bayer',
+      '-loop', '0', r.filePath]);
+    try { fs.rmSync(palette, { force: true }); } catch { }
+    return fs.existsSync(r.filePath) ? { path: r.filePath, from, to: from + span } : { error: 'failed' };
+  });
+
+  rpc('gif:make', async (_e, id, fromSec) => {
     const row = lib.db.prepare('SELECT abs_path,title,douyin_id FROM work WHERE id=?').get(id);
     if (!row) return null;
     const { dialog } = require('electron');
@@ -493,7 +1068,7 @@ app.whenReady().then(async () => {
   });
 
   // ---------- HEVC / AV1 转码 ----------
-  ipcMain.handle('video:transcode', async (_e, id) => {
+  rpc('video:transcode', async (_e, id) => {
     const row = lib.db.prepare('SELECT abs_path,douyin_id FROM work WHERE id=?').get(id);
     if (!row || !fs.existsSync(row.abs_path)) return null;
     const outDir = path.join(DATA_DIR, 'transcode');
@@ -512,46 +1087,670 @@ app.whenReady().then(async () => {
   });
 
   // ---------- 缩略图预热 ----------
-  ipcMain.handle('thumbs:prewarm', async (e) => {
+  rpc('thumbs:prewarm', async (e) => {
     if (thumbWarming) return { running: true };
     thumbWarming = true;
+    thumbStop = false;
     const sender = e.sender;
+    const task = taskStart('thumbs', '预热缩略图', { cancelable: true });
     try {
       const pendingAll = lib.db.prepare("SELECT COUNT(*) n FROM work WHERE kind='video' AND (cover_path IS NULL OR cover_path='')").get().n;
-      const total = Math.min(pendingAll, 1200);
+      const total = pendingAll;
       let done = 0;
-      while (true) {
-        const ids = lib.thumbPending(40);
+      // 一轮最多跑 8 分钟：库大的时候分几次启动慢慢补齐，不必卡在固定条数上
+      const deadline = Date.now() + 8 * 60 * 1000;
+      const tried = new Set();
+      while (!thumbStop && Date.now() < deadline) {
+        const ids = lib.thumbPending(40, tried);
         if (!ids.length) break;
-        for (const id of ids) { await lib.ensureThumb(id).catch(() => null); done++; if (done >= total) break; }
+        for (const id of ids) {
+          if (thumbStop) break;
+          tried.add(id);
+          // low 优先级：用户当前看到的卡片永远排在预热前面
+          await lib.ensureThumb(id, { low: true }).catch(() => null);
+          done++;
+          if ((done & 15) === 0) {
+            try { if (!sender.isDestroyed()) sender.send('thumbs:progress', { done, total }); } catch { }
+          }
+        }
         try { if (!sender.isDestroyed()) sender.send('thumbs:progress', { done, total }); } catch { }
-        if (done >= total) break;
+        taskUpdate(task, { percent: total ? done / total * 100 : 0, note: `${done}/${total}` });
       }
+      // 本轮结束：明确告诉界面收尾，否则页头会一直挂着「缩略图预热 320/54563」
+      try { if (!sender.isDestroyed()) sender.send('thumbs:progress', { done, total, finished: true }); } catch { }
+      taskFinish(task, thumbStop ? 'cancelled' : 'done', `${done}/${total}`);
       return { done, total };
+    } catch (err) {
+      taskFinish(task, 'error', err.message);
+      throw err;
     } finally { thumbWarming = false; }
+  });
+  rpc('thumbs:stop', () => { thumbStop = true; return true; });
+
+  // 重新获取所有封面：先让后台预热停下来，再强制重抽；进度走任务中心，按钮立刻返回
+  rpc('cover:rebuild', async () => {
+    if (coverRunning) return { ok: true, running: true };
+    if (thumbWarming) {
+      thumbStop = true;
+      const until = Date.now() + 12000;
+      while (thumbWarming && Date.now() < until) await new Promise((res) => setTimeout(res, 150));
+      if (thumbWarming) return { ok: false, error: '封面预热仍在进行，请稍后再试' };
+    }
+    coverRunning = true;
+    coverStop = false;
+    const task = taskStart('thumbs', '重新获取所有视频的封面', { cancelable: true });
+    lib.rebuildThumbs((p) => {
+      broadcast('thumbs:progress', { ...p, finished: p.done >= p.total });
+      taskUpdate(task, { percent: p.total ? p.done / p.total * 100 : 0, note: `${p.done}/${p.total}` });
+    }, () => coverStop).then((r) => {
+      broadcast('thumbs:progress', { ...r, finished: true });
+      taskFinish(task, r.cancelled ? 'cancelled' : 'done', `${r.generated}/${r.total}`);
+      broadcast('library:reloaded', { at: Date.now(), reason: 'thumbs' });
+    }).catch((e) => {
+      taskFinish(task, 'error', e.message);
+      broadcast('thumbs:progress', { done: 0, total: 0, finished: true, error: e.message });
+    }).finally(() => { coverRunning = false; });
+    return { ok: true, started: true };
   });
 
   // ---------- 错误可视化 ----------
-  ipcMain.handle('errors:recent', () => {
-    const out = { runtime: '', blocked: 0, thumbs: 0, last: [] };
-    try {
-      const f = path.join(DATA_DIR, 'error.log');
-      if (fs.existsSync(f)) {
-        const all = fs.readFileSync(f, 'utf8').trim().split('\n');
-        out.last = all.slice(-40);
-        out.runtime = all.length + ' 条';
-      }
-    } catch { }
+  // 轮转后的 error.log.1 也必须读，否则刚轮转完就显示"没有错误"
+  rpc('errors:recent', () => {
+    const logInfo = logStats();
+    const last = readRecent(40);
+    let blocked = 0;
     try {
       const f = path.join(DATA_DIR, 'nav-block.log');
-      if (fs.existsSync(f)) out.blocked = fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).length;
+      if (fs.existsSync(f)) blocked = fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).length;
     } catch { }
-    return out;
+    return {
+      runtime: `${last.length} 条`,
+      files: logInfo.files,
+      bytes: logInfo.bytes,
+      path: logInfo.path,
+      blocked,
+      last,
+    };
+  });
+  rpc('errors:clear', () => { logClear(); return true; });
+  rpc('errors:open', () => {
+    const f = path.join(DATA_DIR, 'error.log');
+    if (fs.existsSync(f)) shell.showItemInFolder(f); else shell.openPath(DATA_DIR);
+    return true;
+  });
+
+  // ---------- 任务中心 ----------
+  rpc('task:list', () => taskList());
+  rpc('task:cancel', (_e, id) => {
+    const t = tasks.get(id);
+    if (!t || t.status !== 'running') return false;
+    if (t.type === 'scan') lib.cancelScan();
+    else if (t.type === 'dySync') syncStop = true;
+    else if (t.type === 'pins') pinsStop = true;
+    else if (t.type === 'music') musicStop = true;
+    else if (t.type === 'thumbs') { thumbStop = true; coverStop = true; }
+    else if (t.type === 'dedup') dupStop = true;
+    else if (t.type === 'collect') collectState.stop = true;
+    else if (t.type === 'dyDownload') downloadStop = true;
+    else if (t.type === 'dyCatchUp') catchUpStop = true;
+    else if (t.type === 'archive') archiveStop = true;
+    else return false;
+    taskUpdate(t, { note: '正在停止…' });
+    return true;
+  });
+
+  // ---------- 缓存管理 ----------
+  rpc('cache:stats', async () => {
+    const stats = await lib.cacheStats();
+    return { ...stats, dbBytes: fs.existsSync(lib.dbPath) ? fs.statSync(lib.dbPath).size : 0 };
+  });
+  rpc('cache:clear', async (_e, kind) => {
+    const r = await lib.cacheClear(kind);
+    if (kind === 'thumbs' || kind === 'avatars') broadcast('library:reloaded', { at: Date.now(), reason: 'cache' });
+    return r;
+  });
+
+  // ---------- 数据体检 ----------
+  rpc('health:check', () => lib.healthCheck());
+  rpc('health:fix', async (_e, kind) => {
+    const task = taskStart('health', '数据体检修复：' + kind, { cancelable: false });
+    try {
+      const r = await lib.healthFix(kind);
+      taskFinish(task, 'done', `变更 ${r.changed || r.scans || 0} 项`);
+      broadcast('library:reloaded', { at: Date.now(), reason: 'health' });
+      return r;
+    } catch (err) {
+      taskFinish(task, 'error', err.message);
+      return { ok: false, error: err.message };
+    }
+  });
+
+  // ---------- 播放页推荐 ----------
+  rpc('player:suggest', (_e, id, limit) => lib.playerSuggest(id, limit || 12));
+  rpc('dy:state', () => dy.state());
+
+  // ---------- 观看历史 ----------
+  rpc('history:remove', (_e, id) => lib.removeHistory(id));
+  rpc('history:clear', () => lib.clearHistory());
+
+  // ---------- 回收站 / 删除 ----------
+  rpc('work:trash', (_e, ids) => {
+    const r = lib.trashWorks(ids);
+    broadcast('library:reloaded', { at: Date.now(), reason: 'trash' });
+    return r;
+  });
+  rpc('work:restore', (_e, ids) => {
+    const r = lib.restoreWorks(ids);
+    broadcast('library:reloaded', { at: Date.now(), reason: 'restore' });
+    return r;
+  });
+  rpc('work:trashList', (_e, opt) => lib.listTrash(opt || {}));
+  rpc('work:purgeTrash', () => {
+    const r = lib.purgeTrash(0);
+    broadcast('library:reloaded', { at: Date.now(), reason: 'purge' });
+    return r;
+  });
+  rpc('work:purge', (_e, ids) => {
+    const r = lib.purgeWorks(Array.isArray(ids) ? ids : []);
+    broadcast('library:reloaded', { at: Date.now(), reason: 'purge' });
+    return r;
+  });
+  rpc('author:hide', (_e, id, hidden) => {
+    const r = lib.setAuthorHidden(id, hidden !== false);
+    broadcast('library:reloaded', { at: Date.now(), reason: 'author' });
+    return r;
+  });
+
+  // ---------- 评论 ----------
+  rpc('work:comments', async (_e, workId, opt) => {
+    const cached = lib.listComments(workId, opt || {});
+    if (cached.items.length) return { ...cached, cached: true };
+    const row = lib.db.prepare('SELECT douyin_id FROM work WHERE id=?').get(workId);
+    if (!row || !row.douyin_id) return { items: [], total: 0, error: '这条作品没有抖音 ID' };
+    const r = await dy.commentList(row.douyin_id, 0, 50).catch((e) => ({ error: e.message }));
+    if (!r || r.error || !r.items) return { items: [], total: 0, error: (r && r.error) || '评论接口不可用' };
+    lib.saveComments(workId, r.items);
+    return { ...lib.listComments(workId, opt || {}), cached: false };
+  });
+
+  // ---------- 备份时间线 ----------
+  rpc('backup:inspect', (_e, file) => {
+    try { return { ok: true, ...lib.backupInspect(file) }; } catch (e) { return { ok: false, error: e.message }; }
+  });
+  rpc('backup:restoreTable', (_e, file, table) => {
+    try {
+      const r = lib.restoreTable(file, table);
+      broadcast('library:reloaded', { at: Date.now(), reason: 'table' });
+      return r;
+    } catch (e) { return { ok: false, error: e.message }; }
+  });
+
+  // ---------- 日志查看器 ----------
+  rpc('logs:tail', (_e, limit) => {
+    const lines = readRecent(Math.max(20, Math.min(2000, Number(limit) || 400)));
+    return { lines, ...logStats() };
+  });
+
+  // ---------- 采集看板 ----------
+  rpc('dashboard:data', () => ({
+    trend: lib.scanTrend(40),
+    stats: lib.stats(),
+    backup: { count: lib.backupList().length, last: Number(lib.meta('last_backup_at') || 0) },
+    dy: { ...dy.state(), syncedAt: Number(lib.meta('dy_synced_at') || 0) }
+  }));
+
+  // ---------- 抖音作品下载 ----------
+  rpc('dy:download', async (e, items, group) => {
+    const list = Array.isArray(items) ? items.filter((x) => x && (x.awemeId || x.dyId)) : [];
+    if (!list.length) return { ok: false, error: '没有可下载的作品' };
+    if (downloading) return { ok: false, error: '已有下载任务在进行中' };
+    if (!lib.sourceRoot) return { ok: false, error: '尚未设置素材根目录' };
+    downloading = true;
+    downloadStop = false;
+    const task = taskStart('dyDownload', `下载 ${list.length} 条抖音作品`, { total: list.length });
+    let ok = 0, fail = 0;
+    const failures = [];
+    try {
+      for (let i = 0; i < list.length; i++) {
+        if (downloadStop) break;
+        const it = list[i];
+        taskUpdate(task, { percent: (i / list.length) * 100, note: `${it.nickname || it.authorName || ''} · ${i + 1}/${list.length}` });
+        try {
+          await lib.downloadAweme(it, (p) => {
+            if (p.phase === 'image' && p.total) taskUpdate(task, { note: `图集 ${p.done}/${p.total}` });
+          }, { group: typeof group === 'string' ? group : '' });
+          ok++;
+        } catch (err) {
+          fail++;
+          failures.push({ id: it.awemeId || it.dyId, reason: err.message });
+        }
+        taskUpdate(task, { percent: ((i + 1) / list.length) * 100 });
+      }
+      taskFinish(task, downloadStop ? 'cancelled' : (ok ? 'done' : 'error'), `成功 ${ok} / 失败 ${fail}`);
+      if (ok) broadcast('library:reloaded', { at: Date.now(), reason: 'download' });
+      return { ok: true, okCount: ok, fail, cancelled: downloadStop, failures: failures.slice(0, 10) };
+    } finally {
+      downloading = false;
+    }
+  });
+
+  // 点赞/收藏列表点开时先看本地有没有这条：有就放本地文件，没有再走在线播放
+  rpc('dy:localWork', (_e, awemeId) => {
+    const id = String(awemeId || '').replace(/\D/g, '');
+    if (!id) return null;
+    const row = lib.db.prepare("SELECT id FROM work WHERE douyin_id=? AND status='ok' LIMIT 1").get(id);
+    return row ? row.id : null;
+  });
+
+  // 关注作者自动追更：拉到新作品后按需下载
+  rpc('dy:catchUp', async () => {
+    const authors = lib.db.prepare(`SELECT id,name,sec_uid,auto_download FROM author
+      WHERE subscribed=1 AND COALESCE(hidden,0)=0 AND sec_uid<>''`).all();
+    if (!authors.length) return { ok: true, authors: 0, found: 0, downloaded: 0 };
+    const auto = config.get('autoDownload', false);
+    catchUpStop = false;
+    const task = taskStart('dyCatchUp', '关注作者追更', { total: authors.length });
+    let found = 0, downloaded = 0, failed = 0;
+    try {
+      for (let i = 0; i < authors.length; i++) {
+        if (catchUpStop) break;
+        const a = authors[i];
+        taskUpdate(task, { percent: (i / authors.length) * 100, note: a.name });
+        let posts = null;
+        try { posts = await dy.posts(a.sec_uid, 0, 12); } catch { continue; }
+        if (!posts || !posts.items) continue;
+        const fresh = posts.items.filter((w) => {
+          if (!w.awemeId) return false;
+          const had = lib.db.prepare('SELECT 1 FROM work WHERE douyin_id=?').get(w.awemeId);
+          return !had;
+        });
+        found += fresh.length;
+        if (fresh.length) lib.db.prepare('UPDATE author SET dy_new_count=? WHERE id=?').run(fresh.length, a.id);
+        if (auto) {
+          for (const w of fresh.slice(0, 5)) {
+            if (catchUpStop) break;
+            const full = { ...w, nickname: a.name, authorName: a.name };
+            try { await lib.downloadAweme(full); downloaded++; } catch { failed++; }
+          }
+        }
+      }
+      taskFinish(task, catchUpStop ? 'cancelled' : 'done', `新作品 ${found} 条 · 下载 ${downloaded} 条`);
+      if (downloaded) broadcast('library:reloaded', { at: Date.now(), reason: 'catchup' });
+      return { ok: true, authors: authors.length, found, downloaded, failed, auto, cancelled: catchUpStop };
+    } catch (e) {
+      taskFinish(task, 'error', e.message);
+      return { ok: false, error: e.message };
+    }
+  });
+
+  // ---------- 批量采集：作者主页链接 / 单作品链接 ----------
+  // 一行一个链接，支持分享文案里夹带的 URL、v.douyin.com 短链、纯 SEC_UID / 纯作品 ID
+  const collectState = { running: false, stop: false };
+  function extractUrl(line) {
+    const s = String(line || '').trim();
+    if (!s) return '';
+    const m = s.match(/https?:\/\/[^\s，,。、"']+/);
+    if (m) return m[0];
+    if (/^(v\.douyin\.com|www\.douyin\.com|douyin\.com)\//i.test(s)) return 'https://' + s;
+    return s;
+  }
+  function parseTarget(line) {
+    const url = extractUrl(line);
+    if (!url) return null;
+    const user = url.match(/douyin\.com\/(?:share\/)?user\/([A-Za-z0-9_\-]+)/i);
+    if (user) return { type: 'author', secUid: user[1], raw: line };
+    const aw = url.match(/douyin\.com\/(?:share\/)?(?:video|note|slides)\/(\d{6,25})/i);
+    if (aw) return { type: 'video', awemeId: aw[1], raw: line };
+    // 电脑版复制出来的链接常是 discover?modal_id=xxx
+    const modal = url.match(/[?&]modal_id=(\d{6,25})/i);
+    if (modal) return { type: 'video', awemeId: modal[1], raw: line };
+    if (/^MS4wLjAB[A-Za-z0-9_\-]{20,}$/.test(url)) return { type: 'author', secUid: url, raw: line };
+    if (/^\d{15,25}$/.test(url)) return { type: 'video', awemeId: url, raw: line };
+    if (/v\.douyin\.com\//i.test(url)) return { type: 'short', url, raw: line };
+    return { type: 'unknown', raw: line };
+  }
+  async function resolveShort(url) {
+    try {
+      const res = await electronNetFetch(url);
+      return (res && res.url) || '';
+    } catch { return ''; }
+  }
+  // 作者在库里已有目录（比如旧工具建的「49」）就沿用它，采集不会另起一个同名目录
+  function existingAuthorDir(secUid, nickname) {
+    try {
+      const row = (secUid && lib.db.prepare("SELECT dir_rel FROM author WHERE sec_uid=? AND COALESCE(dir_rel,'')<>'' LIMIT 1").get(secUid))
+        || (nickname && lib.db.prepare("SELECT dir_rel FROM author WHERE name=? AND COALESCE(dir_rel,'')<>'' LIMIT 1").get(nickname));
+      const d = row && row.dir_rel ? String(row.dir_rel) : '';
+      return d && !/[\\/]/.test(d) ? d : '';
+    } catch { return ''; }
+  }
+  function electronNetFetch(url) {
+    try { return require('electron').net.fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' } }); } catch { return Promise.reject(new Error('net 不可用')); }
+  }
+
+  // 采集节奏：抖音接口连发很容易被拦，翻页 / 下一条 / 换作者都要留间隔
+  const PACE = { pageMin: 900, pageSpan: 1200, itemMin: 320, itemSpan: 680, authorMin: 2200, authorSpan: 3600 };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const jitter = (min, span) => min + Math.round(Math.random() * span);
+
+  async function runCollect(targets, opt = {}) {
+    if (collectState.running) return { ok: false, error: '已有采集任务在进行中' };
+    if (!lib.sourceRoot) return { ok: false, error: '尚未设置素材根目录' };
+    const limit = Math.max(0, Number(opt.limit) || 0);        // 0 = 该作者全部
+    const skipExisting = opt.skipExisting !== false;
+    const group = ['我的点赞', '我的收藏'].includes(opt.group) ? opt.group : '';
+    collectState.running = true;
+    collectState.stop = false;
+    // 采集期间把抖音请求的最小间隔拉大，结束再恢复
+    if (dy.setPacing) dy.setPacing(650);
+    const task = taskStart('collect', `采集 ${targets.length} 个目标`, { total: targets.length, cancelable: true });
+    const report = [];
+    let downloaded = 0, skipped = 0, failed = 0, streakFail = 0;
+    const stopped = () => collectState.stop;
+    const push = (o) => { report.push(o); broadcast('collect:progress', { ...o, downloaded, skipped, failed }); };
+    // 「已下载」必须是索引正常且文件还在，否则（进回收站/文件被删）重新下回来
+    const hasLocal = (awemeId) => {
+      const row = lib.db.prepare('SELECT abs_path,status FROM work WHERE douyin_id=? LIMIT 1').get(String(awemeId));
+      if (!row || row.status !== 'ok' || !row.abs_path) return false;
+      return fs.existsSync(row.abs_path);
+    };
+    // 未登录时抖音只给很少的数据，先说清楚，别让用户误以为是采集失败
+    const loginState = await dy.loginState().catch(() => null);
+    if (loginState && !loginState.loggedIn) {
+      push({ target: '登录状态', ok: true, summary: '未登录抖音：作品列表大概率拉不全，建议先登录再采集' });
+    }
+
+    // 翻页：空返回先当作被风控，退避后重试，3 次都空才算真失败
+    const fetchPosts = async (secUid, cursor) => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (stopped()) return null;
+        const p = await dy.posts(secUid, cursor, 18).catch(() => null);
+        if (p && Array.isArray(p.items) && (p.items.length || !p.hasMore)) return p;
+        await sleep(jitter(PACE.pageMin * 2, PACE.pageSpan * 2) * (attempt + 1));
+      }
+      return null;
+    };
+
+    // 单条下载：网络抖动重试 3 次；「没有可用地址」这类是作品本身的问题，不重试
+    const downloadOne = async (item, authorDir) => {
+      let lastErr = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          await lib.downloadAweme(item, () => { }, { group, authorDir });
+          return true;
+        } catch (e) {
+          lastErr = e;
+          if (/没有可用的视频地址|缺少作品 ID|图片全部下载失败/.test(e.message)) break;
+          if (stopped()) break;
+          await sleep(jitter(1200, 1800) * (attempt + 1));
+        }
+      }
+      throw lastErr || new Error('下载失败');
+    };
+
+    try {
+      for (let ti = 0; ti < targets.length; ti++) {
+        if (stopped()) break;
+        let t = targets[ti];
+        if (t.type === 'short') {
+          const real = await resolveShort(t.url);
+          const again = real ? parseTarget(real) : null;
+          if (!again || again.type === 'short') { push({ target: t.raw, ok: false, reason: '短链解析失败' }); failed++; continue; }
+          t = again;
+        }
+        if (t.type === 'unknown') { push({ target: t.raw, ok: false, reason: '无法识别为作者或作品链接' }); failed++; continue; }
+
+        // 单作品：详情接口拿不到就退回「作者作品列表里翻这一条」
+        if (t.type === 'video') {
+          let item = null;
+          try { item = await dy.detail(t.awemeId); } catch { item = null; }
+          if (!item) {
+            const sec = await dy.secFromVideo(t.awemeId).catch(() => '');
+            if (sec) {
+              let cursor = 0;
+              for (let page = 0; page < 30 && !item; page++) {
+                if (stopped()) break;
+                const p = await fetchPosts(sec, cursor);
+                if (!p || !p.items.length) break;
+                item = p.items.find((x) => String(x.awemeId) === String(t.awemeId)) || null;
+                if (!p.hasMore) break;
+                cursor = p.cursor;
+                await sleep(jitter(PACE.pageMin, PACE.pageSpan));
+              }
+            }
+          }
+          if (!item) { push({ target: t.raw, ok: false, reason: '拿不到作品详情（可能需要登录或作品已删除）' }); failed++; continue; }
+          if (skipExisting && hasLocal(item.awemeId)) { push({ target: t.raw, ok: true, skipped: true, title: item.desc }); skipped++; continue; }
+          try {
+            await downloadOne(item, existingAuthorDir(item.secUid, item.nickname));
+            downloaded++;
+            push({ target: t.raw, ok: true, title: item.desc, author: item.nickname });
+          } catch (err) {
+            failed++;
+            push({ target: t.raw, ok: false, reason: err.message });
+          }
+          taskUpdate(task, { percent: ((ti + 1) / targets.length) * 100 });
+          await sleep(jitter(PACE.itemMin, PACE.itemSpan));
+          continue;
+        }
+
+        // 作者：昵称优先用库里已有的，省一次 profile 请求（少一次请求就少一分风控风险）
+        let authorName = t.name || '';
+        if (!authorName) {
+          const prof = await dy.profile(t.secUid).catch(() => null);
+          authorName = (prof && prof.nickname) || '';
+        }
+        const dirHint = (t.dirHint && !/[\\/]/.test(t.dirHint)) ? t.dirHint : existingAuthorDir(t.secUid, authorName);
+        let cursor = 0, got = 0, page = 0, stopAuthor = false;
+        while (!stopAuthor && !stopped() && page < 300) {
+          page++;
+          const p = await fetchPosts(t.secUid, cursor);
+          if (!p) {
+            streakFail++;
+            if (streakFail >= 3) throw new Error('连续 3 次拿不到数据，疑似触发抖音风控，采集已暂停（稍后重试或先登录）');
+            break;
+          }
+          streakFail = 0;
+          for (const it of p.items) {
+            if (stopped()) break;
+            if (limit && got >= limit) { stopAuthor = true; break; }
+            if (skipExisting && hasLocal(it.awemeId)) { skipped++; got++; continue; }
+            const full = { ...it, nickname: it.nickname || authorName, authorName: it.nickname || authorName };
+            try {
+              await downloadOne(full, dirHint);
+              downloaded++;
+              push({ target: it.awemeId, ok: true, author: full.authorName, title: it.desc });
+            } catch (err) {
+              failed++;
+              push({ target: it.awemeId, ok: false, author: full.authorName, reason: err.message });
+            }
+            got++;
+            taskUpdate(task, { percent: ((ti + (got / Math.max(1, limit || got))) / targets.length) * 100, note: `${full.authorName || t.secUid} · 已下载 ${downloaded}` });
+            await sleep(jitter(PACE.itemMin, PACE.itemSpan));
+          }
+          if (!p.hasMore || p.cursor === cursor) break;   // cursor 不前进就别再翻，防止原地打转
+          cursor = p.cursor;
+          await sleep(jitter(PACE.pageMin, PACE.pageSpan));
+        }
+        if (!got) {
+          failed++;
+          push({ target: t.raw || authorName, ok: false, author: authorName, reason: '没拉到作品：可能需要先登录抖音，或该作者作品不可见' });
+        } else {
+          push({ target: t.raw || authorName, ok: true, author: authorName, summary: `作者作品 ${got} 条` });
+        }
+        taskUpdate(task, { percent: ((ti + 1) / targets.length) * 100 });
+        if (ti + 1 < targets.length && !stopped()) await sleep(jitter(PACE.authorMin, PACE.authorSpan));
+      }
+      const note = `下载 ${downloaded} 条 · 跳过 ${skipped} 条 · 失败 ${failed} 条`;
+      taskFinish(task, stopped() ? 'cancelled' : (failed && !downloaded ? 'error' : 'done'), note);
+      if (downloaded) broadcast('library:reloaded', { at: Date.now(), reason: 'collect' });
+      return { ok: true, downloaded, skipped, failed, report };
+    } catch (err) {
+      taskFinish(task, 'error', err.message);
+      return { ok: false, error: err.message, downloaded, skipped, failed, report };
+    } finally {
+      collectState.running = false;
+      collectState.stop = false;
+      if (dy.setPacing) dy.setPacing(260);
+    }
+  }
+
+  rpc('dy:collect', async (_e, opt = {}) => {
+    const lines = Array.isArray(opt.links) ? opt.links : String(opt.text || '').split(/\r?\n/);
+    const targets = lines.map(parseTarget).filter(Boolean);
+    if (!targets.length) return { ok: false, error: '没识别到链接或 ID' };
+    return runCollect(targets, opt);
+  });
+
+  // 作者列表多选批量采集：一次把选中的作者全部作品采下来
+  rpc('dy:collectAuthors', async (_e, opt = {}) => {
+    const ids = Array.isArray(opt.authorIds) ? opt.authorIds.filter(Boolean).slice(0, 500) : [];
+    if (!ids.length) return { ok: false, error: '没有选中作者' };
+    const rows = ids
+      .map((id) => lib.db.prepare('SELECT id,name,sec_uid,dir_rel FROM author WHERE id=?').get(id))
+      .filter(Boolean);
+    const noSec = rows.filter((r) => !r.sec_uid).map((r) => r.name);
+    const targets = rows.filter((r) => r.sec_uid).map((r) => ({
+      type: 'author', secUid: r.sec_uid, name: r.name, dirHint: r.dir_rel || '', raw: r.name,
+    }));
+    if (!targets.length) return { ok: false, error: '选中的作者都缺 SEC_UID，先在作者页同步一次抖音资料' };
+    const r = await runCollect(targets, opt);
+    return { ...r, missingSecUid: noSec };
+  });
+
+  rpc('dy:collectStop', () => { collectState.stop = true; return true; });
+  rpc('authors:ids', (_e, opt) => lib.authorIds(opt || {}));
+
+  // ---------- 归档整理 ----------
+  rpc('work:archive', async (_e, ids) => {
+    const list = Array.isArray(ids) ? ids : [];
+    if (!list.length) return { ok: false, error: '没有选中作品' };
+    archiveStop = false;
+    const task = taskStart('archive', `归档 ${list.length} 条作品`, { total: list.length });
+    try {
+      const r = await lib.archiveWorks(list,
+        (p) => taskUpdate(task, { percent: (p.done / Math.max(1, p.total)) * 100, note: p.current || '' }),
+        () => archiveStop);
+      taskFinish(task, archiveStop ? 'cancelled' : 'done', `移动 ${r.moved} 条，跳过 ${r.skipped.length} 条${archiveStop ? '（已取消）' : ''}`);
+      if (r.moved) broadcast('library:reloaded', { at: Date.now(), reason: 'archive' });
+      return { ...r, cancelled: archiveStop };
+    } catch (e) {
+      taskFinish(task, 'error', e.message);
+      return { ok: false, error: e.message };
+    }
+  });
+
+  // ---------- 影集导出 ----------
+  rpc('export:albumHtml', async (_e, colId, name) => {
+    const { dialog } = require('electron');
+    const r = await dialog.showSaveDialog(win, {
+      title: '导出影集 HTML', defaultPath: `IDY-${String(name || '影集').replace(/[\\/:*?"<>|]/g, '_')}.html`,
+      filters: [{ name: 'HTML', extensions: ['html'] }]
+    });
+    if (r.canceled || !r.filePath) return null;
+    const html = lib.buildCollectionHtml(colId, name || '影集');
+    await require('node:fs/promises').writeFile(r.filePath, html, 'utf8');
+    return { ok: true, path: r.filePath, n: (html.match(/<figure>/g) || []).length };
+  });
+  rpc('export:capcut', async (_e, colId, name) => {
+    const { dialog } = require('electron');
+    const r = await dialog.showOpenDialog(win, { title: '选择素材包输出目录', properties: ['openDirectory', 'createDirectory'] });
+    if (r.canceled || !r.filePaths[0]) return null;
+    const dest = path.join(r.filePaths[0], String(name || '剪映素材包').replace(/[\\/:*?"<>|]/g, '_'));
+    const out = await lib.buildCapCutPack(colId, dest);
+    return { ...out, path: dest };
+  });
+
+  // ---------- 素材根文件监听：改完几秒就增量 ----------
+  function armWatcher() {
+    if (watcher) { try { watcher.close(); } catch { } watcher = null; }
+    if (lib.meta('watch_files') !== '1' || !lib.sourceRoot || !fs.existsSync(lib.sourceRoot)) return;
+    try {
+      watcher = fs.watch(lib.sourceRoot, { recursive: true }, (_event, filename) => {
+        // 缓存/索引文件不是新素材，频繁写入会把扫描一直顶起来
+        const name = String(filename || '');
+        if (/(^|[\\/])(thumbs|avatars|cache|\.idy)(?:[\\/]|$)/i.test(name)) return;
+        clearTimeout(watchTimer);
+        // 8 秒 debounce + 90 秒冷却：一批文件写入只触发一次，且不会连续扫描
+        watchTimer = setTimeout(() => {
+          const now = Date.now();
+          if (scanning || !lib.sourceRoot) return;
+          if (now - watchLastRun < 90 * 1000) return;
+          watchLastRun = now;
+          startScan(win && !win.isDestroyed() ? win.webContents : null, 'incremental');
+        }, 8000);
+      });
+      watcher.on('error', () => { try { watcher.close(); } catch { } watcher = null; });
+    } catch (e) { logError('watch', e); }
+  }
+  // 注意：watch:get / watch:set 已经被「播放进度」占用，这里必须换名字，
+  // 否则重复注册会在 whenReady 里直接抛错，窗口都建不出来（表现为启动无反应）
+  rpc('files:watchGet', () => ({
+    on: lib.meta('watch_files') === '1',
+    supported: process.platform === 'win32' || process.platform === 'darwin'
+  }));
+  rpc('files:watchSet', (_e, on) => {
+    lib.meta('watch_files', on ? '1' : '0');
+    armWatcher();
+    return !!on;
+  });
+  rpc('settings:autoDownload', (_e, next) => {
+    if (next === undefined) return { on: !!config.get('autoDownload', false) };
+    config.set('autoDownload', !!next);
+    return { on: !!next };
+  });
+
+  // ---------- 数据目录迁移 ----------
+  rpc('datadir:migrate', async () => {
+    const { dialog } = require('electron');
+    const r = await dialog.showOpenDialog(win, { title: '选择新的数据目录（数据库 / 缓存 / 备份都会迁过去）', properties: ['openDirectory', 'createDirectory'] });
+    if (r.canceled || !r.filePaths[0]) return { ok: false, canceled: true };
+    const target = path.join(r.filePaths[0], 'IDY-data');
+    if (path.resolve(target) === path.resolve(DATA_DIR)) return { ok: false, error: '新目录和当前目录是同一个' };
+    const task = taskStart('migrate', '迁移数据目录', { cancelable: false });
+    try {
+      // 先数一遍文件，迁移过程才有真实进度
+      let total = 0, done = 0;
+      const count = (dir) => {
+        let ents = [];
+        try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+        for (const e of ents) {
+          if (e.isDirectory()) count(path.join(dir, e.name));
+          else total++;
+        }
+      };
+      count(DATA_DIR);
+      await new Promise((res) => setImmediate(res));
+      const copy = async (src, dst) => {
+        await require('node:fs/promises').mkdir(dst, { recursive: true });
+        let ents = [];
+        try { ents = await require('node:fs/promises').readdir(src, { withFileTypes: true }); } catch { return; }
+        for (const e of ents) {
+          const s = path.join(src, e.name), d = path.join(dst, e.name);
+          if (e.isDirectory()) await copy(s, d);
+          else {
+            await require('node:fs/promises').copyFile(s, d);
+            done++;
+            if (done % 50 === 0) taskUpdate(task, { percent: total ? (done / total) * 100 : 0, note: `${done}/${total}` });
+          }
+        }
+      };
+      lib.close();
+      await copy(DATA_DIR, target);
+      fs.writeFileSync(LOCATION_FILE, JSON.stringify({ dataDir: target, at: Date.now() }, null, 2), 'utf8');
+      taskFinish(task, 'done', '即将重启');
+      broadcast('library:reloaded', { at: Date.now(), reason: 'datadir' });
+      setTimeout(() => { app.relaunch(); app.exit(0); }, 600);
+      return { ok: true, target, files: total };
+    } catch (e) {
+      taskFinish(task, 'error', e.message);
+      return { ok: false, error: e.message };
+    }
   });
 
   // ---------- 定时自动重扫 ----------
-  ipcMain.handle('autoscan:get', () => ({ on: lib.meta('autoscan') === '1', at: Number(lib.meta('autoscan_at') || 0) }));
-  ipcMain.handle('autoscan:set', (_e, on) => { lib.meta('autoscan', on ? '1' : '0'); armAutoScan(); return !!on; });
+  rpc('autoscan:get', () => ({ on: lib.meta('autoscan') === '1', at: Number(lib.meta('autoscan_at') || 0) }));
+  rpc('autoscan:set', (_e, on) => { lib.meta('autoscan', on ? '1' : '0'); armAutoScan(); return !!on; });
   ipcMain.on('mini:close', () => { if (miniWin) miniWin.close(); });
   ipcMain.on('mini:expand', (_e, id) => {
     if (miniWin) miniWin.close();
@@ -560,20 +1759,39 @@ app.whenReady().then(async () => {
   ipcMain.on('win:min', () => win && win.minimize());
   ipcMain.on('win:max', () => { if (win) win.isMaximized() ? win.unmaximize() : win.maximize(); });
   ipcMain.on('win:close', () => win && win.close());
-  ipcMain.handle('win:pos', () => (win && !win.isDestroyed() ? win.getPosition() : [0, 0]));
+  rpc('win:pos', () => (win && !win.isDestroyed() ? win.getPosition() : [0, 0]));
   ipcMain.on('win:move', (_e, x, y) => {
-    if (!win || win.isDestroyed() || win.isMaximized()) return;
+    if (!win || win.isDestroyed()) return;
+    if (win.isMaximized()) win.unmaximize();
     win.setPosition(Math.round(x), Math.round(y));
   });
 
   createWindow();
   armAutoScan();
+  armAutoBackup();
+  armWatcher();
+  setupDevReload();
 
   const st = lib.stats();
-  if (!st.works || !st.lastScan) setTimeout(() => startScan(win.webContents), 300);
-  else setTimeout(() => lib.backfillAuthors().catch(() => 0), 800);
+  if (!st.rootExists) {
+    // 首次启动或素材盘未挂载：不自作主张扫描，等用户在设置页选择目录
+  } else if (!st.works || !st.lastScan) {
+    setTimeout(() => startScan(win.webContents, 'full'), 300);
+  } else {
+    setTimeout(() => lib.backfillAuthors().catch((e) => { logError('backfillAuthors', e); return 0; }), 800);
+  }
 
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+}).catch((e) => {
+  // 启动阶段任何异常都必须让人看见：之前这里静默失败，表现就是「双击没反应」
+  try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch { }
+  try { fs.appendFileSync(path.join(DATA_DIR, 'error.log'), `[${new Date().toISOString()}] [boot] ${e && e.stack || e}\n`); } catch { }
+  logError('boot', e);
+  try {
+    const { dialog } = require('electron');
+    dialog.showErrorBox('IDY 启动失败', `${(e && e.message) || e}\n\n详细堆栈：${path.join(DATA_DIR, 'error.log')}`);
+  } catch { }
+  app.exit(1);
 });
 
 app.on('window-all-closed', () => {
@@ -581,5 +1799,10 @@ app.on('window-all-closed', () => {
   if (lib) lib.close();
   if (process.platform !== 'darwin') app.quit();
 });
-app.on('before-quit', () => dy.destroy());
+app.on('before-quit', () => {
+  dy.destroy();
+  // mpv 的清理不能只挂在窗口 closed 上：异常退出/强制结束时，
+  // mpv.exe 进程和两个透明窗口会留在桌面上（浮层窗口会一直吞鼠标）。
+  if (mpv) { try { mpv.destroy(); } catch { } mpv = null; }
+});
 
