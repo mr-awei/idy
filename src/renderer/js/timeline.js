@@ -136,7 +136,7 @@ const tlStep = (dir) => {
   if (!tl) return;
   if (tl.mode === 'gif') {
     if (dir < 0) { tl.start = Math.max(0, tl.start - 40); tl.end = Math.max(tl.start + 200, tl.end - 40); }
-    else { tl.end = Math.min(tl.dur, tl.end + 40); }
+    else { tl.end = Math.min(tl.dur, tl.start + 30000, tl.end + 40); }
     $('#tlStart').value = String(tl.start);
     $('#tlEnd').value = String(tl.end);
   } else {
@@ -159,13 +159,16 @@ $('#tlCancel').onclick = closeTimeline;
 $('#tlModal').onclick = (e) => { if (e.target === $('#tlModal')) closeTimeline(); };
 $('#tlOk').onclick = async () => {
   if (!tl) return;
+  const token = tl;
   const { mode, id, pos } = tl;
   const start = tl.start, end = tl.end;
   const btn = $('#tlOk');
   if (mode === 'gif') {
+    if (btn.disabled) return;
     btn.disabled = true;
     $('#tlNote').textContent = '正在生成…';
     const r = await window.idy.gifRange(id, start, end).catch((e) => ({ error: e.message }));
+    if (tl !== token) return;   // 期间关了或换了别的作品，别误关新弹窗
     btn.disabled = false;
     if (!r) return closeTimeline();
     if (r.error) { $('#tlNote').textContent = r.error === 'no-ffmpeg' ? '需要 ffmpeg：请把 ffmpeg 放进 PATH 或 D:\\ffmpeg\\bin' : '生成失败：' + r.error; return; }
@@ -173,6 +176,7 @@ $('#tlOk').onclick = async () => {
     toast('已生成 GIF：' + r.path);
     return;
   }
+  if (btn.disabled) return;
   btn.disabled = true;
   $('#tlNote').textContent = '正在保存…';
   let saved = null;
@@ -183,7 +187,11 @@ $('#tlOk').onclick = async () => {
   } catch (e) {
     const r = await window.idy.saveFrameAt(id, pos).catch((x) => ({ error: x.message }));
     saved = r && r.path ? r : null;
-    if (r && r.error) $('#tlNote').textContent = r.error === 'no-ffmpeg' ? '需要 ffmpeg 才能按时间保存' : '保存失败：' + r.error;
+    if (r && r.error && tl === token) $('#tlNote').textContent = r.error === 'no-ffmpeg' ? '需要 ffmpeg 才能按时间保存' : '保存失败：' + r.error;
+  }
+  if (tl !== token) {
+    if (saved && saved.path) toast('已保存截帧：' + saved.path);
+    return;
   }
   btn.disabled = false;
   if (saved && saved.path) { closeTimeline(); toast('已保存截帧：' + saved.path); }
@@ -227,12 +235,15 @@ if ($('#pSearchInput')) {
 }
 if ($('#pSearchBox')) $('#pSearchBox').onclick = () => { if ($('#pSearchInput')) $('#pSearchInput').focus(); };
 
+let playerOpenSeq = 0;
 function openPlayer(w, keepPos = false, refetched = false) {
+  const seq = ++playerOpenSeq;
   if (w.kind === 'album' && !(w.images || []).length && !refetched) {
     return window.idy.work(w.id).then((full) => {
+      if (seq !== playerOpenSeq) return;   // 等待期间已切换/关闭，别再弹回来
       if (full) openPlayer(full, keepPos, true);
       else toast('图集数据缺失');
-    });
+    }).catch(() => { if (seq === playerOpenSeq) toast('图集数据读取失败'); });
   }
   if (playerWork && playerWork.id !== w.id) saveProgress(true);
   stopBgm();
@@ -256,7 +267,7 @@ function openPlayer(w, keepPos = false, refetched = false) {
   $('#pAvatar').onclick = () => { if (!w.authorId) return toast('这条没有作者信息'); closePlayer(); location.hash = '#/author/' + w.authorId; };
   $('#likeCount').textContent = '--';
   $('#likeBtn').classList.remove('on');
-  if (!w.remote) window.idy.isLiked(w.id).then((v) => $('#likeBtn').classList.toggle('on', v));
+  if (!w.remote) window.idy.isLiked(w.id).then((v) => { if (playerWork && playerWork.id === w.id) $('#likeBtn').classList.toggle('on', v); }).catch(() => {});
   $('#favBtn').classList.toggle('on', false);
   $('#albumImg').classList.add('hidden');
   $('#vid').classList.remove('hidden');
@@ -281,11 +292,14 @@ function openPlayer(w, keepPos = false, refetched = false) {
     $('#vid').currentTime = 0;
     setVolume(savedVolume());
     if (!w.remote) window.idy.watch(w.id).then((st) => {
-      if (st && st.pos_ms && !st.finished) {
-        $('#vid').addEventListener('loadedmetadata', () => { try { $('#vid').currentTime = st.pos_ms / 1000; } catch { } }, { once: true });
-        toast('已恢复上次进度 ' + fmtTime(st.pos_ms / 1000));
-      }
-    });
+      if (!st || !st.pos_ms || st.finished) return;
+      if (!playerWork || playerWork.id !== w.id) return;   // 已切到别的作品，别把旧进度盖到新视频上
+      $('#vid').addEventListener('loadedmetadata', () => {
+        if (!playerWork || playerWork.id !== w.id) return;
+        try { $('#vid').currentTime = st.pos_ms / 1000; } catch { }
+      }, { once: true });
+      toast('已恢复上次进度 ' + fmtTime(st.pos_ms / 1000));
+    }).catch(() => {});
     $('#vid').play().catch(() => toast('点击播放开始'));
   }
   // 播完自动下一条，尊重设置里的自动连播开关
@@ -320,7 +334,7 @@ function openPlayer(w, keepPos = false, refetched = false) {
     v.play().catch(() => { });
     toast('已转码为 H.264，可正常播放');
   };
-  if (!w.remote) window.idy.isFav(w.id).then((v) => $('#favBtn').classList.toggle('on', v));
+  if (!w.remote) window.idy.isFav(w.id).then((v) => { if (playerWork && playerWork.id === w.id) $('#favBtn').classList.toggle('on', v); }).catch(() => {});
 }
 
 function showAlbumImage() {
@@ -338,6 +352,7 @@ function showAlbumImage() {
 }
 
 function closePlayer() {
+  playerOpenSeq++;
   stopBgm();
   saveQueueLS();
   const v = $('#vid');

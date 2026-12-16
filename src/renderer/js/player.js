@@ -31,10 +31,10 @@ function openWork(id) {
   const w = playerQueue.find((x) => x.id === id);
   if (w) return openPlayer(w);
   window.idy.work(id).then(async (full) => {
-    if (!full) return;
+    if (!full) return toast('作品不存在或已移入回收站');
     if (!playerQueue.length) await restoreQueue(id);
     openPlayer(full);
-  });
+  }).catch((e) => toast('打开失败：' + ((e && e.message) || '未知错误')));
 }
 
 function saveQueueLS() {

@@ -136,6 +136,13 @@ function selBar() {
   $$('[data-sa]', bar).forEach((b) => b.onclick = () => selAction(b.dataset.sa));
 }
 let lastSelId = null;
+function clearSelState() {
+  SEL.ids.clear(); SEL.on = false; lastSelId = null;
+  selBar();
+  $$('#page .card.sel').forEach((c) => c.classList.remove('sel'));
+  const sm = $('#selMode');
+  if (sm) sm.textContent = '多选';
+}
 function paintSel() {
   document.querySelectorAll('#page .card').forEach((c) => c.classList.toggle('sel', SEL.ids.has(c.dataset.work)));
 }
@@ -234,10 +241,10 @@ document.addEventListener('contextmenu', async (e) => {
     { label: '打开文件所在位置', run: () => window.idy.reveal(w.absPath) },
     { label: '播放这一条', run: () => openWork(id) },
     { sep: true },
-    { label: '复制完整路径', run: () => navigator.clipboard.writeText(w.absPath || '').then(() => toast('已复制路径')) },
-    { label: '复制作品文案', run: () => navigator.clipboard.writeText(w.desc || w.title || '').then(() => toast('已复制文案')) },
+    { label: '复制完整路径', run: () => copyText(w.absPath || '', '已复制路径') },
+    { label: '复制作品文案', run: () => copyText(w.desc || w.title || '', '已复制文案') },
     ...(dyUrl ? [
-      { label: '复制抖音链接', run: () => navigator.clipboard.writeText(dyUrl).then(() => toast('已复制链接')) },
+      { label: '复制抖音链接', run: () => copyText(dyUrl, '已复制链接') },
       { label: w.kind === 'album' ? '在浏览器打开抖音原图集' : '在浏览器打开抖音原片', run: () => window.idy.openExternal(dyUrl) },
     ] : []),
     { sep: true },
@@ -340,7 +347,7 @@ $('#player').addEventListener('contextmenu', (e) => {
       }
     },
     ...(w.kind !== 'album' && !w.remote ? [{ label: '切到小窗播放', run: () => $('#miniBtn').click() }] : []),
-    ...(w.kind === 'album' ? [{ label: '导出整本图集', run: async () => { toast('正在导出…'); const r = await window.idy.albumExport(w.id); toast(!r ? '已取消导出' : (r.dir ? '已导出 ' + r.n + ' 张到 ' + r.dir : '导出失败：' + (r.error || ''))); } }] : []),
+    ...(w.kind === 'album' ? [{ label: '导出整本图集', run: async () => { toast('正在导出…'); const r = await window.idy.albumExport(w.id).catch((e) => ({ error: e.message })); toast(!r ? '已取消导出' : (r.dir ? '已导出 ' + r.n + ' 张到 ' + r.dir : '导出失败：' + (r.error || ''))); } }] : []),
     ...(w.authorId ? [{ label: '去作者主页', run: () => { closePlayer(); location.hash = '#/author/' + w.authorId; } }] : [])
   ]);
 });
@@ -397,13 +404,19 @@ $('#speedBtn').onclick = cycleSpeed;
 $('#fullBtn').onclick = () => { if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen(); };
 $('#favBtn').onclick = async () => {
   if (!playerWork) return;
-  const r = await window.idy.toggleFav(playerWork.id);
+  const w = playerWork;
+  const r = await window.idy.toggleFav(w.id).catch((e) => ({ error: e.message }));
+  if (r && r.error) return toast('收藏失败：' + r.error);
+  if (!playerWork || playerWork.id !== w.id) return;
   $('#favBtn').classList.toggle('on', r.liked);
   toast(r.liked ? '已收藏' : '已取消收藏');
 };
 $('#likeBtn').onclick = async () => {
   if (!playerWork) return;
-  const r = await window.idy.toggleLike(playerWork.id);
+  const w = playerWork;
+  const r = await window.idy.toggleLike(w.id).catch((e) => ({ error: e.message }));
+  if (r && r.error) return toast('操作失败：' + r.error);
+  if (!playerWork || playerWork.id !== w.id) return;
   $('#likeBtn').classList.toggle('on', r.liked);
   toast(r.liked ? '已点赞（本地）' : '已取消点赞');
 };
@@ -413,11 +426,13 @@ $('#shareBtn').onclick = () => {
   if (!p) return toast('这条没有本地文件路径');
   navigator.clipboard.writeText(p).then(() => toast('已复制素材路径')).catch(() => toast('复制失败'));
 };
-$('#miniBtn').onclick = () => {
+$('#miniBtn').onclick = async () => {
   if (!playerWork) return;
+  if (playerWork.kind === 'album' || playerWork.remote) return toast('这条作品不支持小窗播放');
   const id = playerWork.id;
+  const r = await window.idy.miniOpen(id).catch((e) => ({ error: e.message }));
+  if (!r || r.error) return toast('小窗打开失败：' + ((r && r.error) || ''));
   closePlayer();
-  window.idy.miniOpen(id);
   toast('已切换到小窗播放');
 };
 window.idy.onMiniExpand((id) => { window.idy.work(id).then((w) => w && openPlayer(w)); });

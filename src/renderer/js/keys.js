@@ -74,7 +74,7 @@ function closeTopLayer() {
 }
 document.addEventListener('keydown', (e) => {
   const t = e.target;
-  if (t && t.matches && t.matches('input,textarea,[contenteditable]')) return;
+  if (t && t.matches && t.matches('input,textarea,select,[contenteditable]')) return;
   if (e.key === 'Escape') {
     if (closeTopLayer()) { e.preventDefault(); return; }
     if (playerWork) { e.preventDefault(); closePlayer(); }
@@ -100,6 +100,7 @@ function stepFrame(n) {
 }
 
 /* 快捷键面板：按键可点击重绑 */
+let cancelRebind = null;
 function showHelp() {
   const list = $('#keyList');
   if (!list) return;
@@ -108,13 +109,35 @@ function showHelp() {
   $('#helpModal').classList.remove('hidden');
 }
 function rebindKey(el) {
+  if (cancelRebind) cancelRebind();
   const id = el.dataset.keyid;
   el.classList.add('editing');
   el.textContent = '按键…';
+  let finished = false;
+  const restore = () => {
+    el.classList.remove('editing');
+    el.textContent = keyLabel(keyBind(id));
+  };
+  const cleanup = () => {
+    window.removeEventListener('keydown', once, true);
+    window.removeEventListener('pointerdown', onDown, true);
+    if (cancelRebind === cancel) cancelRebind = null;
+  };
+  const cancel = () => {
+    if (finished) return;
+    finished = true;
+    cleanup();
+    restore();
+  };
+  const onDown = (e) => {
+    if (el.contains(e.target)) return;
+    cancel();   // 点了别处：取消重绑，不把下一次按键偷偷绑掉
+  };
   const once = (e) => {
     e.preventDefault();
     e.stopPropagation();
-    window.removeEventListener('keydown', once, true);
+    finished = true;
+    cleanup();
     if (e.key === 'Escape' && id !== 'close') { showHelp(); return; }
     const dup = KEY_DEFS.find((d) => d.id !== id && keyBind(d.id) === e.key);
     if (dup) { toast(`「${keyLabel(e.key)}」已被「${dup.label}」占用`); showHelp(); return; }
@@ -122,11 +145,13 @@ function rebindKey(el) {
     toast(`已绑定：${keyLabel(e.key)}`);
     showHelp();
   };
+  cancelRebind = cancel;
   window.addEventListener('keydown', once, true);
+  window.addEventListener('pointerdown', onDown, true);
 }
-$('#helpClose').onclick = () => $('#helpModal').classList.add('hidden');
-$('#helpBtn').onclick = showHelp;
-$('#helpModal').onclick = (e) => { if (e.target.id === 'helpModal') $('#helpModal').classList.add('hidden'); };
+$('#helpClose').onclick = () => { if (cancelRebind) cancelRebind(); $('#helpModal').classList.add('hidden'); };
+$('#helpBtn').onclick = () => { if (cancelRebind) cancelRebind(); showHelp(); };
+$('#helpModal').onclick = (e) => { if (e.target.id === 'helpModal') { if (cancelRebind) cancelRebind(); $('#helpModal').classList.add('hidden'); } };
 
 // 换页一律关掉播放层：原生 mpv surface 不属于 DOM，漏关就会在别的页面留下残影
 window.addEventListener('hashchange', () => {

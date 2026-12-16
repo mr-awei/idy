@@ -121,8 +121,10 @@ window.idy.onLibraryReloaded((p) => {
 
 async function renderRoute() {
   stopHoverPreview();
+  runLeaveCleanups();
   // 换页清空多选，避免上一页的多选模式/已选状态带到新页面
-  if (typeof SEL !== 'undefined' && (SEL.on || SEL.ids.size)) {
+  if (typeof clearSelState === 'function') clearSelState();
+  else if (typeof SEL !== 'undefined' && (SEL.on || SEL.ids.size)) {
     SEL.ids.clear(); SEL.on = false;
     if (typeof selBar === 'function') selBar();
   }
@@ -131,6 +133,7 @@ async function renderRoute() {
   if (window.__idyDyScroll) { window.__idyDyScroll.page.removeEventListener('scroll', window.__idyDyScroll.fn); window.__idyDyScroll = null; }
   pageQueue = [];   // 换页必须清空，否则会拿上一页的顺序去连播
   const token = ++renderSeq;
+  ROUTE_EPOCH = token;
   const hash = location.hash || '#/home';
   const route = hash.split('?')[0];
   HY = '';

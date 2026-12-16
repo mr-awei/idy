@@ -10,6 +10,8 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 let STATE = { stats: {}, scanning: false, sourceRoot: '', dataDir: '', autoplay: true };
 let AUTOPLAY = true;
 let renderSeq = 0;
+let ROUTE_EPOCH = 0;
+const routeAlive = (epoch) => epoch === ROUTE_EPOCH;
 let feed = null;
 let paged = null;      // 收藏/历史/搜索/作者用到的分批列表，换页要销毁
 let playerWork = null;
@@ -20,6 +22,15 @@ let saveAt = 0;
 let autoScan = false;
 let searchHistOpen = false;
 const TASKS = new Map();
+
+// 换页清理：页面自己注册的事件退订 / 定时器 / 全局监听，离开路由时统一执行一次
+const LEAVE_CLEANUPS = [];
+function onLeave(fn) { if (typeof fn === 'function') LEAVE_CLEANUPS.push(fn); }
+function runLeaveCleanups() {
+  while (LEAVE_CLEANUPS.length) {
+    try { LEAVE_CLEANUPS.pop()(); } catch { /* 单项清理失败不影响其它 */ }
+  }
+}
 
 // 全局状态的唯一刷新入口：页面改完数据只调这里，不要再各写一遍 window.idy.state()
 async function refreshState() {
@@ -76,19 +87,21 @@ function toast(msg) {
   toast._t = setTimeout(() => t.classList.add('hidden'), 2400);
 }
 function copyText(t, okMsg = '已复制') {
-  const done = () => toast(okMsg);
   const text = String(t || '');
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(done).catch(done);
-  } else {
+  const fallback = () => {
     const ta = document.createElement('textarea');
     ta.value = text;
+    ta.style.position = 'fixed'; ta.style.opacity = '0';
     document.body.appendChild(ta);
     ta.select();
-    try { document.execCommand('copy'); } catch { }
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch { ok = false; }
     document.body.removeChild(ta);
-    done();
-  }
+    toast(ok ? okMsg : '复制失败，请手动复制');
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => toast(okMsg)).catch(fallback);
+  } else fallback();
 }
 function avatarHTML(name, cls = '', id = '') {
   const ch = esc((name || '?').slice(0, 1));

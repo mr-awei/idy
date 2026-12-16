@@ -3,8 +3,10 @@
 // 收藏、历史、设置、素材源
 // 由 app.js 按原顺序拆出，加载顺序不可调换（见 index.html）。
 async function renderFavs() {
+  const epoch = ROUTE_EPOCH;
   const page = $('#page');
   const head = await window.idy.favs(0, 1).catch(() => ({ total: 0 }));
+  if (!routeAlive(epoch)) return;
   pageQueue = [];
   page.innerHTML = pageShell('收藏', '本地收藏 · 云端收藏待登录', `<span class="muted">${fmtCount(head.total || 0)} 条</span>`) +
     `<div class="vwrap"><div class="grid" id="favGrid"></div></div>`;
@@ -15,8 +17,10 @@ async function renderFavs() {
 }
 
 async function renderHistory() {
+  const epoch = ROUTE_EPOCH;
   const page = $('#page');
   const head = await window.idy.history(0, 1).catch(() => ({ total: 0 }));
+  if (!routeAlive(epoch)) return;
   pageQueue = [];
   page.innerHTML = pageShell('观看历史', '本地进度记忆 · 可单条删除', `<span class="muted">${fmtCount(head.total || 0)} 条</span><button class="btn sm ghost" id="histClearAll">清空全部</button>`) +
     `<div class="vwrap"><div id="histList"></div></div>`;
@@ -63,10 +67,12 @@ const applyAccent = (c) => {
   else { root.style.removeProperty('--red'); root.style.removeProperty('--red-rgb'); }
 };
 async function renderSettings() {
+  const epoch = ROUTE_EPOCH;
   const s = STATE.stats;
   const dy = await window.idy.dyStatus().catch(() => ({ loggedIn: false, syncedAt: 0, authors: 0 }));
   const cs = await window.idy.collectSettings().catch(() => ({}));
   const trayCfg = await window.idy.trayGet().catch(() => ({ onClose: true, onMin: false, available: false }));
+  if (!routeAlive(epoch)) return;   // 加载期间已切到别的页面，不能把新页面盖掉
   const trayState = { onClose: trayCfg.onClose !== false, onMin: trayCfg.onMin === true };
   const ck = (k) => (cs[k] ? 'checked' : '');
   const mi = window.idy.mpv.infoSync();
@@ -247,11 +253,22 @@ async function renderSettings() {
     skipExisting: $('#csSkip').checked,
     forceAll: $('#csForce').checked,
   });
+  let lastCs = cs;
   $$('[data-sec="collect"] input, [data-sec="collect"] select').forEach((el) => el.addEventListener('change', async () => {
     const kind3 = Number($('#csKind').value) === 3;
     if (kind3) $('#csAlbums').checked = true;
     $('#csAlbums').disabled = kind3;
+    if (el.id === 'csStart' || el.id === 'csEnd') {
+      const sv = $('#csStart').value, ev = $('#csEnd').value;
+      if (sv && ev && sv > ev) {
+        toast('时间范围不对：起始日期不能晚于结束日期');
+        if (el.id === 'csStart') $('#csStart').value = lastCs.startDate || '';
+        else $('#csEnd').value = lastCs.endDate || '';
+        return;
+      }
+    }
     const r = await window.idy.collectSettings(csPatch()).catch(() => null);
+    if (r) lastCs = r;
     if (r && $('#csByQuarter')) {
       $('#csByQuarter').checked = !!r.byQuarter;   // 不分年时季度会被强制关掉
       $('#csByQuarter').disabled = !r.byYear;
@@ -264,7 +281,30 @@ async function renderSettings() {
   $('#healthBtn').onclick = () => { location.hash = '#/health'; };
   $('#taskOpen').onclick = () => openTaskDrawer(true);
   $('#errOpenBtn').onclick = () => window.idy.errorsOpen();
-  $('#errClearBtn').onclick = async () => { await window.idy.errorsClear(); toast('日志已清空'); renderSettings(); };
+  $('#errClearBtn').onclick = async () => {
+    if (!confirm('清空全部运行错误日志？清空后无法恢复。')) return;
+    const r = await window.idy.errorsClear().catch(() => null);
+    if (!r) return toast('清空失败');
+    toast('日志已清空'); renderSettings();
+  };
+  let scanBusy = false;
+  const runManualScan = async (mode, msg) => {
+    if (scanBusy) return;
+    scanBusy = true;
+    toast(msg);
+    showScan();
+    let r = null;
+    try { r = await window.idy.scan(mode).catch((e) => ({ error: e.message })); }
+    finally {
+      scanBusy = false;
+      if (r && r.started === false) toast(r.reason || '扫描已在进行中');
+      else if (r && r.error) toast('扫描失败：' + r.error);
+      await refreshState();
+      // 扫完把当前页的数量/状态重新算一遍，不能还显示扫描前的旧数字
+      if (location.hash === '#/settings' && $('#scanProgVal')) renderRoute();
+      else showScan();
+    }
+  };
   const showScan = async () => {
     const st = await window.idy.scanStatus().catch(() => null);
     const v = $('#scanProgVal');
@@ -272,13 +312,18 @@ async function renderSettings() {
       if (window.__idyScanPoll) { clearInterval(window.__idyScanPoll); window.__idyScanPoll = null; }
       return;
     }
-    if (st && st.scanning && st.progress) {
+    const scanning = !!(st && st.scanning);
+    if (scanning && st.progress) {
       v.textContent = `扫描中 ${st.progress.percent || 0}% · ${st.progress.current || ''} · ${st.progress.works || 0} 条`;
       $('#scanCancelBtn').classList.remove('hidden');
     } else {
-      v.textContent = '空闲';
-      $('#scanCancelBtn').classList.add('hidden');
+      v.textContent = scanning ? '扫描准备中…' : '空闲';
+      $('#scanCancelBtn').classList.toggle('hidden', !scanning);
     }
+    const lock = scanning || scanBusy;
+    const inc = $('#scanIncBtn'), rb = $('#rebuildBtn');
+    if (inc) inc.disabled = lock;
+    if (rb) rb.disabled = lock;
   };
   showScan();
   if (window.__idyScanPoll) clearInterval(window.__idyScanPoll);
@@ -286,6 +331,7 @@ async function renderSettings() {
     if (!document.getElementById('scanProgVal')) { clearInterval(window.__idyScanPoll); window.__idyScanPoll = null; return; }
     showScan();
   }, 800);
+  onLeave(() => { if (window.__idyScanPoll) { clearInterval(window.__idyScanPoll); window.__idyScanPoll = null; } });
   $('#scanCancelBtn').onclick = async () => { await window.idy.scanCancel(); toast('已请求取消，处理完当前作者即停'); };
   const showCache = async () => {
     const c = await window.idy.cacheStats().catch(() => null);
@@ -296,7 +342,8 @@ async function renderSettings() {
   $('#cacheRefresh').onclick = showCache;
   $$('[data-cache]').forEach((b) => b.onclick = async () => {
     if (!confirm(`清理${({ thumbs: '缩略图', avatars: '头像', music: '背景音乐', transcode: '转码产物' })[b.dataset.cache]}缓存？（可重新生成，素材文件不受影响）`)) return;
-    await window.idy.cacheClear(b.dataset.cache).catch(() => null);
+    const r = await window.idy.cacheClear(b.dataset.cache).catch(() => null);
+    if (!r) return toast('缓存清理失败');
     toast('缓存已清理');
     showCache();
   });
@@ -364,13 +411,13 @@ async function renderSettings() {
     }
   };
   // 同步进度：只在设置页存在时更新，避免跳走后报错
-  window.idy.onDyProgress((p) => {
+  onLeave(window.idy.onDyProgress((p) => {
     const v = $('#setDyVal');
     if (!v) return;
     if (p.phase === 'progress') v.textContent = `同步中 ${p.done}/${p.total} · 已回填 ${p.works} 条 · 当前 ${p.current || ''}`;
     if (p.phase === 'done') v.textContent = p.stopped ? '已停止' : `同步完成 · 回填 ${p.works || 0} 条`;
     if (p.phase === 'error') v.textContent = '同步失败：' + p.message;
-  });
+  }));
   $('#dySyncAll').onclick = async () => {
     const btn = $('#dySyncAll');
     btn.disabled = true; btn.textContent = '同步中…';
@@ -395,7 +442,10 @@ async function renderSettings() {
     $('#musicVal').textContent = `${st.ok} / ${st.withId} 个图集已有音乐（${st.nopay} 个原声版权受限、${st.gone} 个作品已删、${st.nomusic} 个模板无音频）`;
   };
   showMusicStats();
-  window.idy.onMusicProgress((p) => { if ($('#musicVal')) $('#musicVal').textContent = `已处理 ${p.done}/${p.total} · 成功 ${p.ok} · 跳过 ${p.fail}`; });
+  onLeave(window.idy.onMusicProgress((p) => { if ($('#musicVal')) $('#musicVal').textContent = `已处理 ${p.done}/${p.total} · 成功 ${p.ok} · 跳过 ${p.fail}`; }));
+  onLeave(window.idy.onPinsProgress((p) => {
+    if ($('#pinsVal')) $('#pinsVal').textContent = `${p.done}/${p.total} · ${p.name || ''}${p.reason ? ' · ' + p.reason : ''} · 已补 ${p.tops} 条置顶${p.failed ? ' · 失败 ' + p.failed : ''}`;
+  }));
   $('#musicBtn').onclick = async () => {
     const btn = $('#musicBtn');
     btn.disabled = true; btn.textContent = '采集中…';
@@ -413,9 +463,6 @@ async function renderSettings() {
     btn.disabled = true; btn.textContent = '补齐中…';
     $('#pinsStop').classList.remove('hidden');
     $('#pinsVal').textContent = '准备中…（每位作者间隔 8 秒，已完成的自动跳过）';
-    window.idy.onPinsProgress((p) => {
-      if ($('#pinsVal')) $('#pinsVal').textContent = `${p.done}/${p.total} · ${p.name || ''}${p.reason ? ' · ' + p.reason : ''} · 已补 ${p.tops} 条置顶${p.failed ? ' · 失败 ' + p.failed : ''}`;
-    });
     const r = await window.idy.dySyncPins().catch((e) => ({ error: e.message }));
     if (!$('#pinsBtn')) return;
     btn.disabled = false; btn.textContent = '补齐置顶';
@@ -442,9 +489,9 @@ async function renderSettings() {
   $('#pinsStop').onclick = async () => { await window.idy.dyPinsStop(); toast('已请求停止，当前作者处理完即停'); };
   // 扫描类动作：主进程会跑完整段扫描，界面不能 await 卡住，进度由全局扫描条显示
   $('#rebuildBtn').onclick = () => {
+    if (scanBusy) return;
     if (!confirm('重建索引会重新扫描素材目录，期间可继续浏览。继续？')) return;
-    toast('已开始重建索引');
-    window.idy.scan('full').then(() => refreshState()).catch((e) => toast('重建失败：' + e.message));
+    runManualScan('full', '已开始重建索引');
   };
   const showAuto = async () => {
     const r = await window.idy.autoScan().catch(() => null);
@@ -610,10 +657,15 @@ async function renderSettings() {
     if (!r.ok) return toast('设置失败：' + (r.error || ''));
     await refreshState();
     toast('素材目录已更新，正在重建索引');
-    window.idy.scan('full').then(() => refreshState()).catch((e) => toast('重建失败：' + e.message));
     renderRoute();
+    window.idy.scan('full').then(async (sr) => {
+      if (sr && sr.started === false) toast(sr.reason || '扫描已在进行中');
+      else if (sr && sr.error) toast('重建失败：' + sr.error);
+      await refreshState();
+      if (location.hash === '#/settings' && $('#scanProgVal')) renderRoute();
+    }).catch((e) => toast('重建失败：' + e.message));
   };
-  $('#scanIncBtn').onclick = () => { toast('已开始增量更新（按目录指纹跳过未变化的作者）'); window.idy.scan('incremental').then(() => refreshState()).catch((e) => toast('增量更新失败：' + e.message)); };
+  $('#scanIncBtn').onclick = () => runManualScan('incremental', '已开始增量更新（按目录指纹跳过未变化的作者）');
   $('#repairBtn').onclick = () => { location.hash = '#/repair'; };
   $('#storageBtn').onclick = () => { location.hash = '#/storage'; };
   $('#exportDescBtn').onclick = async () => {
@@ -665,6 +717,7 @@ async function renderSource() {
     <div class="panel-row"><span class="k">进度</span><span class="v" id="srcProg">空闲</span><button class="btn sm ghost hidden" id="srcCancel">取消扫描</button></div>
     <div class="panel-row"><span class="k">操作</span><button class="btn sm" id="scanNow">立即扫描</button><button class="btn sm ghost" id="scanInc">增量更新</button></div></div></div>`;
   let srcBusy = false, srcTimer = null;
+  onLeave(() => { if (srcTimer) { clearTimeout(srcTimer); srcTimer = null; } });
   const refresh = async () => {
     const st = await window.idy.scanStatus().catch(() => null);
     if (!$('#srcProg')) return;
@@ -689,9 +742,18 @@ async function renderSource() {
     $('#scanNow').disabled = true; $('#scanInc').disabled = true;
     toast(msg);
     refresh();
-    try { await window.idy.scan(mode); }
+    let r = null;
+    try { r = await window.idy.scan(mode); }
     catch (e) { toast('启动扫描失败：' + e.message); }
-    finally { srcBusy = false; refresh(); }
+    finally {
+      srcBusy = false;
+      if (r && r.started === false) toast(r.reason || '扫描已在进行中');
+      else if (r && r.error) toast('扫描失败：' + r.error);
+      await refreshState();
+      // 扫描结束后整页重新取状态/最近扫描/统计，否则页面还停在旧数字
+      if (location.hash === '#/source' && $('#srcProg')) renderRoute();
+      else refresh();
+    }
   };
   $('#scanNow').onclick = () => runScan('full', '已开始全量扫描');
   $('#scanInc').onclick = () => runScan('incremental', '已开始增量更新（按目录指纹跳过未变化的作者）');

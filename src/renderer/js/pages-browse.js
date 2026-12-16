@@ -236,10 +236,10 @@ async function renderCollect() {
     }
     items.push({ label: '打开作者管理', run: () => { location.hash = '#/projects'; } });
     items.push({ sep: true });
-    items.push({ label: '复制作者名称', run: () => navigator.clipboard.writeText(a.name || '').then(() => toast('已复制')) });
+    items.push({ label: '复制作者名称', run: () => copyText(a.name || '', '已复制') });
     if (a.secUid) {
-      items.push({ label: '复制 SEC_UID', run: () => navigator.clipboard.writeText(a.secUid).then(() => toast('已复制')) });
-      items.push({ label: '复制作者主页链接', run: () => navigator.clipboard.writeText('https://www.douyin.com/user/' + a.secUid).then(() => toast('已复制')) });
+      items.push({ label: '复制 SEC_UID', run: () => copyText(a.secUid, '已复制') });
+      items.push({ label: '复制作者主页链接', run: () => copyText('https://www.douyin.com/user/' + a.secUid, '已复制') });
     }
     showCtx(e.clientX, e.clientY, items);
   });
@@ -310,27 +310,28 @@ async function renderCollect() {
       { label: '打开对应作者抖音主页', run: () => { if (author && author.secUid) window.idy.openExternal('https://www.douyin.com/user/' + author.secUid); else toast('这位作者没有 SEC_UID'); } },
       { label: '查看作者主页', run: () => { if (author) location.hash = '#/author/' + encodeURIComponent(author.id); else toast('左侧列表里没有这位作者'); } },
       { sep: true },
-      { label: '复制作品文案', run: () => navigator.clipboard.writeText(r.desc || '').then(() => toast('已复制文案')) },
-      ...(url ? [{ label: '复制抖音链接', run: () => navigator.clipboard.writeText(url).then(() => toast('已复制链接')) }] : []),
-      ...(r.reason ? [{ label: '复制失败原因', run: () => navigator.clipboard.writeText(r.reason).then(() => toast('已复制')) }] : [])
+      { label: '复制作品文案', run: () => copyText(r.desc || '', '已复制文案') },
+      ...(url ? [{ label: '复制抖音链接', run: () => copyText(url, '已复制链接') }] : []),
+      ...(r.reason ? [{ label: '复制失败原因', run: () => copyText(r.reason, '已复制') }] : [])
     ];
     showCtx(e.clientX, e.clientY, items);
   });
-  window.idy.onCollectItem((e) => {
+  onLeave(window.idy.onCollectItem((e) => {
     if (!$('#collectList') || !e) return;
     const i = recentRows.findIndex((x) => x.rid && x.rid === e.rid);
     if (i >= 0) recentRows[i] = e; else recentRows.unshift(e);
     if (recentRows.length > 400) recentRows.length = 400;
     paintRecent();
-  });
-  window.idy.onCollectAuthor((a) => {
+  }));
+  onLeave(window.idy.onCollectAuthor((a) => {
     if (!$('#caList') || !a || !a.id) return;
     const i = caItems.findIndex((x) => x.id === a.id);
     if (i >= 0) { caItems[i] = { ...caItems[i], ...a }; paintAuthors(); }
-  });
-  window.idy.onCollect((p) => { if ($('#caList') && (p.type === 'done' || p.summary)) refreshAuthors(); });
+  }));
+  onLeave(window.idy.onCollect((p) => { if ($('#caList') && (p.type === 'done' || p.summary)) refreshAuthors(); }));
 
   let pollTimer = 0;
+  onLeave(() => { if (pollTimer) { clearInterval(pollTimer); pollTimer = 0; } });
   const ensurePoll = () => {
     clearInterval(pollTimer);
     pollTimer = setInterval(() => {
@@ -396,15 +397,20 @@ async function renderCollect() {
     const text = $('#collectInput').value.trim();
     if (!text) return toast('先粘贴链接');
     const btn = $('#collectGo');
-    btn.disabled = true;
+    if (btn.disabled) return;
+    btn.disabled = true; btn.textContent = '采集中…';
     $('#collectSum').textContent = '采集中…';
-    const r = await window.idy.dyCollect({ text }).catch((err) => ({ ok: false, error: err.message }));
-    btn.disabled = false;
-    if (!r || !r.ok) { $('#collectSum').textContent = ''; return toast('采集失败：' + ((r && r.error) || '未知原因')); }
-    $('#collectSum').textContent = `下载 ${r.downloaded} · 跳过 ${r.skipped} · 失败 ${r.failed}`;
-    toast(`采集完成：下载 ${r.downloaded} 条`);
-    await refreshRecent();
-    await refreshAuthors();
+    try {
+      const r = await window.idy.dyCollect({ text }).catch((err) => ({ ok: false, error: err.message }));
+      if (!btn.isConnected) return;   // 已离开采集页，别再操作旧页面
+      if (!r || !r.ok) { $('#collectSum').textContent = ''; return toast('采集失败：' + ((r && r.error) || '未知原因')); }
+      $('#collectSum').textContent = `下载 ${r.downloaded} · 跳过 ${r.skipped} · 失败 ${r.failed}`;
+      toast(`采集完成：下载 ${r.downloaded} 条`);
+      await refreshRecent();
+      await refreshAuthors();
+    } finally {
+      if (btn.isConnected) { btn.disabled = false; btn.textContent = '采集链接'; }
+    }
   };
 
   refreshAuthors();
@@ -418,10 +424,13 @@ let authorPickOn = false;
 let authorPick = new Set();
 let authorCollecting = false;
 let collectStopped = false;
+let pickCollectOff = null;
 
 async function renderAuthors() {
+  const epoch = ROUTE_EPOCH;
   const page = $('#page');
   const head = await window.idy.authors({ ...authorFilter, limit: 1 }).catch(() => ({ total: 0, items: [] }));
+  if (!routeAlive(epoch)) return;
   page.innerHTML = pageShell('关注', '本地作者库 · 可多选作者批量采集其全部作品', `<span class="muted" id="authorTotal">${fmtCount(head.total || 0)} 位作者</span>
     <button class="btn sm ghost" id="authorCatchUp">检查更新</button>
     <button class="btn sm ghost" id="authorPickMode">多选采集</button>`) +
@@ -448,18 +457,23 @@ async function renderAuthors() {
     <div class="vwrap"><div class="author-list" id="authorList"></div></div></div>`;
   let timer = 0;
   const mountList = () => {
-    if (paged) { paged.destroy(); paged = null; }
     const box = $('#authorList');
-    if (!box) return;
+    if (!box) return;   // 已离开作者页：不能把下一页的 paged 销毁掉
+    if (paged) { paged.destroy(); paged = null; }
     box.innerHTML = '';
     paged = new PagedList(page, box, (o, l) => window.idy.authors({ ...authorFilter, offset: o, limit: l }), renderAuthorRows);
   };
+  onLeave(() => {
+    clearTimeout(timer);
+    if (pickCollectOff) { pickCollectOff(); pickCollectOff = null; }
+  });
   $('#authorQ').oninput = (e) => {
     clearTimeout(timer);
     const v = e.target.value.trim();
     timer = setTimeout(async () => {
       authorFilter.q = v;
       const h = await window.idy.authors({ ...authorFilter, limit: 1 }).catch(() => ({ total: 0 }));
+      if (!$('#authorList')) return;
       const n = $('#authorTotal');
       if (n) n.textContent = `${fmtCount(h.total || 0)} 位作者`;
       mountList();
@@ -507,6 +521,8 @@ async function renderAuthors() {
     $('#pickCollect').disabled = authorCollecting || !authorPick.size;
     $('#pickAll').disabled = authorCollecting;
     $('#pickNone').disabled = authorCollecting;
+    const stopBtn = $('#pickStop');
+    if (stopBtn) stopBtn.classList.toggle('hidden', !authorCollecting);
     if ($('#pickExit')) $('#pickExit').disabled = authorCollecting;
     if ($('#pickLimit')) $('#pickLimit').disabled = authorCollecting;
     $$('#authorList .author-row-card').forEach((card) => {
@@ -562,7 +578,8 @@ async function renderAuthors() {
     paintPick();
     $('#pickStop').classList.remove('hidden');
     $('#pickLog').innerHTML = '';
-    window.idy.onCollect((p) => {
+    if (pickCollectOff) pickCollectOff();
+    pickCollectOff = window.idy.onCollect((p) => {
       if (!$('#pickLog')) return;
       if (p.ok === false) pickLog(`✕ ${p.author || p.target || ''} ${p.reason || '失败'}`, 'bad');
       else if (p.skipped) pickLog(`· 已存在 ${p.author || ''} ${String(p.title || '').slice(0, 36)}`);
@@ -589,6 +606,7 @@ async function renderAuthors() {
       if (r.missingSecUid && r.missingSecUid.length) noSec.push(...r.missingSecUid);
     }
     authorCollecting = false;
+    if (pickCollectOff) { pickCollectOff(); pickCollectOff = null; }
     if (!$('#pickBar')) {                                   // 采集期间已经离开作者页，只给一句结论
       toast(`采集结束：下载 ${sum.downloaded} 条`);
       return;
@@ -631,7 +649,9 @@ async function renderAuthors() {
     const s = e.target.closest('[data-sub]');
     if (s) {
       e.preventDefault(); e.stopPropagation();
-      const on = await window.idy.subAuthor(s.dataset.sub);
+      const r = await window.idy.subAuthor(s.dataset.sub).catch((err) => ({ error: err.message }));
+      if (r && r.error) return toast('操作失败：' + r.error);
+      const on = r;
       s.textContent = on ? '已关注' : '关注';
       s.classList.toggle('ghost', !on);
       toast(on ? '已关注，新作品会在首页提示' : '已取消关注');
@@ -649,11 +669,14 @@ async function renderAuthors() {
 }
 
 async function renderAuthor(id) {
-  const a = await window.idy.author(id);
+  const epoch = ROUTE_EPOCH;
+  const a = await window.idy.author(id).catch(() => null);
+  if (!routeAlive(epoch)) return;
   if (!a) { toast('作者不存在'); return location.hash = '#/authors'; }
   const si = $('#searchInput');
   if (si) si.placeholder = '搜索 ' + a.name + ' 的作品';
   const tl = await window.idy.authorTimeline(id).catch(() => []);
+  if (!routeAlive(epoch)) return;   // 读时间线期间已切走
   const page = $('#page');
   // 我的点赞/收藏是本地分组，不是抖音作者，不能拿本地条数冒充「抖音作品」
   const group = a.group || '';
@@ -772,6 +795,7 @@ async function renderAuthor(id) {
   };  if (window._tlScroll) page.removeEventListener('scroll', window._tlScroll);
   window._tlScroll = tlByScroll;
   page.addEventListener('scroll', tlByScroll, { passive: true });
+  onLeave(() => { page.removeEventListener('scroll', tlByScroll); if (window._tlScroll === tlByScroll) window._tlScroll = null; });
   const markTop = () => {
     const d = document.querySelector('#vgrid .card .date')?.textContent || '';
     const m = d.match(/^(\d{4})-(\d{2})/);
@@ -791,20 +815,27 @@ async function renderAuthor(id) {
 }
 
 async function renderMix(id) {
-  const works = await window.idy.works({ mixId: id, limit: 200 });
+  const epoch = ROUTE_EPOCH;
+  const works = await window.idy.works({ mixId: id, limit: 200 }).catch(() => []);
+  if (!routeAlive(epoch)) return;
   pageQueue = works.slice();
   $('#page').innerHTML = pageShell('合集', `${works.length} 条`, '', true) +
     `<div class="vwrap"><div class="grid">${works.map(cardHTML).join('')}</div></div>`;
 }
 
+let searchSeq = 0;
 async function renderSearch(query, tab = 'all', authorId = null, authorName = '', opt = {}) {
+  const seq = ++searchSeq;
+  const epoch = ROUTE_EPOCH;
   HY = query;
   const sort = opt.sort || 'new';
   const only = opt.only || null;
   const page = $('#page');
   const kind = tab === 'video' ? 'video' : tab === 'album' ? 'album' : null;
+  if (paged) { paged.destroy(); paged = null; }
   const res = await window.idy.search(query, { limit: 1, authorId: authorId || null, kind, sort, only })
     .catch((e) => ({ total: 0, items: [], authors: [], collections: [], error: e.message }));
+  if (seq !== searchSeq || !routeAlive(epoch)) return;
   pageQueue = [];
   page.innerHTML = `<div class="search-page">
     <div class="page-back"><button class="btn sm ghost" onclick="goBack()">← 返回</button></div>
@@ -822,7 +853,11 @@ async function renderSearch(query, tab = 'all', authorId = null, authorName = ''
     ${(res.collections || []).length && tab === 'all' ? `<div class="tag-row" style="margin:8px 0">${res.collections.map((c) => `<span class="tag-pill" data-col="${c.id}">⊞ ${esc(c.name)} ${c.count}</span>`).join('')}</div>` : ''}
     ${tab !== 'author' ? `<div class="grid" id="searchGrid"></div>` : ''}
   </div>`;
-  $$('[data-stab]', page).forEach((t) => t.onclick = () => renderSearch(query, t.dataset.stab, authorId, authorName, { sort, only }));
+  $$('[data-stab]', page).forEach((t) => t.onclick = () => {
+    // 只有「综合」页有筛选条；切到视频/图集时不能把看不见的筛选条件继续带着
+    const nextTab = t.dataset.stab;
+    renderSearch(query, nextTab, authorId, authorName, { sort, only: nextTab === 'all' ? only : null });
+  });
   $$('[data-col]', page).forEach((t) => t.onclick = () => location.hash = '#/col/' + t.dataset.col);
   const ss = $('#searchSort');
   if (ss) ss.onchange = () => renderSearch(query, tab, authorId, authorName, { sort: ss.value, only });
@@ -841,6 +876,7 @@ async function renderSearch(query, tab = 'all', authorId = null, authorName = ''
 }
 
 async function renderMe() {
+  const epoch = ROUTE_EPOCH;
   const stats = STATE.stats;
   const hisHead = await window.idy.history(0, 6).catch(() => ({ items: [], total: 0 }));
   const his = hisHead.items || [];
@@ -850,6 +886,7 @@ async function renderMe() {
   const favsTotal = Number.isFinite(Number(favsHead.total)) ? Number(favsHead.total) : favs.length;
   const dy = await window.idy.dyStatus().catch(() => ({ loggedIn: false, syncedAt: 0 }));
   const mine = await window.idy.dyMine().catch(() => ({ loggedIn: false }));
+  if (!routeAlive(epoch)) return;   // 拉取期间已切走，别把「我的」页面盖到别的页面上
   const me = mine.user || null;
   const name = me ? me.nickname : '本地用户';
   const head = me && me.avatar
@@ -883,6 +920,7 @@ async function renderMe() {
     } finally {
       if (btn.isConnected) { btn.disabled = false; btn.textContent = '登录'; }
     }
+    if (!routeAlive(epoch)) return;   // 登录期间已切走，不要重绘当前页面
     if ($('#page')) renderRoute();
   };
   const lo = $('#meLogout');
@@ -890,7 +928,7 @@ async function renderMe() {
     if (!confirm('退出抖音账号？本地素材、收藏和观看记录不受影响。')) return;
     await window.idy.dyLogout();
     toast('已退出抖音账号，本地数据不受影响');
-    renderRoute();
+    if (routeAlive(epoch)) renderRoute();
   };
   $$('[data-dylist]').forEach((c) => {
     c.style.cursor = 'pointer';
@@ -898,16 +936,17 @@ async function renderMe() {
   });
   const col = $('#dyColCell');
   if (col) window.idy.dyCollections(0, 20).then((r) => {
+    if (!col.isConnected) return;
     const n = (r && r.items) ? r.items.length : 0;
     col.querySelector('b').textContent = n ? `${n}${r.hasMore ? '+' : ''}` : '0';
-  }).catch(() => { col.querySelector('b').textContent = '0'; });
-  window.idy.onDyProgress((p) => {
+  }).catch(() => { if (col.isConnected) col.querySelector('b').textContent = '0'; });
+  onLeave(window.idy.onDyProgress((p) => {
     const v = $('#dySyncVal');
     if (!v) return;
     if (p.phase === 'progress') v.textContent = `同步中 ${p.done}/${p.total} · 已回填 ${p.works} 条 · 当前 ${p.current || ''}`;
     if (p.phase === 'done') v.textContent = p.stopped ? '已停止同步' : `同步完成 · 回填 ${p.works || 0} 条 · ${new Date().toLocaleTimeString()}`;
     if (p.phase === 'error') v.textContent = '同步失败：' + p.message;
-  });
+  }));
   $('#meDySync').onclick = () => {
     const b = $('#meDySync');
     b.disabled = true; b.textContent = '同步中…';
@@ -950,6 +989,7 @@ async function openDyItem(it) {
 }
 
 async function renderDyList(kind) {
+  const epoch = ROUTE_EPOCH;
   const title = { liked: '我的点赞', collections: '我的收藏', following: '我的关注' }[kind] || '抖音列表';
   const page = $('#page');
   const cacheKey = 'idy-dy-' + kind;
@@ -959,6 +999,7 @@ async function renderDyList(kind) {
   page.innerHTML = pageShell(title, subHint, '<span class="muted" id="dyListCount">加载中…</span>', true) +
     `<div class="pg" id="dyListBody"><div class="empty"><div class="big">…</div>正在拉取</div></div>`;
   const st = await window.idy.dyStatus().catch(() => ({ loggedIn: false }));
+  if (!routeAlive(epoch)) return;
   if (!st.loggedIn) {
     if ((cached.items || []).length) {
       $('#dyListCount').textContent = `离线镜像 · ${cached.items.length} 条 · ${cached.at ? fmtDate(cached.at) : ''}`;
@@ -992,6 +1033,7 @@ async function renderDyList(kind) {
     let offset = 0, total = 0;
     const load = async (reset) => {
       const r = await window.idy.dyFollowing(offset, 40).catch(() => null);
+      if (!routeAlive(epoch) || !$('#dyListBody')) return;
       const items = (r && r.items) || [];
       offset += items.length;
       total = (r && r.total) || total || offset;
@@ -1068,6 +1110,7 @@ async function renderDyList(kind) {
     } finally { busy = false; }
   };
   await load();
+  if (!routeAlive(epoch)) return;
   if (window.__idyDyScroll) window.__idyDyScroll.page.removeEventListener('scroll', window.__idyDyScroll.fn);
   const dyScroll = () => {
     if (!grid.isConnected) return;
@@ -1156,6 +1199,7 @@ async function renderExtra() {
   let exUsers = [];
   const paintExUsers = () => {
     const box = $('#exUserRes');
+    if (!box) return;
     if (!exUsers.length) { box.innerHTML = '<div class="muted">没有搜到用户</div>'; return; }
     box.innerHTML = exUsers.map((u, i) => `<div class="ex-item">
       ${u.avatar ? `<span class="avatar" style="width:34px;height:34px"><img src="${esc(u.avatar)}" onerror="this.remove()"></span>` : ''}
@@ -1190,6 +1234,7 @@ async function renderExtra() {
   let exWorks = [];
   const paintExWorks = () => {
     const box = $('#exWorkRes');
+    if (!box) return;
     if (!exWorks.length) { box.innerHTML = '<div class="muted">没有搜到作品</div>'; return; }
     box.innerHTML = exWorks.map((w, i) => {
       const url = 'https://www.douyin.com/' + (w.imageCount ? 'note/' : 'video/') + w.awemeId;
@@ -1201,7 +1246,7 @@ async function renderExtra() {
     }).join('');
     $$('#exWorkRes [data-excopy]').forEach((b) => b.onclick = () => {
       const w = exWorks[Number(b.dataset.excopy)];
-      if (w) navigator.clipboard.writeText('https://www.douyin.com/' + (w.imageCount ? 'note/' : 'video/') + w.awemeId).then(() => toast('已复制作品链接'));
+      if (w) copyText('https://www.douyin.com/' + (w.imageCount ? 'note/' : 'video/') + w.awemeId, '已复制作品链接');
     });
     $$('#exWorkRes [data-exopen]').forEach((b) => b.onclick = () => {
       const w = exWorks[Number(b.dataset.exopen)];
@@ -1309,6 +1354,7 @@ async function renderExtra() {
   const loadSession = async () => {
     if (!$('#exSessRes')) return;
     const r = await window.idy.extraSession().catch((e) => ({ error: e.message }));
+    if (!$('#exSessRes')) return;   // 读取期间已离开页面
     exSession = r;
     if (!r || r.error) { $('#exSessRes').innerHTML = `<div class="muted">读取失败：${esc((r && r.error) || '')}</div>`; return; }
     const self = r.self;
@@ -1329,8 +1375,7 @@ async function renderExtra() {
   $btn('exCookieCopy').onclick = () => busy($btn('exCookieCopy'), async () => {
     const r = await window.idy.extraCookieText().catch((e) => ({ ok: false, error: e.message }));
     if (!r || !r.ok || !r.text) return toast('没有可复制的 Cookie' + (r && r.error ? '：' + r.error : ''));
-    await navigator.clipboard.writeText(r.text).catch(() => { });
-    toast(`已复制 ${r.count} 条 Cookie（注意保密，勿发给他人）`);
+    copyText(r.text, `已复制 ${r.count} 条 Cookie（注意保密，勿发给他人）`);
   });
   $btn('exGoLogin').onclick = () => { settingsSec = 'dy'; location.hash = '#/settings'; };
   loadSession();

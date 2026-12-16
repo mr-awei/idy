@@ -162,6 +162,7 @@ function feedPage(mode) {
 function startFeed(mode) {
   const build = () => {
     const kind = $('.chip.active')?.dataset.kind || '';
+    if (typeof clearSelState === 'function') clearSelState();
     if (feed) feed.destroy();
     $('#page').scrollTop = 0;
     feed = new VirtualFeed($('#page'), { mode, sort: 'new', kind: kind || null });
@@ -201,17 +202,30 @@ async function renderHome(mode) {
     if (head) head.after(card);
     const btn = $('#onboardPick');
     if (btn) btn.onclick = async () => {
-      const r = await window.idy.chooseSourceRoot().catch(() => null);
-      if (!r || r.canceled) return;
-      if (!r.ok) return toast('设置失败：' + (r.error || ''));
-      await refreshState();
-      toast('目录已更新，正在建立索引');
-      await window.idy.scan('full');
-      renderRoute();
+      if (btn.disabled) return;
+      btn.disabled = true; btn.textContent = '选择中…';
+      try {
+        const r = await window.idy.chooseSourceRoot().catch((e) => ({ ok: false, error: e.message }));
+        if (!r || r.canceled) return;
+        if (!r.ok) return toast('设置失败：' + (r.error || ''));
+        await refreshState();
+        toast('目录已更新，正在建立索引');
+        btn.textContent = '正在建立索引…';
+        const sr = await window.idy.scan('full').catch((e) => ({ error: e.message }));
+        if (sr && sr.error) return toast('扫描失败：' + sr.error);
+        if (typeof renderRoute === 'function') renderRoute();
+      } finally {
+        if (btn.isConnected) { btn.disabled = false; btn.textContent = '选择素材目录'; }
+      }
     };
   }
   if (mode !== 'featured') {
+    const stillHome = () => {
+      const r = (location.hash || '#/home').split('?')[0];
+      return r === '#/home' || r === '#/';
+    };
     const ups = await window.idy.subUpdates().catch(() => []);
+    if (!stillHome() || !$('.feed-head')) return;
     if (ups.length) {
       const bar = document.createElement('div');
       bar.innerHTML = `<div class="sub-bar"><b>${ups.length} 位关注作者有新作品</b><span>${ups.slice(0, 4).map((u) => esc(u.name) + ' +' + u.dy_new_count).join(' · ')}</span><button class="btn sm" id="subGo">去看</button></div>`;
@@ -220,6 +234,7 @@ async function renderHome(mode) {
     }
     // 首页续播：最近 3 条未看完的记录，带进度条，不用先跑去「我的」
     const his = (await window.idy.history(0, 3).catch(() => ({ items: [] }))).items || [];
+    if (!stillHome() || !$('.feed-head')) return;
     const left = his.filter((w) => w.durMs && w.posMs < w.durMs * 0.95);
     if (left.length) {
       const box = document.createElement('div');

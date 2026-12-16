@@ -4,7 +4,9 @@
 // 由 app.js 按原顺序拆出，加载顺序不可调换（见 index.html）。
 /* ---------- 合集 / 标签 ---------- */
 async function renderCollections() {
+  const epoch = ROUTE_EPOCH;
   const list = await window.idy.colList();
+  if (!routeAlive(epoch)) return;
   const cols = list.filter((c) => c.kind !== 'tag');
   const tags = list.filter((c) => c.kind === 'tag');
   $('#page').innerHTML = pageShell('合集', '本地整理 · 合集给整本，标签给单条', `<button class="btn sm" id="colNew">＋ 新建合集</button><button class="btn sm ghost" id="tagNew">＋ 新建标签</button>`) +
@@ -28,7 +30,9 @@ async function renderCollections() {
 }
 
 async function renderCol(id) {
+  const epoch = ROUTE_EPOCH;
   const list = await window.idy.colList();
+  if (!routeAlive(epoch)) return;
   const c = list.find((x) => x.id === id);
   if (!c) { toast('合集不存在'); return location.hash = '#/collections'; }
   if (feed) { feed.destroy(); feed = null; }
@@ -72,8 +76,12 @@ async function openCollectionPicker(workId) {
 }
 
 /* ---------- 统计 ---------- */
+let STATS_SEQ = 0;
 async function renderStats(rangeDays = 14) {
+  const epoch = ROUTE_EPOCH;
+  const seq = ++STATS_SEQ;
   const s = await window.idy.statsOverview(rangeDays);
+  if (!routeAlive(epoch) || seq !== STATS_SEQ) return;   // 已切走或已点别的范围，丢弃旧结果
   const days = (s.days || []).slice().reverse();
   const maxN = Math.max(1, ...days.map((d) => d.n));
   const kinds = s.kinds || {};
@@ -108,8 +116,10 @@ async function renderStats(rangeDays = 14) {
 
 /* ---------- 回收站 ---------- */
 async function renderTrash() {
+  const epoch = ROUTE_EPOCH;
   const page = $('#page');
   const r = await window.idy.trashList({ limit: 300 }).catch(() => ({ items: [], total: 0 }));
+  if (!routeAlive(epoch)) return;
   page.innerHTML = pageShell('回收站', '软删除只改索引，磁盘文件不动 · 30 天后自动清记录',
     `<span class="muted">${fmtCount(r.total || 0)} 条</span>
      <button class="btn sm ghost" id="trashPurge">清空回收站</button>`, true) +
@@ -148,7 +158,9 @@ async function renderTrash() {
 
 /* ---------- 采集看板 ---------- */
 async function renderDashboard() {
+  const epoch = ROUTE_EPOCH;
   const d = await window.idy.dashboard().catch((e) => ({ error: e.message }));
+  if (!routeAlive(epoch)) return;
   if (!d || d.error) { $('#page').innerHTML = `<div class="empty"><div class="big">!</div>看板数据读取失败：${esc((d && d.error) || '')}</div>`; return; }
   const t = d.trend || { items: [], ok: 0, total: 0, avgMs: 0 };
   const maxMs = Math.max(1, ...t.items.map((x) => x.ms));
@@ -180,6 +192,7 @@ async function renderDashboard() {
 
 /* ---------- 日志查看器 ---------- */
 async function renderLogs() {
+  const epoch = ROUTE_EPOCH;
   const page = $('#page');
   page.innerHTML = pageShell('运行日志', '主进程异常与深链拦截 · 只显示尾部', `<input id="logQ" class="ipt" placeholder="过滤关键词" style="width:180px">
     <button class="btn sm ghost" id="logRefresh">刷新</button>
@@ -188,27 +201,37 @@ async function renderLogs() {
     `<div class="pg"><pre class="log-box" id="logBox" style="margin-top:12px"></pre></div>`;
   let raw = [];
   const paint = () => {
+    if (!routeAlive(epoch) || !$('#logQ') || !$('#logBox')) return;
     const q = ($('#logQ').value || '').trim().toLowerCase();
     const lines = q ? raw.filter((l) => l.toLowerCase().includes(q)) : raw;
     $('#logBox').textContent = lines.length ? lines.join('\n') : '没有匹配的日志';
   };
   const load = async () => {
     const r = await window.idy.logsTail(400).catch(() => ({ lines: [] }));
+    if (!routeAlive(epoch)) return;
     raw = r.lines || [];
     paint();
   };
   await load();
+  if (!routeAlive(epoch)) return;
   $('#logRefresh').onclick = load;
   $('#logQ').oninput = paint;
   $('#logCopy').onclick = async () => {
     try { await navigator.clipboard.writeText($('#logBox').textContent); toast('日志已复制'); } catch { toast('复制失败'); }
   };
-  $('#logClear').onclick = async () => { await window.idy.errorsClear(); await load(); toast('日志已清空'); };
+  $('#logClear').onclick = async () => {
+    if (!confirm('清空全部运行日志？清空后无法恢复。')) return;
+    const r = await window.idy.errorsClear().catch(() => null);
+    if (!r) return toast('清空失败');
+    await load(); toast('日志已清空');
+  };
 }
 
 /* ---------- 账号修复中心 ---------- */
 async function renderRepair() {
+  const epoch = ROUTE_EPOCH;
   const data = await window.idy.repairList().catch(() => ({ authors: [], missingPinned: [] }));
+  if (!routeAlive(epoch)) return;
   const authors = data.authors || [];
   const missing = data.missingPinned || [];
   $('#page').innerHTML = pageShell('账号修复中心', '缺 SEC_UID / 缺头像 / 置顶未同步，集中处理', '', true) +
@@ -319,7 +342,9 @@ async function renderRepair() {
 
 /* ---------- 存储分析 ---------- */
 async function renderStorage() {
+  const epoch = ROUTE_EPOCH;
   const s = await window.idy.storageStats().catch(() => null);
+  if (!routeAlive(epoch)) return;
   if (!s) { $('#page').innerHTML = `<div class="empty"><div class="big">!</div>存储分析失败</div>`; return; }
   $('#page').innerHTML = pageShell('存储分析', '按作者与类型统计，检测重复文件', '', true) +
     `<div class="pg">
@@ -351,11 +376,11 @@ async function renderStorage() {
 
   const box = $('#dupBox');
   const markKeep = (items) => items.map((it, i) => `<div class="panel-row" style="padding:5px 0"><span class="k" style="flex:1;overflow:hidden;text-overflow:ellipsis">${i === 0 ? '<b style="color:var(--gold)">推荐保留</b> · ' : ''}${esc(it.author_name)} · ${esc(it.title || '')}</span><button class="btn sm ghost" data-work="${it.id}">播放</button><button class="btn sm ghost" data-reveal="${esc(it.abs_path)}">定位</button></div>`).join('');
-  window.idy.onDedup((p) => { if ($('#dupState')) $('#dupState').textContent = `检测中 ${p.percent || 0}% · 已比对 ${p.done}/${p.total}`; });
+  onLeave(window.idy.onDedup((p) => { if ($('#dupState')) $('#dupState').textContent = `检测中 ${p.percent || 0}% · 已比对 ${p.done}/${p.total}`; }));
   $('#dupStopBtn').classList.remove('hidden');
   $('#dupStopBtn').onclick = () => window.idy.dedupCancel();
   const dups = await window.idy.storageDuplicates().catch(() => []);
-  if (!$('#dupBox')) return;   // 用户已经切走页面
+  if (!routeAlive(epoch) || !$('#dupBox')) return;   // 用户已经切走页面
   $('#dupStopBtn').classList.add('hidden');
   const dupBytes = dups.reduce((n, g) => n + g.size * (g.items.length - 1), 0);
   $('#dupGroups').textContent = String(dups.length);
@@ -370,7 +395,7 @@ async function renderStorage() {
   const nearBox = $('#nearBox');
   let nearRun = false;   // 进度事件和 invoke 返回有竞态：任务结束后忽略迟到的进度
   const nearStateTxt = (p) => p.phase === 'fp' ? `算指纹 ${p.percent || 0}% · ${p.done}/${p.total}` : (p.phase === 'near' ? `比对中 ${p.percent || 0}%` : '完成');
-  window.idy.onNearDup((p) => { if (nearRun && $('#nearState')) $('#nearState').textContent = nearStateTxt(p); });
+  onLeave(window.idy.onNearDup((p) => { if (nearRun && $('#nearState')) $('#nearState').textContent = nearStateTxt(p); }));
   const paintNear = (groups) => {
     if (!$('#nearBox')) return;
     if (!groups.length) { nearBox.innerHTML = '<div class="muted">没有发现内容指纹相近的视频</div>'; return; }
@@ -378,6 +403,7 @@ async function renderStorage() {
     $$('[data-reveal]', nearBox).forEach((b) => b.onclick = () => window.idy.reveal(b.dataset.reveal));
   };
   const st = await window.idy.nearDupStats().catch(() => null);
+  if (!routeAlive(epoch)) return;
   if (st && $('#nearState')) $('#nearState').textContent = `已有指纹 ${st.cached} / ${st.total} 条视频`;
   $('#nearBtn').onclick = async () => {
     const btn = $('#nearBtn');
@@ -386,7 +412,7 @@ async function renderStorage() {
     nearRun = true;
     const r = await window.idy.nearDup().catch((e) => ({ ok: false, error: e.message, groups: [] }));
     nearRun = false;
-    if (!$('#nearBox')) return;
+    if (!routeAlive(epoch) || !$('#nearBox')) return;
     btn.disabled = false; btn.classList.remove('hidden');
     $('#nearStopBtn').classList.add('hidden');
     if (!r || r.ok === false) {
@@ -402,10 +428,12 @@ async function renderStorage() {
 
 /* ---------- 数据体检 ---------- */
 async function renderHealth() {
+  const epoch = ROUTE_EPOCH;
   const page = $('#page');
   page.innerHTML = pageShell('数据体检', '索引 / 缓存 / 日志一次看清，可修的直接修', '', true) +
     `<div class="pg"><div class="panel"><div class="panel-row"><span class="k">检查中</span><span class="v"><span class="spin"></span> 正在统计索引与文件状态…</span></div></div></div>`;
   const h = await window.idy.healthCheck().catch((e) => ({ error: e.message }));
+  if (!routeAlive(epoch)) return;
   if (!h || h.error) { page.innerHTML = `<div class="empty"><div class="big">!</div>体检失败：${esc((h && h.error) || '')}</div>`; return; }
   const bad = (n, v) => `<span class="${n ? 'hc-bad' : 'hc-ok'}">${esc(v)}</span>`;
   page.innerHTML = pageShell('数据体检', '索引 / 缓存 / 日志一次看清，可修的直接修', `<button class="btn sm ghost" id="hcAgain">重新体检</button>`, true) +
@@ -449,34 +477,45 @@ async function renderHealth() {
       </div>
     </div>`;
   $('#hcAgain').onclick = () => renderHealth();
-  $('#hcRescan').onclick = () => {
+  $('#hcRescan').onclick = async () => {
     if (!confirm('全量重建索引会重新扫描素材目录，耗时较长，期间可继续使用。继续？')) return;
     toast('已开始重建索引，进度见底部扫描条');
-    window.idy.scan('full').then(() => renderHealth()).catch((e) => toast('重建失败：' + e.message));
+    const r = await window.idy.scan('full').catch((e) => ({ error: e.message }));
+    if (r && r.started === false) toast(r.reason || '扫描已在进行中');
+    else if (r && r.error) toast('重建失败：' + r.error);
+    renderHealth();
   };
   $('#hcRepair').onclick = () => { location.hash = '#/repair'; };
   $('#hcTrash').onclick = () => { location.hash = '#/trash'; };
   $('#hcCache').onclick = () => { settingsSec = 'store'; location.hash = '#/settings'; };
   $('#hcWipe').onclick = async () => { if (!confirm('清空全部观看记录？')) return; await window.idy.historyClear(); toast('已清空'); renderHealth(); };
   $$('[data-hcfix]').forEach((b) => b.onclick = async () => {
-    if (b.dataset.hcfix === 'thumbs') {
+    const fix = b.dataset.hcfix;
+    if (fix === 'thumbs') {
       const r = await window.idy.coverRebuild().catch((e) => ({ ok: false, error: e.message }));
       toast(r && r.ok ? '已开始重新获取封面，进度见任务中心' : '启动失败：' + ((r && r.error) || ''));
       return;
     }
-    if (b.dataset.hcfix === 'rescan') {
+    if (fix === 'rescan') {
       if (!confirm('重新全量扫描索引？')) return;
       toast('已开始重建索引');
-      window.idy.scan('full').then(() => renderHealth()).catch((e) => toast('重建失败：' + e.message));
+      const r = await window.idy.scan('full').catch((e) => ({ error: e.message }));
+      if (r && r.started === false) toast(r.reason || '扫描已在进行中');
+      else if (r && r.error) toast('重建失败：' + r.error);
+      renderHealth();
       return;
     }
-    const r = await window.idy.healthFix(b.dataset.hcfix).catch((e) => ({ ok: false, error: e.message }));
+    if (fix === 'prune' && !confirm('清理旧的扫描记录？只删除过期的扫描历史，不影响作品和作者。')) return;
+    if (fix === 'orphans' && !confirm('清理孤儿图集记录？会删除数据库里已找不到对应作品的图集图片记录。')) return;
+    b.disabled = true;
+    const r = await window.idy.healthFix(fix).catch((e) => ({ ok: false, error: e.message }));
     toast(r && r.ok ? '已修复' : '修复失败：' + ((r && r.error) || ''));
     renderHealth();
   });
   $$('[data-cache-clear]').forEach((b) => b.onclick = async () => {
     if (!confirm('清理该缓存？（可重新生成，不影响素材文件）')) return;
-    await window.idy.cacheClear(b.dataset.cacheClear).catch(() => null);
+    const r = await window.idy.cacheClear(b.dataset.cacheClear).catch(() => null);
+    if (!r) return toast('清理失败');
     toast('已清理');
     renderHealth();
   });
@@ -536,15 +575,19 @@ function askText(title, opt = {}) {
 }
 
 /* ---------- 评论抽屉 ---------- */
+let commentSeq = 0;
 async function showComments(workId) {
   const m = $('#commentModal');
   if (!m) return;
+  const seq = ++commentSeq;
   $('#cmList').innerHTML = '<div class="muted" style="padding:18px">正在读取评论…</div>';
   $('#cmCount').textContent = '';
   m.classList.remove('hidden');
-  $('#cmClose').onclick = () => m.classList.add('hidden');
-  m.onclick = (e) => { if (e.target === m) m.classList.add('hidden'); };
+  $('#cmClose').onclick = () => { commentSeq++; m.classList.add('hidden'); };
+  m.onclick = (e) => { if (e.target === m) { commentSeq++; m.classList.add('hidden'); } };
   const r = await window.idy.comments(workId, { limit: 60 }).catch((e) => ({ error: e.message }));
+  // 期间关了弹窗或点了另一条作品的评论：旧请求作废，不能覆盖新内容
+  if (seq !== commentSeq || m.classList.contains('hidden')) return;
   if (!r || r.error) {
     $('#cmList').innerHTML = `<div class="empty" style="padding:26px"><div class="big">!</div>${esc((r && r.error) || '读取失败')}</div>`;
     return;
