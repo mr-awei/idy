@@ -665,9 +665,11 @@ async function renderAuthors() {
     const h = e.target.closest('[data-ahide]');
     if (h) {
       e.preventDefault(); e.stopPropagation();
-      if (!confirm('从作者库移除这位作者？\n\n· 该作者作品会移入回收站，磁盘文件不动\n· 重新扫描也不再收录\n· 之后可在「作者管理 → 显示已删除」里恢复')) return;
-      await window.idy.authorHide(h.dataset.ahide, true);
-      toast('已移除，可在「作者管理 → 显示已删除」里恢复');
+      if (!confirm('从关注作者列表移除这位作者？\n\n· 已有作品不会删除或移入回收站，仍可搜索和打开\n· 本地扫描暂时跳过该作者目录\n· 之后可在「作者项目管理 → 显示已删除」里恢复')) return;
+      const r = await window.idy.authorHide(h.dataset.ahide, true).catch((err) => ({ ok: false, error: err.message }));
+      if (!r || !r.ok) return toast('移除失败：' + ((r && r.error) || ''));
+      if (!routeAlive(epoch)) return;
+      toast('已从关注列表移除，作品保留；可在作者项目管理恢复');
       renderAuthors();
     }
   };
@@ -1392,7 +1394,7 @@ async function renderExtra() {
 async function renderProjects() {
   const epoch = ROUTE_EPOCH;
   const page = $('#page');
-  page.innerHTML = pageShell('作者项目管理', '新增 / 修改 / 删除 / 暂时屏蔽 / 迁移目录 / 更新原始昵称 / 查重 / 彻底删除', '', true) + `
+  page.innerHTML = pageShell('作者项目管理', '新增 / 修改 / 删除 / 暂时屏蔽 / 迁移目录 / 更新原始昵称 / 查重 / 移除采集项目', '', true) + `
   <div class="pg">
     <div class="panel pj-card">
       <div class="pj-add-hd">
@@ -1418,7 +1420,7 @@ async function renderProjects() {
       <button class="btn sm ghost" data-pjop="migrate">批量迁移目录</button>
       <button class="btn sm ghost" data-pjop="toggle">切换工作状态</button>
       <button class="btn sm ghost" data-pjop="refresh">更新原始名称</button>
-      <button class="btn sm ghost" data-pjop="purge">彻底删除项目</button>
+      <button class="btn sm ghost" data-pjop="purge">批量移出采集列表</button>
       <button class="btn sm ghost" data-pjop="dup">查找名称/位置重复</button>
       <button class="btn sm ghost" data-pjop="clear">清除标记</button>
     </div>
@@ -1696,10 +1698,10 @@ async function renderProjects() {
       await refreshProjects();
     } else if (op === 'purge') {
       if (collectRunningGuard()) return;
-      if (!confirm(`彻底删除选中的 ${ids.length} 个项目？\n\n${ids.length} 个项目的作者记录、作品索引会从数据库删除，\n并同时删除磁盘上的作者文件夹（不可恢复）！\n\n如果只是暂时不要，请用“删除选中项目/切换工作状态”。`)) return;
-      const r = await window.idy.projectsPurge(ids, true).catch((e) => ({ ok: false, error: e.message }));
-      if (!r || !r.ok) return toast('彻底删除失败：' + ((r && r.error) || ''));
-      toast(`已彻底删除 ${r.removed} 个项目（清理 ${r.removedWorks} 条作品索引）${r.failed ? `，失败 ${r.failed}：${r.errors[0] || ''}` : ''}`);
+      if (!confirm(`将选中的 ${ids.length} 个项目移出采集列表？\n\n· 不删除磁盘文件、作品索引和作者资料\n· 已有作品仍可在首页、搜索、作者页、收藏和历史中正常查看\n· 作者仍保留在关注/本地作者库；勾选“显示已删除”可恢复采集`)) return;
+      const r = await window.idy.projectsPurge(ids, false).catch((e) => ({ ok: false, error: e.message }));
+      if (!r || !r.ok) return toast('移出采集列表失败：' + ((r && r.error) || ''));
+      toast(`已移出采集列表 ${r.removed} 个项目，本地作品和关注页作者均保留${r.failed ? `，失败 ${r.failed}：${r.errors[0] || ''}` : ''}`);
       pjDupIds = new Set();
       await refreshProjects();
     } else if (op === 'clear') {
@@ -1714,7 +1716,7 @@ async function renderProjects() {
   const collectRunningGuard = () => {
     // 项目页没有 #colState，旧判断永远为 false；用列表状态 + 全局任务中心判断
     if (pjRunning || (typeof TASKS !== 'undefined' && [...TASKS.values()].some((t) => t.type === 'collect' && t.status === 'running'))) {
-      toast('采集任务进行中，请先停止采集再删除或彻底删除项目');
+      toast('采集任务进行中，请先停止采集再移除项目');
       return true;
     }
     return false;

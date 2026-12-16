@@ -1932,19 +1932,19 @@ app.whenReady().then(async () => {
     if (ok) broadcast('library:reloaded', { at: Date.now(), reason: 'batchRename' });
     return { ok: true, updated: ok, failed: errors.length, errors };
   });
-  rpc('projects:purge', (_e, ids = [], deleteFiles = false) => {
-    if (collectState.running) return { ok: false, error: '采集中，稍后再彻底删除' };
+  rpc('projects:purge', (_e, ids = []) => {
+    if (collectState.running) return { ok: false, error: '采集中，稍后再移除采集项目' };
     const list = (Array.isArray(ids) ? ids : []).filter(Boolean).slice(0, 200);
     if (!list.length) return { ok: false, error: '先勾选项目' };
-    let ok = 0, removedWorks = 0; const errors = [];
+    let ok = 0; const errors = [];
     for (const id of list) {
-      const r = lib.purgeAuthor(String(id), { deleteFiles: !!deleteFiles });
-      if (r.ok) { ok++; removedWorks += r.removed || 0; delete authorStateMap[id]; if (r.dirError) errors.push(`${r.name || id}：删除目录失败 ${r.dirError}`); }
-      else errors.push(r.error || '删除失败');
+      const r = lib.setCollectRemoved(String(id), true);
+      if (r.ok) { ok++; delete authorStateMap[id]; }
+      else errors.push(r.error || '移除失败');
     }
     saveAuthorState();
-    if (ok) broadcast('library:reloaded', { at: Date.now(), reason: 'purge' });
-    return { ok: true, removed: ok, removedWorks, failed: errors.length, errors };
+    if (ok) broadcast('library:reloaded', { at: Date.now(), reason: 'collectPurgeRemove' });
+    return { ok: true, removed: ok, removedWorks: 0, filesDeleted: false, failed: errors.length, errors };
   });
   rpc('projects:findDuplicates', () => {
     const rows = lib.db.prepare('SELECT id,name,alias,dy_nickname,sec_uid,dir_rel,hidden FROM author').all();

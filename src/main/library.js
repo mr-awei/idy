@@ -1491,41 +1491,12 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
     return { ok: true, oldId: authorId, id: newAuthorId, name: newName, dirRel: newName, works: works.length };
   }
 
-  // 彻底删除作者：清空作者/作品/合集索引，可选同时删除磁盘作者目录（仅限素材根目录内）
-  purgeAuthor(authorId, { deleteFiles = false } = {}) {
-    const a = this.db.prepare('SELECT id,name,dir_rel FROM author WHERE id=?').get(authorId);
-    if (!a) return { ok: false, error: '作者不存在' };
-    const ids = this.db.prepare('SELECT id FROM work WHERE author_id=?').all(authorId).map((r) => r.id);
-    if (ids.length) this.purgeWorks(ids);
-    try {
-      for (const id of ids) {
-        this.db.prepare('DELETE FROM comment WHERE work_id=?').run(id);
-        this.db.prepare('DELETE FROM work_fp WHERE work_id=?').run(id);
-      }
-      this.db.prepare('DELETE FROM mix WHERE author_id=?').run(authorId);
-      this.db.prepare('DELETE FROM author WHERE id=?').run(authorId);
-    } catch (e) { return { ok: false, error: e.message }; }
-    let removedDir = '';
-    if (deleteFiles && a.dir_rel && !/[\\/]/.test(a.dir_rel) && this.sourceRoot) {
-      const dir = path.join(this.sourceRoot, a.dir_rel);
-      if (isInside(this.sourceRoot, dir) && fs.existsSync(dir)) {
-        try { fs.rmSync(dir, { recursive: true, force: true }); removedDir = dir; } catch (e) { return { ok: true, removed: ids.length, dirError: e.message }; }
-      }
-    }
-    this.refreshCounts();
-    return { ok: true, removed: ids.length, removedDir, name: a.name };
-  }
-
-  // 作者「删除」= 标记隐藏（重新扫描不再收录）+ 其作品进回收站
+  // 从作者集合移除：只隐藏作者入口/跳过目录扫描，不把已有作品放进回收站
   setAuthorHidden(authorId, hidden) {
     const a = this.db.prepare('SELECT id,name FROM author WHERE id=?').get(authorId);
     if (!a) return { ok: false, error: '作者不存在' };
     this.db.prepare('UPDATE author SET hidden=? WHERE id=?').run(hidden ? 1 : 0, authorId);
-    if (hidden) {
-      const ids = this.db.prepare("SELECT id FROM work WHERE author_id=? AND status='ok'").all(authorId).map((r) => r.id);
-      this.trashWorks(ids);
-    }
-    return { ok: true, hidden: !!hidden, n: hidden ? this.db.prepare("SELECT COUNT(*) n FROM work WHERE author_id=? AND status='trash'").get(authorId).n : 0 };
+    return { ok: true, hidden: !!hidden, n: 0 };
   }
 
   // ---------- 评论 ----------
