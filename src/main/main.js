@@ -1450,7 +1450,7 @@ app.whenReady().then(async () => {
   // 关注作者自动追更：拉到新作品后按需下载
   rpc('dy:catchUp', async () => {
     const authors = lib.db.prepare(`SELECT * FROM author
-      WHERE subscribed=1 AND COALESCE(hidden,0)=0 AND COALESCE(collect_removed,0)=0 AND sec_uid<>''`).all();
+      WHERE subscribed=1 AND COALESCE(hidden,0)=0 AND COALESCE(collect_removed,0)=0 AND COALESCE(collect_dismissed,0)=0 AND sec_uid<>''`).all();
     if (!authors.length) return { ok: true, authors: 0, found: 0, downloaded: 0 };
     const auto = config.get('autoDownload', false);
     catchUpStop = false;
@@ -1591,7 +1591,7 @@ app.whenReady().then(async () => {
     broadcast('collect:author', { id, ...authorStateMap[id] });
   }
   function collectAuthorsList() {
-    const rows = lib.db.prepare("SELECT id,name,alias,sec_uid,dir_rel,work_count,blocked,hidden,collect_removed,dy_nickname,dy_follower_count FROM author ORDER BY name COLLATE NOCASE").all();
+    const rows = lib.db.prepare("SELECT id,name,alias,sec_uid,dir_rel,work_count,blocked,hidden,collect_removed,collect_dismissed,dy_nickname,dy_follower_count FROM author WHERE COALESCE(collect_dismissed,0)=0 ORDER BY name COLLATE NOCASE").all();
     return rows.map((r) => {
       const group = /^(我的点赞|我的收藏)(?:\/|$)/.test(r.dir_rel || '');
       return {
@@ -1630,10 +1630,10 @@ app.whenReady().then(async () => {
   async function addAuthorBySec(secUid, opt = {}) {
     const sec = String(secUid || '').trim();
     if (!isSecUid(sec)) return { ok: false, secUid: sec, error: '不是有效的 SEC_UID' };
-    const ex = lib.db.prepare('SELECT id,name,alias,dir_rel,hidden,collect_removed,blocked,sec_uid FROM author WHERE sec_uid=? LIMIT 1').get(sec);
+    const ex = lib.db.prepare('SELECT id,name,alias,dir_rel,hidden,collect_removed,collect_dismissed,blocked,sec_uid FROM author WHERE sec_uid=? LIMIT 1').get(sec);
     if (ex) {
       let restored = false;
-      if (ex.hidden || ex.collect_removed) { lib.restoreAuthor(ex.id); restored = true; }
+      if (ex.hidden || ex.collect_removed || ex.collect_dismissed) { lib.restoreAuthor(ex.id); restored = true; }
       if (ex.blocked) lib.setAuthorBlocked(ex.id, false);
       if (opt.alias) lib.db.prepare('UPDATE author SET alias=? WHERE id=?').run(String(opt.alias).trim().slice(0, 40), ex.id);
       if (!ex.sec_uid) lib.db.prepare('UPDATE author SET sec_uid=? WHERE id=?').run(sec, ex.id);
@@ -1730,8 +1730,8 @@ app.whenReady().then(async () => {
   const csvCell = (v) => { const s = String(v === undefined || v === null ? '' : v); return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
   const stampName = () => { const d = new Date(); const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`; };
   function collectExportRows() {
-    return lib.db.prepare('SELECT id,name,alias,sec_uid,dir_rel,work_count,blocked,hidden,collect_removed FROM author ORDER BY name COLLATE NOCASE').all()
-      .filter((r) => !r.hidden && !r.collect_removed)
+    return lib.db.prepare('SELECT id,name,alias,sec_uid,dir_rel,work_count,blocked,hidden,collect_removed,collect_dismissed FROM author ORDER BY name COLLATE NOCASE').all()
+      .filter((r) => !r.hidden && !r.collect_removed && !r.collect_dismissed)
       .map((r) => ({
         name: r.alias || r.name, localName: r.name, alias: r.alias || '', secUid: r.sec_uid || '',
         dirRel: r.dir_rel || '', workCount: r.work_count || 0, blocked: !!r.blocked,
@@ -1834,10 +1834,10 @@ app.whenReady().then(async () => {
     const name = kind === 'fav' ? '我的收藏' : '我的点赞';
     const label = kind === 'fav' ? '收藏作品' : '喜欢作品';
     if (!lib.sourceRoot) return { ok: false, error: '尚未设置素材根目录' };
-    const ex = lib.db.prepare('SELECT id,name,hidden,collect_removed,blocked FROM author WHERE dir_rel=? OR name=? LIMIT 1').get(name, name);
+    const ex = lib.db.prepare('SELECT id,name,hidden,collect_removed,collect_dismissed,blocked FROM author WHERE dir_rel=? OR name=? LIMIT 1').get(name, name);
     if (ex) {
       let restored = false;
-      if (ex.hidden || ex.collect_removed) { lib.restoreAuthor(ex.id); restored = true; }
+      if (ex.hidden || ex.collect_removed || ex.collect_dismissed) { lib.restoreAuthor(ex.id); restored = true; }
       if (ex.blocked) lib.setAuthorBlocked(ex.id, false);
       if (restored) broadcast('library:reloaded', { at: Date.now(), reason: 'groupAdd' });
       return { ok: true, existing: true, restored, id: ex.id, name, dir: name, label };
@@ -1938,12 +1938,12 @@ app.whenReady().then(async () => {
     if (!list.length) return { ok: false, error: '先勾选项目' };
     let ok = 0; const errors = [];
     for (const id of list) {
-      const r = lib.setCollectRemoved(String(id), true);
+      const r = lib.dismissCollectProject(String(id));
       if (r.ok) { ok++; delete authorStateMap[id]; }
       else errors.push(r.error || '移除失败');
     }
     saveAuthorState();
-    if (ok) broadcast('library:reloaded', { at: Date.now(), reason: 'collectPurgeRemove' });
+    if (ok) broadcast('library:reloaded', { at: Date.now(), reason: 'collectDismiss' });
     return { ok: true, removed: ok, removedWorks: 0, filesDeleted: false, failed: errors.length, errors };
   });
   rpc('projects:findDuplicates', () => {
@@ -2633,8 +2633,8 @@ app.whenReady().then(async () => {
     const ids = Array.isArray(opt.authorIds) ? opt.authorIds.filter(Boolean).slice(0, 500) : [];
     if (!ids.length) return { ok: false, error: '没有选中作者' };
     const rows = ids
-      .map((id) => lib.db.prepare('SELECT id,name,sec_uid,dir_rel,blocked,hidden,collect_removed FROM author WHERE id=?').get(id))
-      .filter((r) => r && !r.blocked && !r.hidden && !r.collect_removed);
+      .map((id) => lib.db.prepare('SELECT id,name,sec_uid,dir_rel,blocked,hidden,collect_removed,collect_dismissed FROM author WHERE id=?').get(id))
+      .filter((r) => r && !r.blocked && !r.hidden && !r.collect_removed && !r.collect_dismissed);
     const noSec = rows.filter((r) => !r.sec_uid).map((r) => r.name);
     const targets = rows.filter((r) => r.sec_uid).map((r) => ({
       type: 'author', id: r.id, secUid: r.sec_uid, name: r.name, dirHint: r.dir_rel || '', raw: r.name,

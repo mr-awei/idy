@@ -245,7 +245,7 @@ class Library {
       ['dy_follower_count', 'INTEGER DEFAULT 0'], ['dy_following_count', 'INTEGER DEFAULT 0'],
       ['avatar_url', 'TEXT'], ['last_aweme_id', 'TEXT'], ['dy_synced_at', 'INTEGER'],
       ['subscribed', 'INTEGER DEFAULT 0'], ['dy_new_count', 'INTEGER DEFAULT 0'], ['pin_work_id', 'TEXT'],
-      ['pin_synced_at', 'INTEGER'], ['hidden', 'INTEGER DEFAULT 0'], ['collect_removed', 'INTEGER DEFAULT 0'], ['auto_download', 'INTEGER DEFAULT 0'],
+      ['pin_synced_at', 'INTEGER'], ['hidden', 'INTEGER DEFAULT 0'], ['collect_removed', 'INTEGER DEFAULT 0'], ['collect_dismissed', 'INTEGER DEFAULT 0'], ['auto_download', 'INTEGER DEFAULT 0'],
       ['blocked', 'INTEGER DEFAULT 0'], ['alias', 'TEXT']
     ]);
     this.ensureColumns('work', [
@@ -1425,7 +1425,7 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
   restoreAuthor(authorId) {
     const a = this.db.prepare('SELECT id,hidden FROM author WHERE id=?').get(authorId);
     if (!a) return { ok: false, error: '作者不存在' };
-    this.db.prepare('UPDATE author SET hidden=0, collect_removed=0 WHERE id=?').run(authorId);
+    this.db.prepare('UPDATE author SET hidden=0, collect_removed=0, collect_dismissed=0 WHERE id=?').run(authorId);
     let ids = [];
     if (a.hidden) {
       ids = this.db.prepare("SELECT id FROM work WHERE author_id=? AND status='trash'").all(authorId).map((r) => r.id);
@@ -1440,6 +1440,14 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
     if (!a) return { ok: false, error: '作者不存在' };
     this.db.prepare('UPDATE author SET collect_removed=? WHERE id=?').run(removed ? 1 : 0, authorId);
     return { ok: true, removed: !!removed };
+  }
+
+  // 彻底移出采集项目列表：采集列表不再显示，但媒体库作者、作品和关注页都保留
+  dismissCollectProject(authorId) {
+    const a = this.db.prepare('SELECT id FROM author WHERE id=?').get(authorId);
+    if (!a) return { ok: false, error: '作者不存在' };
+    this.db.prepare('UPDATE author SET collect_removed=1, collect_dismissed=1 WHERE id=?').run(authorId);
+    return { ok: true, dismissed: true };
   }
 
   // 迁移/重命名作者目录（素材根目录下），同步重算作者/作品/合集 ID 与全部路径，扫描后不会出现重复作者

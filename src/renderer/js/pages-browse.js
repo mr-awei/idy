@@ -1394,7 +1394,7 @@ async function renderExtra() {
 async function renderProjects() {
   const epoch = ROUTE_EPOCH;
   const page = $('#page');
-  page.innerHTML = pageShell('作者项目管理', '新增 / 修改 / 删除 / 暂时屏蔽 / 迁移目录 / 更新原始昵称 / 查重 / 移除采集项目', '', true) + `
+  page.innerHTML = pageShell('作者项目管理', '新增 / 修改 / 删除 / 彻底删除项目 / 暂时屏蔽 / 迁移目录 / 更新原始昵称 / 查重', '', true) + `
   <div class="pg">
     <div class="panel pj-card">
       <div class="pj-add-hd">
@@ -1420,7 +1420,7 @@ async function renderProjects() {
       <button class="btn sm ghost" data-pjop="migrate">批量迁移目录</button>
       <button class="btn sm ghost" data-pjop="toggle">切换工作状态</button>
       <button class="btn sm ghost" data-pjop="refresh">更新原始名称</button>
-      <button class="btn sm ghost" data-pjop="purge">批量移出采集列表</button>
+      <button class="btn sm ghost" data-pjop="purge">彻底删除项目</button>
       <button class="btn sm ghost" data-pjop="dup">查找名称/位置重复</button>
       <button class="btn sm ghost" data-pjop="clear">清除标记</button>
     </div>
@@ -1698,10 +1698,10 @@ async function renderProjects() {
       await refreshProjects();
     } else if (op === 'purge') {
       if (collectRunningGuard()) return;
-      if (!confirm(`将选中的 ${ids.length} 个项目移出采集列表？\n\n· 不删除磁盘文件、作品索引和作者资料\n· 已有作品仍可在首页、搜索、作者页、收藏和历史中正常查看\n· 作者仍保留在关注/本地作者库；勾选“显示已删除”可恢复采集`)) return;
+      if (!confirm(`彻底删除选中的 ${ids.length} 个采集项目？\n\n· 只从采集列表和项目管理列表移除，不再自动/批量采集\n· 不删除磁盘文件、作品索引和作者资料\n· 作品仍可在首页、搜索、作者页、收藏和历史正常查看，关注页也保留该作者\n· 列表中不再显示；如需恢复采集，请重新添加作者链接/SEC_UID`)) return;
       const r = await window.idy.projectsPurge(ids, false).catch((e) => ({ ok: false, error: e.message }));
-      if (!r || !r.ok) return toast('移出采集列表失败：' + ((r && r.error) || ''));
-      toast(`已移出采集列表 ${r.removed} 个项目，本地作品和关注页作者均保留${r.failed ? `，失败 ${r.failed}：${r.errors[0] || ''}` : ''}`);
+      if (!r || !r.ok) return toast('彻底删除项目失败：' + ((r && r.error) || ''));
+      toast(`已从采集列表彻底移除 ${r.removed} 个项目，作品和关注页均保留${r.failed ? `，失败 ${r.failed}：${r.errors[0] || ''}` : ''}`);
       pjDupIds = new Set();
       await refreshProjects();
     } else if (op === 'clear') {
