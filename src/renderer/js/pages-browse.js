@@ -219,11 +219,11 @@ async function renderCollect() {
         toast(a.blocked ? `已取消屏蔽：${dispName(a)}` : `已屏蔽（暂停采集）：${dispName(a)}`);
         await refreshAuthors();
       } });
-      items.push({ label: '删除作者（移入回收站，不删磁盘文件）', run: async () => {
-        if (!confirm(`删除作者「${dispName(a)}」？\n\n· 作者作品会移入回收站，磁盘文件不删\n· 可在「作者管理 → 显示已删除」里恢复`)) return;
+      items.push({ label: '从采集列表删除（保留本地作品）', run: async () => {
+        if (!confirm(`从采集列表删除「${dispName(a)}」？\n\n· 今后不再自动采集该作者的新作品\n· 已有作品不会删除或移入回收站，仍可正常浏览\n· 可在「作者项目管理 → 显示已删除」里恢复采集`)) return;
         const r = await window.idy.collectAuthorDelete(a.id).catch((err) => ({ ok: false, error: err.message }));
         if (!r || !r.ok) return toast('删除失败：' + ((r && r.error) || ''));
-        toast(`已移入回收站：${dispName(a)}（可在作者管理→显示已删除中恢复）`);
+        toast(`已移出采集列表：${dispName(a)}，本地作品不受影响`);
         await refreshAuthors();
       } });
     } else {
@@ -1596,7 +1596,7 @@ async function renderProjects() {
       if (a.hidden) {
         const r = await window.idy.collectAuthorRestore(a.id).catch((err) => ({ ok: false, error: err.message }));
         if (!r || !r.ok) return toast('恢复失败：' + ((r && r.error) || ''));
-        toast(`已清除删除标记：${a.name}`);
+        toast(`已恢复采集：${a.name}`);
       } else if (a.group) {
         toast('虚拟分组项目无需切换状态');
       } else {
@@ -1663,10 +1663,10 @@ async function renderProjects() {
     if (!ids.length) return toast('先勾选项目');
     if (op === 'del') {
       if (collectRunningGuard()) return;
-      if (!confirm(`删除选中的 ${ids.length} 个项目？\n\n· 标记为“已删除”，作品进回收站，磁盘文件保留\n· 扫描不再收录，勾选“显示已删除”后可双击工作状态恢复`)) return;
+      if (!confirm(`删除选中的 ${ids.length} 个采集项目？\n\n· 只是移出采集列表，今后不再自动采集\n· 已有作品不会进回收站，仍可在首页、搜索和作者页正常查看\n· 勾选“显示已删除”后可双击工作状态恢复采集`)) return;
       let ok = 0;
       for (const id of ids) { const r = await window.idy.collectAuthorDelete(id).catch(() => null); if (r && r.ok) ok++; }
-      toast(`已删除 ${ok} 个项目`);
+      toast(`已移出采集列表 ${ok} 个项目，本地作品保留`);
       await refreshProjects();
     } else if (op === 'migrate') {
       const good = items.filter((a) => !a.hidden && !a.group);
@@ -1707,7 +1707,7 @@ async function renderProjects() {
       if (!hiddenIds.length) return toast('选中的项目没有“已删除”标记');
       let ok = 0;
       for (const id of hiddenIds) { const r = await window.idy.collectAuthorRestore(id).catch(() => null); if (r && r.ok) ok++; }
-      toast(`已清除 ${ok} 个项目的删除标记并恢复作品`);
+      toast(`已恢复 ${ok} 个采集项目`);
       await refreshProjects();
     }
   }));

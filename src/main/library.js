@@ -245,7 +245,7 @@ class Library {
       ['dy_follower_count', 'INTEGER DEFAULT 0'], ['dy_following_count', 'INTEGER DEFAULT 0'],
       ['avatar_url', 'TEXT'], ['last_aweme_id', 'TEXT'], ['dy_synced_at', 'INTEGER'],
       ['subscribed', 'INTEGER DEFAULT 0'], ['dy_new_count', 'INTEGER DEFAULT 0'], ['pin_work_id', 'TEXT'],
-      ['pin_synced_at', 'INTEGER'], ['hidden', 'INTEGER DEFAULT 0'], ['auto_download', 'INTEGER DEFAULT 0'],
+      ['pin_synced_at', 'INTEGER'], ['hidden', 'INTEGER DEFAULT 0'], ['collect_removed', 'INTEGER DEFAULT 0'], ['auto_download', 'INTEGER DEFAULT 0'],
       ['blocked', 'INTEGER DEFAULT 0'], ['alias', 'TEXT']
     ]);
     this.ensureColumns('work', [
@@ -1421,14 +1421,25 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
     return { ok: true, blocked: !!blocked };
   }
 
-  // 恢复被移除（hidden=1）的作者，并把它进回收站的作品还原
+  // 恢复采集项目 / 被移除作者。旧版「删除作者」会连带作品进回收站，仅在 hidden=1 时还原。
   restoreAuthor(authorId) {
+    const a = this.db.prepare('SELECT id,hidden FROM author WHERE id=?').get(authorId);
+    if (!a) return { ok: false, error: '作者不存在' };
+    this.db.prepare('UPDATE author SET hidden=0, collect_removed=0 WHERE id=?').run(authorId);
+    let ids = [];
+    if (a.hidden) {
+      ids = this.db.prepare("SELECT id FROM work WHERE author_id=? AND status='trash'").all(authorId).map((r) => r.id);
+      if (ids.length) this.restoreWorks(ids);
+    }
+    return { ok: true, hidden: false, removed: false, n: ids.length };
+  }
+
+  // 采集列表删除：只退出采集项目，不隐藏媒体库作者，也不动任何本地作品
+  setCollectRemoved(authorId, removed) {
     const a = this.db.prepare('SELECT id FROM author WHERE id=?').get(authorId);
     if (!a) return { ok: false, error: '作者不存在' };
-    this.db.prepare('UPDATE author SET hidden=0 WHERE id=?').run(authorId);
-    const ids = this.db.prepare("SELECT id FROM work WHERE author_id=? AND status='trash'").all(authorId).map((r) => r.id);
-    if (ids.length) this.restoreWorks(ids);
-    return { ok: true, hidden: false, n: ids.length };
+    this.db.prepare('UPDATE author SET collect_removed=? WHERE id=?').run(removed ? 1 : 0, authorId);
+    return { ok: true, removed: !!removed };
   }
 
   // 迁移/重命名作者目录（素材根目录下），同步重算作者/作品/合集 ID 与全部路径，扫描后不会出现重复作者
