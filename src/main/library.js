@@ -803,6 +803,61 @@ class Library {
     return result;
   }
 
+  authorAvatarPath(dirRel, ext = 'jpg') {
+    return path.join(this.sourceRoot, String(dirRel || ''), `作者头像.${ext}`);
+  }
+
+  // 旧采集工具会在作者目录放「作者头像.jpg/png」。只补缺失文件，不覆盖用户已有头像。
+  saveAvatarToAuthorDir(authorId, sourceFile = '') {
+    const a = this.db.prepare('SELECT id,name,dir_rel,avatar_path FROM author WHERE id=?').get(authorId);
+    if (!a) return { skipped: 'author-missing' };
+    if (/^(我的点赞|我的收藏)(?:\/|$)/.test(a.dir_rel || '')) return { skipped: 'virtual-group' };
+    const dir = path.join(this.sourceRoot, a.dir_rel || a.name);
+    if (!isInside(this.sourceRoot, dir)) return { skipped: 'bad-dir' };
+    const existing = ['作者头像.jpg', '作者头像.png']
+      .map((n) => path.join(dir, n))
+      .find((f) => fs.existsSync(f) && fs.statSync(f).size > 0);
+    if (existing) return { skipped: 'exists', file: existing };
+
+    const cacheFile = path.join(this.avatarDir, a.id + '.jpg');
+    const src = [sourceFile, a.avatar_path, cacheFile].find((f) => f && fs.existsSync(f) && fs.statSync(f).size > 0);
+    if (!src) return { skipped: 'source-missing' };
+    fs.mkdirSync(dir, { recursive: true });
+    const target = this.authorAvatarPath(a.dir_rel || a.name, 'jpg');
+    fs.copyFileSync(src, target);
+    if (!fs.existsSync(target) || fs.statSync(target).size <= 0) throw new Error('作者头像.jpg 写入为空');
+    return { written: true, file: target };
+  }
+
+  backfillAuthorAvatarFiles(opt = {}) {
+    const rows = this.db.prepare(`SELECT id,name,dir_rel,avatar_path FROM author
+      WHERE dir_rel NOT LIKE '我的点赞%' AND dir_rel NOT LIKE '我的收藏%'
+      ORDER BY name COLLATE NOCASE`).all();
+    const result = { total: rows.length, written: 0, skipped: 0, missing: 0, errors: [] };
+    for (const a of rows) {
+      try {
+        if (opt.dryRun) {
+          const dir = path.join(this.sourceRoot, a.dir_rel || a.name);
+          const has = ['作者头像.jpg', '作者头像.png'].some((n) => {
+            const f = path.join(dir, n);
+            return fs.existsSync(f) && fs.statSync(f).size > 0;
+          });
+          if (has) result.skipped++;
+          else if ((a.avatar_path && fs.existsSync(a.avatar_path)) || fs.existsSync(path.join(this.avatarDir, a.id + '.jpg'))) result.written++;
+          else result.missing++;
+          continue;
+        }
+        const r = this.saveAvatarToAuthorDir(a.id);
+        if (r.written) result.written++;
+        else if (r.skipped === 'source-missing') result.missing++;
+        else result.skipped++;
+      } catch (e) {
+        result.errors.push({ name: a.name, error: e.message });
+      }
+    }
+    return result;
+  }
+
   // 把「目录指纹没变」的作者整体标记为保留：只记 ID，不读整行，
   // 扫描结束时这些行原样留在库里（原来会把它们再写一遍，增量扫描等于全量）
   carryAuthor(keep, dirRel) {
@@ -1786,7 +1841,10 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
   async ensureAvatar(authorId) {
     const row = this.db.prepare('SELECT id,avatar_path,avatar_url,sec_uid FROM author WHERE id=?').get(authorId);
     if (!row) return null;
-    if (row.avatar_path && fs.existsSync(row.avatar_path)) return row.avatar_path;
+    if (row.avatar_path && fs.existsSync(row.avatar_path)) {
+      try { this.saveAvatarToAuthorDir(authorId, row.avatar_path); } catch (e) { logError('saveAvatarToAuthorDir:cache', e); }
+      return row.avatar_path;
+    }
     let url = row.avatar_url;
     if (!url && row.sec_uid) {
       const p = await require('./douyin').default.profile(row.sec_uid).catch(() => null);
@@ -1803,6 +1861,7 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
     const out = path.join(this.avatarDir, authorId + '.jpg');
     if (fs.existsSync(out) || await this.download(url, out)) {
       this.db.prepare('UPDATE author SET avatar_path=? WHERE id=?').run(out, authorId);
+      try { this.saveAvatarToAuthorDir(authorId, out); } catch (e) { logError('saveAvatarToAuthorDir:download', e); }
       return out;
     }
     return null;

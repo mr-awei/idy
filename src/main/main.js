@@ -1552,7 +1552,7 @@ app.whenReady().then(async () => {
     const o = { ...COLLECT_DEF };
     for (const k of Object.keys(COLLECT_DEF)) if (saved[k] !== undefined && saved[k] !== null) o[k] = saved[k];
     o.maxNew = Math.max(0, Math.min(100000, Math.round(Number(o.maxNew) || 0)));
-    o.maxPages = Math.max(0, Math.min(300, Math.round(Number(o.maxPages) || 0)));
+    o.maxPages = Math.max(0, Math.min(100000, Math.round(Number(o.maxPages) || 0)));
     o.minLikes = Math.max(0, Math.round(Number(o.minLikes) || 0));
     o.retries = Math.max(1, Math.min(8, Math.round(Number(o.retries) || 3)));
   o.concurrency = Math.max(1, Math.min(8, Math.round(Number(o.concurrency) || 3)));
@@ -2516,8 +2516,8 @@ app.whenReady().then(async () => {
           return '';
         };
         let cursor = 0, seen = 0, fresh = 0, page = 0, stopAuthor = false, oldStreak = 0, authorFailed = 0, lastErrMsg = '', secFixed = '';
-        let authorStreakFail = 0;
-        while (!stopAuthor && !stopped() && page < 300 && (!st.maxPages || page < st.maxPages)) {
+        let lastPage = null, listIncomplete = false, incompleteReason = '';
+        while (!stopAuthor && !stopped() && (!st.maxPages || page < st.maxPages)) {
           page++;
           let p = await fetchPosts(t.secUid, cursor);
           if (!p && page === 1 && t.id) {
@@ -2529,12 +2529,13 @@ app.whenReady().then(async () => {
             }
           }
           if (!p) {
-            authorStreakFail++;
+            listIncomplete = true;
+            incompleteReason = secFixed ? 'SEC_UID 修正后作品列表仍拉取失败' : '作品列表拉取失败，可能触发风控或需要登录';
+            lastErrMsg = lastErrMsg || incompleteReason;
             slowDown();
-            if (authorStreakFail >= 3) break;
             break;
           }
-          authorStreakFail = 0;
+          lastPage = p;
           if (t.id) authorStateSet(t.id, { status: 'running', page, fresh, skipped: Math.max(0, seen - fresh), failed: authorFailed, dir: authorDirName, reason: '' });
           let pageFresh = 0, pageFailed = 0;
           for (const it of p.items) {
@@ -2573,11 +2574,20 @@ app.whenReady().then(async () => {
             await sleep(jitter(pace.itemMin, pace.itemSpan));
           }
           if (!p.items.length || pageFailed > pageFresh) slowDown(); else speedUp();
-          // 整页都是已存在 / 被过滤，且没开「强制获取全部」：更早的作品基本也采过了，提前收手省请求
-          if (!pageFresh && !st.forceAll && skipExisting && !stopAuthor) stopAuthor = true;
+          // 全量扫描：即使整页都已存在也继续翻页，避免中间夹着历史失败/漏采作品时提前结束。
+          // 去重由数据库作品 ID、磁盘文件名 ID 和本次运行 ID 集合共同保证。
           if (!p.hasMore || p.cursor === cursor) break;   // cursor 不前进就别再翻，防止原地打转
           cursor = p.cursor;
           if (!stopAuthor) await sleep(jitter(pace.pageMin, pace.pageSpan));
+        }
+        if (!stopped() && !stopAuthor && lastPage) {
+          if (st.maxPages && page >= st.maxPages && lastPage.hasMore) {
+            listIncomplete = true;
+            incompleteReason = `达到设置的最大页数 ${st.maxPages}，作者作品可能未扫完`;
+          } else if (lastPage.hasMore && lastPage.cursor === cursor) {
+            listIncomplete = true;
+            incompleteReason = '分页游标未继续前进，作品列表可能未扫完';
+          }
         }
         const interrupted = stopped() && !stopAuthor;
         if (!seen) {
@@ -2588,12 +2598,18 @@ app.whenReady().then(async () => {
           recordAuthor(authorName, interrupted ? 'stopped' : 'fail', reason);
         } else {
           const okNew = fresh - authorFailed;
+          const finalFail = authorFailed > 0 || listIncomplete;
+          const finalReason = interrupted
+            ? '已停止，下次继续'
+            : (authorFailed > 0 ? lastErrMsg : (listIncomplete ? incompleteReason : ''));
           if (t.id) authorStateSet(t.id, {
-            status: interrupted ? 'wait' : (okNew > 0 || fresh === 0 ? 'done' : 'fail'),
-            fresh: okNew, skipped: seen - fresh, failed: authorFailed, reason: interrupted ? '已停止，下次继续' : lastErrMsg, dir: authorDirName,
+            status: interrupted ? 'wait' : (finalFail ? 'fail' : 'done'),
+            fresh: okNew, skipped: seen - fresh, failed: authorFailed, reason: finalReason, dir: authorDirName,
           });
+          if (listIncomplete) push({ target: t.raw || authorName, ok: false, author: authorName, reason: incompleteReason });
           push({ target: t.raw || authorName, ok: true, author: authorName, summary: `本次新采 ${fresh} 条 · 跳过 ${seen - fresh} 条` });
           if (interrupted) recordAuthor(authorName, 'stopped', '手动停止，采集中断');
+          else if (listIncomplete) recordAuthor(authorName, 'fail', incompleteReason);
           else if (authorFailed > 0) recordAuthor(authorName, 'fail', `${authorFailed} 条作品下载失败：${lastErrMsg || '未知原因'}`);
           else recordAuthor(authorName, 'ok', '');
         }
@@ -2719,7 +2735,8 @@ app.whenReady().then(async () => {
       type: 'author', id: r.id, secUid: r.sec_uid, name: r.name, dirHint: r.dir_rel || '', raw: r.name,
     }));
     if (!targets.length) return { ok: false, error: '选中的作者都缺 SEC_UID，先在作者页同步一次抖音资料' };
-    const r = await runCollect(targets, opt);
+    // 作者批量采集始终翻完分页；已存在作品在下载前按 ID/磁盘文件跳过。
+    const r = await runCollect(targets, { ...opt, forceAll: true });
     return { ...r, missingSecUid: noSec };
   });
 
@@ -2987,7 +3004,10 @@ app.whenReady().then(async () => {
   } else {
     setTimeout(() => {
       lib.backfillAuthors()
-        .then(() => { try { lib.backfillAuthorInfoFiles(); } catch (e) { logError('backfillAuthorInfoFiles', e); } })
+        .then(() => {
+          try { lib.backfillAuthorInfoFiles(); } catch (e) { logError('backfillAuthorInfoFiles', e); }
+          try { lib.backfillAuthorAvatarFiles(); } catch (e) { logError('backfillAuthorAvatarFiles', e); }
+        })
         .catch((e) => logError('backfillAuthors', e));
     }, 800);
   }

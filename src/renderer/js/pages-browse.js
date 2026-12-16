@@ -32,7 +32,8 @@ async function renderCollect() {
         </div>
         <div class="panel cl-panel">
           <div class="cl-tools">
-            <label><input id="dlAllChk" type="checkbox"> 全选失败</label>
+            <button class="btn sm ghost" id="dlSelectFail" type="button">一键选中失败</button>
+            <button class="btn sm ghost" id="dlClearSel" type="button">清空选择</button>
             <span class="muted" id="dlPickSum">选中 0</span>
             <span style="flex:1"></span>
             <span class="muted" id="dlCount">共 0 条</span>
@@ -270,12 +271,13 @@ async function renderCollect() {
     if (count) count.textContent = `共 ${recentRows.length} 条 · 失败 ${failRows.length}`;
     const sum = $('#dlPickSum');
     if (sum) sum.textContent = `选中失败 ${dlPicked.size}`;
-    const all = $('#dlAllChk');
-    if (all) {
-      all.checked = failRows.length > 0 && failRows.every((r) => dlPicked.has(r.rid));
-      all.indeterminate = dlPicked.size > 0 && !all.checked;
-      all.disabled = !failRows.length || dlRunning;
+    const selectBtn = $('#dlSelectFail');
+    if (selectBtn) {
+      selectBtn.disabled = dlRunning || !failRows.length;
+      selectBtn.textContent = dlPicked.size === failRows.length && failRows.length ? '已全选失败' : '一键选中失败';
     }
+    const clearBtn = $('#dlClearSel');
+    if (clearBtn) clearBtn.disabled = dlRunning || !dlPicked.size;
     const selBtn = $('#dlRetrySel');
     if (selBtn) { selBtn.disabled = dlRunning || !dlPicked.size; selBtn.textContent = dlRunning ? '重试中…' : `重试选中${dlPicked.size ? `（${dlPicked.size}）` : ''}`; }
     const allBtn = $('#dlRetryFail');
@@ -343,9 +345,13 @@ async function renderCollect() {
   };
   $('#dlRetryFail').onclick = () => retryDownloads(null);
   $('#dlRetrySel').onclick = () => retryDownloads([...dlPicked]);
-  $('#dlAllChk').onchange = (e) => {
+  $('#dlSelectFail').onclick = () => {
     dlPicked.clear();
-    if (e.target.checked) for (const r of recentRows.filter(dlFailed)) if (r.rid) dlPicked.add(r.rid);
+    for (const r of recentRows.filter(dlFailed)) if (r.rid) dlPicked.add(r.rid);
+    paintRecent();
+  };
+  $('#dlClearSel').onclick = () => {
+    dlPicked.clear();
     paintRecent();
   };
   $('#clRows').addEventListener('click', (e) => {
