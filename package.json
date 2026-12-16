@@ -19,7 +19,7 @@
     "appId": "com.idy.localplayer",
     "productName": "IDY",
     "directories": { "output": "release" },
-    "files": ["src/**/*", "package.json", "!data/**/*", "!release/**/*"],
+    "files": ["src/**/*", "package.json", "build/icon.png", "build/icon.ico", "!data/**/*", "!release/**/*"],
     "extraResources": [{ "from": "vendor/mpv", "to": "mpv", "filter": ["mpv.exe", "fonts.conf"] }],
     "win": { "icon": "build/icon.ico", "target": [{ "target": "nsis", "arch": ["x64"] }] },
     "nsis": {
