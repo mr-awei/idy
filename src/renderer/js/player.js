@@ -223,6 +223,12 @@ $('#queueBtn').onclick = () => {
   qp.classList.toggle('hidden');
   if (!qp.classList.contains('hidden')) renderQueue();
 };
+document.addEventListener('pointerdown', (e) => {
+  const qp = $('#queuePanel');
+  if (!qp || qp.classList.contains('hidden')) return;
+  if (e.target && e.target.closest && (e.target.closest('#queuePanel') || e.target.closest('#queueBtn'))) return;
+  qp.classList.add('hidden');
+}, true);
 $('#colBtn').onclick = () => { closeMore(); playerWork && openCollectionPicker(playerWork.id); };
 $('#commentBtn').onclick = () => { closeMore(); if (playerWork && !playerWork.remote) showComments(playerWork.id); };
 $('#dyJumpBtn').onclick = () => {
@@ -245,7 +251,7 @@ $('#moreBtn').onclick = (e) => {
   $('#moreBtn').classList.toggle('more-on', !p.classList.contains('hidden'));
 };
 document.addEventListener('pointerdown', (e) => {
-  if (!e.target.closest('#pMore') && !e.target.closest('#moreBtn')) closeMore();
+  if (e.target && e.target.closest && !e.target.closest('#pMore') && !e.target.closest('#moreBtn')) closeMore();
 });
 $$('#pMore .rail-act').forEach((b) => b.addEventListener('click', () => setTimeout(closeMore, 10)));
 $('#shotBtn').onclick = async () => {

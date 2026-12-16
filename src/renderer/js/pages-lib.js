@@ -268,7 +268,10 @@ async function renderSettings() {
   const showScan = async () => {
     const st = await window.idy.scanStatus().catch(() => null);
     const v = $('#scanProgVal');
-    if (!v) return;
+    if (!v) {
+      if (window.__idyScanPoll) { clearInterval(window.__idyScanPoll); window.__idyScanPoll = null; }
+      return;
+    }
     if (st && st.scanning && st.progress) {
       v.textContent = `扫描中 ${st.progress.percent || 0}% · ${st.progress.current || ''} · ${st.progress.works || 0} 条`;
       $('#scanCancelBtn').classList.remove('hidden');
@@ -278,6 +281,11 @@ async function renderSettings() {
     }
   };
   showScan();
+  if (window.__idyScanPoll) clearInterval(window.__idyScanPoll);
+  window.__idyScanPoll = setInterval(() => {
+    if (!document.getElementById('scanProgVal')) { clearInterval(window.__idyScanPoll); window.__idyScanPoll = null; return; }
+    showScan();
+  }, 800);
   $('#scanCancelBtn').onclick = async () => { await window.idy.scanCancel(); toast('已请求取消，处理完当前作者即停'); };
   const showCache = async () => {
     const c = await window.idy.cacheStats().catch(() => null);
@@ -318,8 +326,11 @@ async function renderSettings() {
     if (dy.loggedIn) { await window.idy.dyLogout(); toast('已退出抖音账号'); return renderRoute(); }
     const btn = $('#setLogin');
     btn.disabled = true; btn.textContent = '等待扫码…';
-    const r = await window.idy.dyLogin();
-    toast(r.loggedIn ? `登录成功：${(r.user && r.user.nickname) || ''}` : (r.cancelled ? '已取消登录' : '未完成登录'));
+    try {
+      const r = await window.idy.dyLogin().catch((e) => ({ loggedIn: false, error: e.message }));
+      if (r.error) toast('登录失败：' + r.error);
+      else toast(r.loggedIn ? `登录成功：${(r.user && r.user.nickname) || ''}` : (r.cancelled ? '已取消登录' : '未完成登录'));
+    } finally { btn.disabled = false; btn.textContent = '登录'; }
     renderRoute();
   };
   let scale = Number(localStorage.getItem('idy-scale') || 1);
@@ -338,15 +349,19 @@ async function renderSettings() {
     const btn = $('#probeBtn');
     btn.disabled = true; btn.textContent = '检测中…';
     $('#probeVal').textContent = '正在逐项请求抖音接口';
-    const rows = await window.idy.dyProbe();
-    const okN = rows.filter((r) => r.ok).length;
-    $('#probeVal').textContent = `${okN} / ${rows.length} 可用`;
-    $('#probeList').innerHTML = rows.map((r) => `<div class="hc-row">
+    try {
+      const rows = await window.idy.dyProbe().catch((e) => { toast('检测失败：' + e.message); return null; });
+      if (!rows) { $('#probeVal').textContent = '检测失败，请稍后重试'; return; }
+      const okN = rows.filter((r) => r.ok).length;
+      $('#probeVal').textContent = `${okN} / ${rows.length} 可用`;
+      $('#probeList').innerHTML = rows.map((r) => `<div class="hc-row">
       <span class="probe-dot ${r.ok ? 'ok' : r.needsLogin ? 'lock' : 'bad'}"></span>
       <span class="k" style="flex:0 0 210px">${esc(r.label)}</span>
       <span class="${r.ok ? '' : 'muted'}" style="flex:1">${esc(r.note || (r.ok ? '可用' : r.needsLogin ? '需登录' : '失败'))}</span>
       <span class="pill ${r.ok ? 'ok' : r.needsLogin ? 'warn' : 'bad'}">${r.ok ? '已通' : r.needsLogin ? '待登录' : '异常'}</span></div>`).join('');
-    btn.disabled = false; btn.textContent = '重新检测';
+    } finally {
+      if (btn.isConnected) { btn.disabled = false; btn.textContent = '重新检测'; }
+    }
   };
   // 同步进度：只在设置页存在时更新，避免跳走后报错
   window.idy.onDyProgress((p) => {
@@ -649,21 +664,38 @@ async function renderSource() {
     <div class="panel-row"><span class="k">统计</span><span class="v">${s.authors} 作者 / ${fmtCount(s.works)} 视频 / ${fmtCount(s.albums)} 图集 / ${s.mixes} 合集 / ${fmtBytes(s.bytes)}</span></div>
     <div class="panel-row"><span class="k">进度</span><span class="v" id="srcProg">空闲</span><button class="btn sm ghost hidden" id="srcCancel">取消扫描</button></div>
     <div class="panel-row"><span class="k">操作</span><button class="btn sm" id="scanNow">立即扫描</button><button class="btn sm ghost" id="scanInc">增量更新</button></div></div></div>`;
-  $('#scanNow').onclick = async () => { await window.idy.scan('full'); toast('已开始全量扫描'); };
-  $('#scanInc').onclick = async () => { await window.idy.scan('incremental'); toast('已开始增量更新（按目录指纹跳过未变化的作者）'); };
-  $('#srcCancel').onclick = async () => { await window.idy.scanCancel(); toast('已请求取消'); };
+  let srcBusy = false, srcTimer = null;
   const refresh = async () => {
     const st = await window.idy.scanStatus().catch(() => null);
     if (!$('#srcProg')) return;
-    if (st && st.scanning && st.progress) {
+    const online = !!(st && st.scanning);
+    if (online && st.progress) {
       $('#srcProg').textContent = `${st.progress.percent || 0}% · ${st.progress.current || ''} · 已收录 ${st.progress.works || 0} 条`;
       $('#srcCancel').classList.remove('hidden');
-      setTimeout(refresh, 800);
     } else {
-      $('#srcProg').textContent = '空闲';
-      $('#srcCancel').classList.add('hidden');
+      $('#srcProg').textContent = online ? '扫描准备中…' : '空闲';
+      $('#srcCancel').classList.toggle('hidden', !online);
+    }
+    const lock = srcBusy || online;
+    $('#scanNow').disabled = lock;
+    $('#scanInc').disabled = lock;
+    if (lock) {
+      if (!srcTimer) srcTimer = setTimeout(() => { srcTimer = null; refresh(); }, 800);
     }
   };
+  const runScan = async (mode, msg) => {
+    if (srcBusy) return;
+    srcBusy = true;
+    $('#scanNow').disabled = true; $('#scanInc').disabled = true;
+    toast(msg);
+    refresh();
+    try { await window.idy.scan(mode); }
+    catch (e) { toast('启动扫描失败：' + e.message); }
+    finally { srcBusy = false; refresh(); }
+  };
+  $('#scanNow').onclick = () => runScan('full', '已开始全量扫描');
+  $('#scanInc').onclick = () => runScan('incremental', '已开始增量更新（按目录指纹跳过未变化的作者）');
+  $('#srcCancel').onclick = async () => { await window.idy.scanCancel().catch(() => null); toast('已请求取消'); };
   refresh();
 }
 

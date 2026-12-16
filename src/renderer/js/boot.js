@@ -102,6 +102,8 @@ window.idy.onDyProgress((p) => {
     if (sb) { sb.disabled = false; sb.textContent = '采集/更新'; }
     const st = $('#dyStop');
     if (st) st.classList.add('hidden');
+    const lc = $('.login-card .lc-d');
+    if (lc) lc.textContent = '点赞/收藏/关注已可直接打开，数据实时取自抖音';
   }
 });
 
@@ -134,6 +136,8 @@ window.addEventListener('dragleave', (e) => {
   if (e.clientX <= 0 || e.clientY <= 0) { dragOver = false; document.body.classList.remove('dropping'); }
 });
 window.addEventListener('drop', async (e) => {
+  const types = (e.dataTransfer && [...e.dataTransfer.types]) || [];
+  if (!types.includes('Files')) return;   // 拖选中的文字进输入框：交回浏览器默认行为
   e.preventDefault();
   dragOver = false;
   document.body.classList.remove('dropping');

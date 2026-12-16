@@ -220,6 +220,7 @@ async function renderCollect() {
         await refreshAuthors();
       } });
       items.push({ label: '删除作者（移入回收站，不删磁盘文件）', run: async () => {
+        if (!confirm(`删除作者「${dispName(a)}」？\n\n· 作者作品会移入回收站，磁盘文件不删\n· 可在「作者管理 → 显示已删除」里恢复`)) return;
         const r = await window.idy.collectAuthorDelete(a.id).catch((err) => ({ ok: false, error: err.message }));
         if (!r || !r.ok) return toast('删除失败：' + ((r && r.error) || ''));
         toast(`已移入回收站：${dispName(a)}（可在作者管理→显示已删除中恢复）`);
@@ -501,11 +502,13 @@ async function renderAuthors() {
     if (!bar || !$('#pickCollect')) return;
     bar.classList.toggle('hidden', !authorPickOn);
     const modeBtn = $('#authorPickMode');
-    if (modeBtn) modeBtn.textContent = authorPickOn ? '退出多选' : '多选采集';
+    if (modeBtn) { modeBtn.textContent = authorPickOn ? '退出多选' : '多选采集'; modeBtn.disabled = authorCollecting; }
     $('#pickCount').textContent = String(authorPick.size);
     $('#pickCollect').disabled = authorCollecting || !authorPick.size;
     $('#pickAll').disabled = authorCollecting;
     $('#pickNone').disabled = authorCollecting;
+    if ($('#pickExit')) $('#pickExit').disabled = authorCollecting;
+    if ($('#pickLimit')) $('#pickLimit').disabled = authorCollecting;
     $$('#authorList .author-row-card').forEach((card) => {
       const id = card.dataset.author;
       const on = authorPick.has(id);
@@ -522,6 +525,7 @@ async function renderAuthors() {
     });
   };
   const setPickMode = (on) => {
+    if (authorCollecting && !on) return toast('正在采集，先点「停止」结束再退出多选');
     authorPickOn = on;
     paintPick();
     mountList();
@@ -636,9 +640,9 @@ async function renderAuthors() {
     const h = e.target.closest('[data-ahide]');
     if (h) {
       e.preventDefault(); e.stopPropagation();
-      if (!confirm('从库里移除这位作者？作品会进回收站，磁盘文件不动，重新扫描也不会再收录。')) return;
+      if (!confirm('从作者库移除这位作者？\n\n· 该作者作品会移入回收站，磁盘文件不动\n· 重新扫描也不再收录\n· 之后可在「作者管理 → 显示已删除」里恢复')) return;
       await window.idy.authorHide(h.dataset.ahide, true);
-      toast('已移除，可在回收站恢复');
+      toast('已移除，可在「作者管理 → 显示已删除」里恢复');
       renderAuthors();
     }
   };
@@ -718,9 +722,14 @@ async function renderAuthor(id) {
     $('#dySyncOne').onclick = async () => {
       const btn = $('#dySyncOne');
       btn.textContent = '同步中…'; btn.disabled = true;
-      await window.idy.dySyncAuthor(a.id);
-      toast('抖音数据已同步（含置顶）');
-      renderAuthor(id);
+      try {
+        const r = await window.idy.dySyncAuthor(a.id).catch((e) => ({ error: e.message }));
+        if (r && r.error) return toast('同步失败：' + r.error);
+        toast('抖音数据已同步（含置顶）');
+        renderAuthor(id);
+      } finally {
+        if (btn.isConnected) { btn.disabled = false; btn.textContent = '刷新抖音数据'; }
+      }
     };
   }
 
@@ -867,12 +876,22 @@ async function renderMe() {
     const btn = $('#meLogin');
     btn.disabled = true; btn.textContent = '等待扫码…';
     toast('请在弹出的窗口扫码登录抖音');
-    const r = await window.idy.dyLogin();
-    toast(r.loggedIn ? `登录成功：${(r.user && r.user.nickname) || ''}` : (r.cancelled ? '已取消登录' : '未完成登录'));
-    renderRoute();
+    try {
+      const r = await window.idy.dyLogin().catch((e) => ({ loggedIn: false, error: e.message }));
+      if (r.error) toast('登录失败：' + r.error);
+      else toast(r.loggedIn ? `登录成功：${(r.user && r.user.nickname) || ''}` : (r.cancelled ? '已取消登录' : '未完成登录'));
+    } finally {
+      if (btn.isConnected) { btn.disabled = false; btn.textContent = '登录'; }
+    }
+    if ($('#page')) renderRoute();
   };
   const lo = $('#meLogout');
-  if (lo) lo.onclick = async () => { await window.idy.dyLogout(); toast('已退出抖音账号，本地数据不受影响'); renderRoute(); };
+  if (lo) lo.onclick = async () => {
+    if (!confirm('退出抖音账号？本地素材、收藏和观看记录不受影响。')) return;
+    await window.idy.dyLogout();
+    toast('已退出抖音账号，本地数据不受影响');
+    renderRoute();
+  };
   $$('[data-dylist]').forEach((c) => {
     c.style.cursor = 'pointer';
     c.onclick = () => { location.hash = '#/dy/' + c.dataset.dylist; };
@@ -956,7 +975,16 @@ async function renderDyList(kind) {
       return;
     }
     $('#dyListBody').innerHTML = `<div class="empty"><div class="big">🔒</div>需要先登录抖音<div style="margin-top:12px"><button class="btn" id="dyListLogin">登录</button></div></div>`;
-    $('#dyListLogin').onclick = async () => { const r = await window.idy.dyLogin(); if (r.loggedIn) renderRoute(); };
+    $('#dyListLogin').onclick = async () => {
+      const btn = $('#dyListLogin');
+      btn.disabled = true; btn.textContent = '等待扫码…';
+      try {
+        const r = await window.idy.dyLogin().catch((e) => ({ loggedIn: false, error: e.message }));
+        if (r.error) toast('登录失败：' + r.error);
+        else if (r.loggedIn) { toast('登录成功'); renderRoute(); return; }
+        else toast(r.cancelled ? '已取消登录' : '未完成登录');
+      } finally { if (btn.isConnected) { btn.disabled = false; btn.textContent = '登录'; } }
+    };
     $('#dyListCount').textContent = '未登录';
     return;
   }
@@ -1055,9 +1083,10 @@ async function renderDyList(kind) {
       const it = all.find((x) => String(x.awemeId) === dl.dataset.dydl);
       if (!it) return;
       dl.disabled = true; dl.textContent = '下载中';
-      const r = await window.idy.dyDownload([it], dlGroup);
-      toast(r && r.okCount ? '已下载到素材根' : '下载失败：' + ((r && (r.failures && r.failures[0] && r.failures[0].reason || r.error)) || ''));
-      dl.disabled = false; dl.textContent = '下载';
+      try {
+        const r = await window.idy.dyDownload([it], dlGroup).catch((e) => ({ ok: false, error: e.message }));
+        toast(r && r.okCount ? '已下载到素材根' : '下载失败：' + ((r && (r.failures && r.failures[0] && r.failures[0].reason || r.error)) || ''));
+      } finally { dl.disabled = false; dl.textContent = '下载'; }
       return;
     }
     const card = e.target.closest('[data-dyopen]');
@@ -1071,9 +1100,10 @@ async function renderDyList(kind) {
     if (!all.length) return;
     const b = $('#dyDlAll');
     b.disabled = true; b.textContent = '下载中…（可到任务中心看进度）';
-    const r = await window.idy.dyDownload(all, dlGroup);
-    b.disabled = false; b.textContent = `下载已加载的 ${all.length} 条`;
-    toast(r.ok ? `成功 ${r.okCount} 条，失败 ${r.fail}` : '下载失败：' + (r.error || ''));
+    try {
+      const r = await window.idy.dyDownload(all, dlGroup).catch((e) => ({ ok: false, error: e.message }));
+      toast(r.ok ? `成功 ${r.okCount} 条，失败 ${r.fail}` : '下载失败：' + (r.error || ''));
+    } finally { b.disabled = false; b.textContent = `下载已加载的 ${all.length} 条`; }
   };
 }
 
@@ -1395,7 +1425,7 @@ async function renderProjects() {
     const sx = statusOf(x)[0], sy = statusOf(y)[0];
     const cx = cRank[catOf(x)] || 0, cy = cRank[catOf(y)] || 0;
     let v = 0;
-    if (pjSort === 1) v = (cx - cy) || (sRank[sx] - sRank[sy]) || byName(x, y);
+    if (pjSort === 1) v = (cx - cy) || byName(x, y) || (sRank[sx] - sRank[sy]);
     else if (pjSort === 2) v = (cx - cy) || (sRank[sx] - sRank[sy]) || byName(x, y);
     else if (pjSort === 3) v = (sRank[sx] - sRank[sy]) || (cx - cy) || byName(x, y);
     else v = (sRank[sx] - sRank[sy]) || byName(x, y) || (cx - cy);

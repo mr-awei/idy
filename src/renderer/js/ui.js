@@ -72,10 +72,15 @@ document.addEventListener('pointerdown', (e) => {
 });
 $('#themeBtn').onclick = toggleTheme;
 $('#loginBtn').onclick = async () => {
-  $('#loginBtn').textContent = '等待扫码…';
-  const r = await window.idy.dyLogin();
-  $('#loginBtn').textContent = r.loggedIn ? '已登录' : '登录';
-  toast(r.loggedIn ? `登录成功：${(r.user && r.user.nickname) || ''}` : (r.cancelled ? '已取消登录' : '未完成登录'));
+  const btn = $('#loginBtn');
+  const old = btn.textContent;
+  btn.disabled = true; btn.textContent = '等待扫码…';
+  try {
+    const r = await window.idy.dyLogin().catch((e) => ({ loggedIn: false, error: e.message }));
+    btn.textContent = r.loggedIn ? '已登录' : old;
+    if (r.error) toast('登录失败：' + r.error);
+    else toast(r.loggedIn ? `登录成功：${(r.user && r.user.nickname) || ''}` : (r.cancelled ? '已取消登录' : '未完成登录'));
+  } finally { btn.disabled = false; if (!btn.textContent || btn.textContent === '等待扫码…') btn.textContent = old; }
   if (location.hash === '#/me' || location.hash === '#/settings') renderRoute();
 };
 $('#winMin').onclick = () => window.idy.winMin();
@@ -220,37 +225,42 @@ document.addEventListener('contextmenu', async (e) => {
   const id = card.dataset.work;
   const w = await window.idy.work(id).catch(() => null);
   if (!w) return;
-  const authorId = w.authorId || card.dataset.author;
-  const inAuthor = location.hash.startsWith('#/author/') && decodeURIComponent(location.hash.split('/')[2]) === authorId;
-  const a = await window.idy.author(authorId).catch(() => null);
+  const authorId = w.authorId || card.dataset.author || '';
+  const inAuthor = !!authorId && location.hash.startsWith('#/author/') && decodeURIComponent(location.hash.split('/')[2]) === authorId;
+  const a = authorId ? await window.idy.author(authorId).catch(() => null) : null;
   const pinHint = w.userPin ? '点一次取消' : `${(a && a.userPinCount) || 0}/10`;
+  const dyUrl = w.dyId ? 'https://www.douyin.com/' + (w.kind === 'album' ? 'note/' : 'video/') + w.dyId : '';
   showCtx(e.clientX, e.clientY, [
     { label: '打开文件所在位置', run: () => window.idy.reveal(w.absPath) },
     { label: '播放这一条', run: () => openWork(id) },
     { sep: true },
-    { label: '复制完整路径', run: () => navigator.clipboard.writeText(w.absPath).then(() => toast('已复制路径')) },
+    { label: '复制完整路径', run: () => navigator.clipboard.writeText(w.absPath || '').then(() => toast('已复制路径')) },
     { label: '复制作品文案', run: () => navigator.clipboard.writeText(w.desc || w.title || '').then(() => toast('已复制文案')) },
-    { label: '复制抖音链接', run: () => navigator.clipboard.writeText('https://www.douyin.com/' + (w.kind === 'album' ? 'note/' : 'video/') + w.dyId).then(() => toast('已复制链接')) },
-    ...(w.dyId ? [{ label: '在浏览器打开抖音原片', run: () => window.idy.openExternal('https://www.douyin.com/' + (w.kind === 'album' ? 'note/' : 'video/') + w.dyId) }] : []),
+    ...(dyUrl ? [
+      { label: '复制抖音链接', run: () => navigator.clipboard.writeText(dyUrl).then(() => toast('已复制链接')) },
+      { label: w.kind === 'album' ? '在浏览器打开抖音原图集' : '在浏览器打开抖音原片', run: () => window.idy.openExternal(dyUrl) },
+    ] : []),
     { sep: true },
     { label: '加入合集 / 标签', run: () => openCollectionPicker(id) },
-    { label: w.userPin ? '取消本地置顶' : '设为本地置顶', hint: pinHint, run: async () => {
+    ...(authorId ? [{ label: w.userPin ? '取消本地置顶' : '设为本地置顶', hint: pinHint, run: async () => {
       const r = await window.idy.pinWork(authorId, id, !w.userPin);
       if (!r || !r.ok) return toast((r && r.msg) || '置顶失败');
       toast(r.pinned ? `已置顶（${r.count}/10）` : '已取消置顶');
       renderRoute();
-    } },
+    } }] : []),
     { label: '标记为已看过', hint: '推荐降权', run: async () => { await window.idy.saveWatch(id, 1000, 1000, true); toast('已标记，首页会更少出现'); } },
-    ...(inAuthor ? [] : [{ label: '去该作者主页', run: () => { location.hash = '#/author/' + authorId; } }]),
+    ...(authorId && !inAuthor ? [{ label: '去该作者主页', run: () => { location.hash = '#/author/' + authorId; } }] : []),
     { sep: true },
     { label: '查看评论', run: () => showComments(id) },
     { label: '移入回收站', hint: '30 天内可恢复', run: async () => {
+      if (!confirm('把这条作品移入回收站？\n\n磁盘文件不会删除，30 天内可在回收站恢复。')) return;
       await window.idy.workTrash([id]);
       toast('已移入回收站');
       await refreshState();
       renderRoute();
     } },
     { label: '按作者归档到年份目录', run: async () => {
+      if (!confirm('把这条视频移动到作者的年份目录并更新索引？（图集不支持归档）')) return;
       const r = await window.idy.archiveWorks([id]).catch((e) => ({ ok: false, error: e.message }));
       toast(r && r.ok && r.moved ? '已归档' : '未归档：' + ((r && r.skipped && r.skipped[0] && r.skipped[0].reason) || (r && r.error) || ''));
     } }
@@ -292,7 +302,7 @@ function showCtx(x, y, items) {
 }
 document.addEventListener('pointerdown', (e) => {
   // mpv 接管时菜单画在浮层窗口里（ctxEl 为空），这里也要能关掉它
-  if ((ctxEl || ctxModel) && !e.target.closest('.ctx-menu')) closeCtx();
+  if ((ctxEl || ctxModel) && !(e.target && e.target.closest && e.target.closest('.ctx-menu'))) closeCtx();
 }, true);
 window.addEventListener('blur', closeCtx);
 window.addEventListener('resize', closeCtx);
@@ -329,9 +339,9 @@ $('#player').addEventListener('contextmenu', (e) => {
         }
       }
     },
-    { label: '切到小窗播放', run: () => $('#miniBtn').click() },
+    ...(w.kind !== 'album' && !w.remote ? [{ label: '切到小窗播放', run: () => $('#miniBtn').click() }] : []),
     ...(w.kind === 'album' ? [{ label: '导出整本图集', run: async () => { toast('正在导出…'); const r = await window.idy.albumExport(w.id); toast(!r ? '已取消导出' : (r.dir ? '已导出 ' + r.n + ' 张到 ' + r.dir : '导出失败：' + (r.error || ''))); } }] : []),
-    { label: '去作者主页', run: () => { closePlayer(); location.hash = '#/author/' + w.authorId; } }
+    ...(w.authorId ? [{ label: '去作者主页', run: () => { closePlayer(); location.hash = '#/author/' + w.authorId; } }] : [])
   ]);
 });
 
@@ -340,7 +350,7 @@ $('#backBtn').onclick = closePlayer;
 let wheelAcc = 0, wheelAt = 0, wheelLock = 0;
 $('#player').addEventListener('wheel', (e) => {
   if (!playerWork) return;
-  if (e.target.closest('.p-drawer,.p-controls')) return;
+  if (e.target.closest('.p-drawer,.p-controls,#pInfo,.p-info,.p-rail,.p-more,#queuePanel,.p-queue,.p-back,#playerTop')) return;
   e.preventDefault();
   const now = Date.now();
   if (now < wheelLock) return;

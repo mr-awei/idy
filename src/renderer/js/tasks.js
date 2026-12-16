@@ -121,6 +121,11 @@ window.idy.onLibraryReloaded((p) => {
 
 async function renderRoute() {
   stopHoverPreview();
+  // 换页清空多选，避免上一页的多选模式/已选状态带到新页面
+  if (typeof SEL !== 'undefined' && (SEL.on || SEL.ids.size)) {
+    SEL.ids.clear(); SEL.on = false;
+    if (typeof selBar === 'function') selBar();
+  }
   if (feed) { feed.destroy(); feed = null; }
   if (paged) { paged.destroy(); paged = null; }
   if (window.__idyDyScroll) { window.__idyDyScroll.page.removeEventListener('scroll', window.__idyDyScroll.fn); window.__idyDyScroll = null; }
