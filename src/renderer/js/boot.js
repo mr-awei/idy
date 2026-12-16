@@ -127,12 +127,15 @@ window.addEventListener('drop', async (e) => {
 (async function boot() {
   const saved = localStorage.getItem('idy-theme');
   if (saved) document.documentElement.dataset.theme = saved;
-  // 主题色与字号
+  // 主题色（同时写入 RGB 变量，供 rgba(var(--red-rgb),…) 的阴影/高亮使用）
   try {
     const accent = localStorage.getItem('idy-accent');
-    if (accent) document.documentElement.style.setProperty('--red', accent);
-    const font = Number(localStorage.getItem('idy-font') || 100);
-    if (font !== 100) document.documentElement.style.fontSize = (font / 100 * 16) + 'px';
+    if (accent) {
+      const root = document.documentElement;
+      root.style.setProperty('--red', accent);
+      const m = /^#?([0-9a-f]{6})$/i.exec(accent);
+      if (m) { const n = parseInt(m[1], 16); root.style.setProperty('--red-rgb', `${(n >> 16) & 255},${(n >> 8) & 255},${n & 255}`); }
+    }
   } catch { }
   await refreshState();
   AUTOPLAY = STATE.autoplay !== false;

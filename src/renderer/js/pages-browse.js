@@ -321,7 +321,8 @@ async function renderAuthors() {
   page.innerHTML = pageShell('关注', '本地作者库 · 可多选作者批量采集其全部作品', `<span class="muted" id="authorTotal">${fmtCount(head.total || 0)} 位作者</span>
     <button class="btn sm ghost" id="authorCatchUp">检查更新</button>
     <button class="btn sm ghost" id="authorPickMode">多选采集</button>`) +
-    `<div class="search-toolbar">
+    `<div class="pg">
+    <div class="search-toolbar">
       <input id="authorQ" placeholder="搜索作者名 / 抖音号 / SEC_UID" value="${esc(authorFilter.q)}" style="flex:1;min-width:200px">
       <select class="mini-sel" id="authorSort">
         ${[['recent', '最近更新'], ['works', '作品最多'], ['fans', '粉丝最多'], ['name', '按名字']].map(([k, v]) => `<option value="${k}" ${authorFilter.sort === k ? 'selected' : ''}>${v}</option>`).join('')}
@@ -340,7 +341,7 @@ async function renderAuthors() {
       <button class="btn sm ghost" id="pickExit">退出多选</button>
     </div>
     <div class="collect-log hidden" id="pickLog"></div>
-    <div class="vwrap"><div class="author-list" id="authorList"></div></div>`;
+    <div class="vwrap"><div class="author-list" id="authorList"></div></div></div>`;
   let timer = 0;
   const mountList = () => {
     if (paged) { paged.destroy(); paged = null; }
@@ -735,7 +736,7 @@ async function renderMe() {
   const head = me && me.avatar
     ? `<div class="avatar" style="width:78px;height:78px"><img src="${esc(me.avatar)}" onerror="this.remove()"></div>`
     : avatarHTML('我', '');
-  $('#page').innerHTML = `<div class="me-wrap">
+  $('#page').innerHTML = `<div class="pg">
     <div class="me-head">${head}<div><div style="font-size:22px;font-weight:600">${esc(name)}</div>
       <div class="muted" style="font-size:12px">${me ? `抖音号：${esc(me.douyinId || '--')}${me.signature ? ' · ' + esc(me.signature.slice(0, 34)) : ''}` : (dy.loggedIn ? '抖音已登录' : '未登录 · 数据仅保存在本机')}</div></div></div>
     <div class="login-card">${avatarHTML('抖', '')}<div><div class="lc-t">${dy.loggedIn ? '抖音账号已登录' : '登录抖音，同步点赞 · 收藏 · 关注'}</div>
@@ -771,7 +772,24 @@ async function renderMe() {
     const n = (r && r.items) ? r.items.length : 0;
     col.querySelector('b').textContent = n ? `${n}${r.hasMore ? '+' : ''}` : '0';
   }).catch(() => { col.querySelector('b').textContent = '0'; });
-  $('#meDySync').onclick = async () => { $('#meDySync').disabled = true; $('#meDySync').textContent = '同步中…'; await window.idy.dySync(); toast('已开始同步抖音数据'); };
+  window.idy.onDyProgress((p) => {
+    const v = $('#dySyncVal');
+    if (!v) return;
+    if (p.phase === 'progress') v.textContent = `同步中 ${p.done}/${p.total} · 已回填 ${p.works} 条 · 当前 ${p.current || ''}`;
+    if (p.phase === 'done') v.textContent = p.stopped ? '已停止同步' : `同步完成 · 回填 ${p.works || 0} 条 · ${new Date().toLocaleTimeString()}`;
+    if (p.phase === 'error') v.textContent = '同步失败：' + p.message;
+  });
+  $('#meDySync').onclick = () => {
+    const b = $('#meDySync');
+    b.disabled = true; b.textContent = '同步中…';
+    toast('已开始同步抖音数据，进度显示在上方');
+    window.idy.dySync().then((r) => {
+      if (!b.isConnected) return;
+      b.disabled = false; b.textContent = '同步';
+      if (r && r.error) toast('同步失败：' + r.error);
+      refreshState();
+    }).catch((e) => { if (b.isConnected) { b.disabled = false; b.textContent = '同步'; } toast('同步失败：' + e.message); });
+  };
 }
 
 // 点赞/收藏里的一条：本地有就放本地文件，没有就用抖音播放地址在软件内直接播
@@ -810,7 +828,7 @@ async function renderDyList(kind) {
   const subHint = kind === 'following' ? '数据实时取自抖音（需登录）'
     : `数据实时取自抖音（需登录） · 直接存进「${kind === 'liked' ? '我的点赞' : '我的收藏'}」目录，图集连同原声一起落盘`;
   page.innerHTML = pageShell(title, subHint, '<span class="muted" id="dyListCount">加载中…</span>', true) +
-    `<div class="vwrap" id="dyListBody"><div class="empty"><div class="big">…</div>正在拉取</div></div>`;
+    `<div class="pg" id="dyListBody"><div class="empty"><div class="big">…</div>正在拉取</div></div>`;
   const st = await window.idy.dyStatus().catch(() => ({ loggedIn: false }));
   if (!st.loggedIn) {
     if ((cached.items || []).length) {

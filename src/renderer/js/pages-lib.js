@@ -51,117 +51,161 @@ async function renderHistory() {
 
 // 设置页当前分组（采集页「采集设置」按钮会先把它设成 collect 再跳过来）
 let settingsSec = 'look';
+const hexRgb = (hex) => {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || '').trim());
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  return `${(n >> 16) & 255},${(n >> 8) & 255},${n & 255}`;
+};
+const applyAccent = (c) => {
+  const root = document.documentElement;
+  if (c) { root.style.setProperty('--red', c); const rgb = hexRgb(c); if (rgb) root.style.setProperty('--red-rgb', rgb); }
+  else { root.style.removeProperty('--red'); root.style.removeProperty('--red-rgb'); }
+};
 async function renderSettings() {
   const s = STATE.stats;
   const dy = await window.idy.dyStatus().catch(() => ({ loggedIn: false, syncedAt: 0, authors: 0 }));
   const cs = await window.idy.collectSettings().catch(() => ({}));
-  const csec = (k) => `set-sec${settingsSec === k ? '' : ' hidden'}`;
   const ck = (k) => (cs[k] ? 'checked' : '');
   const mi = window.idy.mpv.infoSync();
   const engine = mi && mi.available
     ? `libmpv · ${String(mi.bin || 'mpv.exe').split(/[\\/]/).pop()}`
     : 'Chromium 原生 video（libmpv 不可用）';
-  $('#page').innerHTML = `<div class="me-wrap" style="max-width:960px">
-    <div class="feed-title"><h2>设置</h2><div class="desc">按用途分组，常用项前置</div></div>
-    <div class="set-tabs" id="setTabs">
-      ${[['look', '外观与播放'], ['data', '素材与索引'], ['dy', '抖音与作者'], ['collect', '采集设置'], ['store', '存储与备份'], ['adv', '高级与诊断']]
-        .map(([k, t]) => `<button data-sec-btn="${k}" class="${settingsSec === k ? 'on' : ''}">${t}</button>`).join('')}
-    </div>
-
-    <div class="${csec('look')}" data-sec="look"><div class="panel" style="margin-top:10px">
-      <div class="panel-row"><span class="k">主题</span><span class="v" id="themeVal">${document.documentElement.dataset.theme === 'dark' ? '深色' : '浅色'}</span><button class="btn sm ghost" id="themeRow">切换</button></div>
-      <div class="panel-row"><span class="k">主题色</span><span class="v">强调色，影响按钮与高亮</span>
-        <span class="palette" id="palette">${['', '#e5484d', '#0d9488', '#7c3aed', '#c2410c', '#2563eb'].map((c) => `<i data-accent="${c}" style="background:${c || 'var(--ink)'}" class="${(localStorage.getItem('idy-accent') || '') === c ? 'on' : ''}"></i>`).join('')}</span>
+  const dark = document.documentElement.dataset.theme === 'dark';
+  const sw = (id, on) => `<button class="switch ${on ? 'on' : ''}" id="${id}" type="button" role="switch" aria-checked="${on ? 'true' : 'false'}"><i></i></button>`;
+  const setSw = (sel, on) => { const el = $(sel); if (el) { el.classList.toggle('on', !!on); el.setAttribute('aria-checked', on ? 'true' : 'false'); } };
+  const sec = (k, title, sub, body) => `<section class="${settingsSec === k ? 'set-sec' : 'set-sec hidden'}" data-sec="${k}">
+      <div class="set-sec-head"><h3>${title}</h3><p>${sub}</p></div>${body}</section>`;
+  const nav = [
+    ['look', '通用', '◐'], ['data', '素材与索引', '▤'], ['collect', '采集设置', '⇩'],
+    ['dy', '抖音与作者', '◎'], ['store', '存储与备份', '◫'], ['adv', '维护与诊断', '☰']
+  ];
+  const accents = [['', '默认'], ['#e5484d', '红'], ['#0d9488', '青'], ['#7c3aed', '紫'], ['#c2410c', '橙'], ['#2563eb', '蓝']];
+  const curAccent = localStorage.getItem('idy-accent') || '';
+  $('#page').innerHTML = pageShell('设置', '按用途分组，改动即时生效', '') + `<div class="pg">
+    <div class="set-layout">
+      <aside class="set-nav" id="setNav">${nav.map(([k, t, ic]) => `<button data-sec-btn="${k}" class="${settingsSec === k ? 'on' : ''}"><span class="ic">${ic}</span>${t}</button>`).join('')}</aside>
+      <div class="set-pane">
+      ${sec('look', '通用', '外观、缩放与播放偏好', `
+        <div class="set-group-t">外观</div>
+        <div class="panel">
+          <div class="panel-row"><span class="k">主题<small>深色 / 浅色</small></span><span class="v" id="themeVal">${dark ? '深色' : '浅色'}</span><span class="acts">${sw('themeRow', dark)}</span></div>
+          <div class="panel-row"><span class="k">主题色<small>按钮与高亮强调色</small></span><span class="v"><span class="palette" id="palette">${accents.map(([c, t]) => `<i data-accent="${c}" title="${t}" style="background:${c || 'var(--ink,#fe2c55)'}" class="${curAccent === c ? 'on' : ''}"></i>`).join('')}</span></span></div>
+          <div class="panel-row"><span class="k">界面缩放<small>整个窗口等比缩放，60%–200%</small></span><span class="v" id="scaleVal">100%</span><span class="acts"><button class="btn sm ghost" id="scaleDown">−</button><button class="btn sm ghost" id="scaleUp">＋</button></span></div>
+        </div>
+        <div class="set-group-t">播放</div>
+        <div class="panel">
+          <div class="panel-row"><span class="k">自动连播<small>播完自动下一条</small></span><span class="v" id="autoPlayVal">--</span><span class="acts">${sw('autoPlayBtn', AUTOPLAY)}</span></div>
+          <div class="panel-row"><span class="k">快捷键<small>可自定义，按 ? 随时查看</small></span><span class="v muted">播放器快捷键</span><span class="acts"><button class="btn sm ghost" id="shortcutBtn">打开面板</button></span></div>
+          <div class="panel-row"><span class="k">播放内核</span><span class="v">${esc(engine)}</span></div>
+          <div class="panel-row"><span class="k">版本</span><span class="v muted">0.1.0-dev · schema v1</span></div>
+        </div>`)}
+      ${sec('data', '素材与索引', '素材根目录、索引扫描与文件监听', `
+        <div class="set-group-t">素材目录</div>
+        <div class="panel">
+          <div class="panel-row"><span class="k">素材根目录<small>只读扫描，不修改原素材</small></span><span class="v"><span class="path">${esc(STATE.sourceRoot || '未设置')}</span>${s.rootExists === false ? '<span class="pill bad">不可读</span>' : '<span class="pill ok">可读</span>'}</span><span class="acts"><button class="btn sm" id="rootBtn">选择目录</button></span></div>
+          <div class="panel-row"><span class="k">数据目录<small>数据库 / 缓存 / 备份</small></span><span class="v"><span class="path">${esc(STATE.dataDir)}</span></span><span class="acts"><button class="btn sm ghost" id="dataDirBtn">打开</button></span></div>
+          <div class="panel-row"><span class="k">数据库</span><span class="v"><span class="path">${esc(s.dbPath || '')}</span></span></div>
+          <div class="panel-row"><span class="k">索引概况</span><span class="v">${s.authors} 位作者 · ${fmtCount(s.works)} 视频 · ${fmtCount(s.albums)} 图集 · ${s.mixes} 合集 · 素材 ${fmtBytes(s.bytes || 0)}</span></div>
+        </div>
+        <div class="set-group-t">扫描与监听</div>
+        <div class="panel">
+          <div class="panel-row"><span class="k">扫描进度</span><span class="v" id="scanProgVal">空闲</span><span class="acts"><button class="btn sm" id="scanIncBtn">增量更新</button><button class="btn sm ghost" id="rebuildBtn">全量重建</button><button class="btn sm ghost hidden" id="scanCancelBtn">取消扫描</button></span></div>
+          <div class="panel-row"><span class="k">自动重扫<small>每 30 分钟增量检查新文件</small></span><span class="v" id="autoVal">--</span><span class="acts">${sw('autoBtn', false)}</span></div>
+          <div class="panel-row"><span class="k">文件监听<small>素材变化后 2.5 秒内增量入库</small></span><span class="v" id="watchVal">--</span><span class="acts">${sw('watchBtn', false)}</span></div>
+          <div class="panel-row"><span class="k">缩略图预热<small>给缺封面的视频补抽帧封面</small></span><span class="v" id="thumbVal">未运行</span><span class="acts"><button class="btn sm ghost" id="thumbBtn">开始预热</button><button class="btn sm ghost hidden" id="thumbStopBtn">停止</button></span></div>
+          <div class="panel-row"><span class="k">数据目录迁移<small>整体搬到别的盘，完成后自动重启</small></span><span class="v muted">数据库 / 缓存 / 备份会一起复制</span><span class="acts"><button class="btn sm ghost" id="migrateBtn">迁移</button></span></div>
+        </div>`)}
+      ${sec('collect', '采集设置', '批量采集作者作品时的范围、保存方式与节奏', `
+        <div class="set-group-t">采集范围</div>
+        <div class="panel">
+          <div class="panel-row"><span class="k">每位作者最多新采<small>已下载的不计数，0 = 不限</small></span><span class="v"><input id="csMaxNew" type="number" min="0" step="1" value="${Number(cs.maxNew) || 0}" style="width:90px"><span class="muted">条</span></span></div>
+          <div class="panel-row"><span class="k">发布时间范围<small>留空不限 · 翻到起始日期之前自动停</small></span><span class="v"><input id="csStart" type="date" value="${esc(cs.startDate || '')}"><span class="muted">至</span><input id="csEnd" type="date" value="${esc(cs.endDate || '')}"></span></div>
+          <div class="panel-row"><span class="k">作品类型</span><span class="v"><select id="csKind" class="ipt">
+              ${[[0, '横竖均采 + 图集'], [1, '仅横屏视频'], [2, '仅竖屏视频'], [3, '只采图集']].map(([v, t]) => `<option value="${v}" ${Number(cs.videoKind) === v ? 'selected' : ''}>${t}</option>`).join('')}
+            </select><label><input id="csAlbums" type="checkbox" ${ck('albums')}> 下载图集</label></span></div>
+          <div class="panel-row"><span class="k">视频最长时长<small>0 = 不限</small></span><span class="v"><input id="csMaxDur" type="number" min="0" value="${Number(cs.maxDur) || 0}" style="width:90px"><span class="muted">秒</span></span></div>
+        </div>
+        <div class="set-group-t">保存与命名</div>
+        <div class="panel">
+          <div class="panel-row"><span class="k">目录结构</span><span class="v"><label><input id="csByYear" type="checkbox" ${ck('byYear')}> 分年度（2026年）</label><label><input id="csByQuarter" type="checkbox" ${ck('byQuarter')}> 分季度（第4季度）</label><span class="muted">存进作者现有目录</span></span></div>
+          <div class="panel-row"><span class="k">附加保存</span><span class="v"><label><input id="csSetTime" type="checkbox" ${ck('setFileTime')}> 文件时间 = 发布时间</label><label><input id="csCover" type="checkbox" ${ck('cover')}> 存封面</label><label><input id="csMusic" type="checkbox" ${ck('music')}> 存原声 mp3</label></span></div>
+          <div class="panel-row"><span class="k">文件名模板</span><span class="v"><input id="csTpl" value="${esc(cs.tpl || '%ID_%Desc')}" style="width:210px"><span class="muted">文案保留</span><input id="csDescLen" type="number" min="0" max="200" value="${cs.descLen === undefined ? 88 : Number(cs.descLen) || 0}" style="width:70px"><span class="muted">字</span></span></div>
+          <div class="panel-row"><span class="k">文案清理</span><span class="v"><label><input id="csStrip" type="checkbox" ${ck('strip')}> 去掉 # @ 符号</label></span></div>
+        </div>
+        <div class="set-group-t">节奏与去重</div>
+        <div class="panel">
+          <div class="panel-row"><span class="k">请求间隔<small>越大越慢越稳，建议 ≥1200 毫秒</small></span><span class="v"><input id="csGap" type="number" min="300" max="8000" step="100" value="${Number(cs.gap) || 1200}" style="width:90px"><span class="muted">毫秒</span></span></div>
+          <div class="panel-row"><span class="k">去重与翻页</span><span class="v"><label><input id="csSkip" type="checkbox" ${ck('skipExisting')}> 已下载跳过</label><label><input id="csForce" type="checkbox" ${ck('forceAll')}> 强制翻完所有作品</label></span></div>
+          <div class="set-foot">模板标签：%ID %Desc %Author %Date %Year %Month %Day %Time %Ratio %Digg %Comment %Collect %Share · 分年/季目录与旧工具一致：作者/2026年/第4季度/ID_文案.mp4；图集为 ID_文案/0001.jpg + 原声.mp3 · 改动即保存，采集页生效</div>
+        </div>`)}
+      ${sec('dy', '抖音与作者', '账号登录、作者资料、置顶补齐与接口自检', `
+        <div class="set-group-t">账号与同步</div>
+        <div class="panel">
+          <div class="panel-row"><span class="k">账号登录</span><span class="v">${dy.loggedIn ? '<span class="pill ok">已登录</span><span class="muted">可拉取我的点赞 / 收藏 / 关注</span>' : '<span class="pill">未登录</span><span class="muted">不登录也能同步作者公开数据</span>'}</span><span class="acts"><button class="btn sm ghost" id="setLogin">${dy.loggedIn ? '退出登录' : '登录抖音'}</button></span></div>
+          <div class="panel-row"><span class="k">作者资料采集<small>头像 / 简介 / 抖音号按需补齐</small></span><span class="v" id="setDyVal">${dy.syncedAt ? '上次采集 ' + new Date(dy.syncedAt).toLocaleString() : '尚未采集'}</span><span class="acts"><button class="btn sm" id="dySyncAll">采集/更新</button><button class="btn sm ghost hidden" id="dyStop">停止</button></span></div>
+          <div class="panel-row"><span class="k">自动追更下载<small>检查关注作者更新时自动下新作品（最多 5 条/作者）</small></span><span class="v" id="autoDlVal">--</span><span class="acts">${sw('autoDlBtn', false)}</span></div>
+        </div>
+        <div class="set-group-t">作者内容</div>
+        <div class="panel">
+          <div class="panel-row"><span class="k">作者置顶补齐<small>慢速逐位作者拉取，失败会给出原因</small></span><span class="v" id="pinsVal">等待操作</span><span class="acts"><button class="btn sm" id="pinsBtn">补齐置顶</button><button class="btn sm ghost hidden" id="pinsStop">停止</button><button class="btn sm ghost" id="pinsBulk">批量粘链接</button></span></div>
+          <div class="panel-row"><span class="k">图集背景音乐<small>逐个拉取图集原声 mp3</small></span><span class="v" id="musicVal">--</span><span class="acts"><button class="btn sm" id="musicBtn">采集音乐</button><button class="btn sm ghost hidden" id="musicStopBtn">停止</button></span></div>
+          <div class="panel-row"><span class="k">账号修复中心<small>缺 SEC_UID / 缺头像 / 置顶未同步，集中处理</small></span><span class="v muted">按作者列出问题并给出修复动作</span><span class="acts"><button class="btn sm ghost" id="repairBtn">打开</button></span></div>
+        </div>
+        <div class="set-group-t">接口诊断</div>
+        <div class="panel">
+          <div class="panel-row"><span class="k">抖音通道</span><span class="v" id="dyStateVal">--</span><span class="acts"><button class="btn sm ghost" id="dyStateBtn">刷新</button></span></div>
+          <div class="panel-row"><span class="k">抖音接口自检<small>逐项请求核心接口，定位哪一项不可用</small></span><span class="v" id="probeVal">未检测</span><span class="acts"><button class="btn sm" id="probeBtn">开始检测</button></span></div>
+          <div id="probeList" class="panel-bd" style="padding-top:0"></div>
+        </div>`)}
+      ${sec('store', '存储与备份', '空间分析、缓存、备份恢复与导出', `
+        <div class="set-group-t">空间与缓存</div>
+        <div class="panel">
+          <div class="panel-row"><span class="k">存储分析<small>按作者 / 类型统计，精确重复与视频指纹查重</small></span><span class="v muted">含深度查重与可释放空间</span><span class="acts"><button class="btn sm" id="storageBtn">查看</button></span></div>
+          <div class="panel-row"><span class="k">缓存管理</span><span class="v" id="cacheVal">--</span><span class="acts"><button class="btn sm ghost" id="cacheRefresh">刷新</button></span></div>
+          <div class="panel-row"><span class="k">清理缓存<small>可重新生成，不影响素材文件</small></span><span class="v"></span><span class="acts">
+            <button class="btn sm ghost" data-cache="thumbs">缩略图</button>
+            <button class="btn sm ghost" data-cache="avatars">头像</button>
+            <button class="btn sm ghost" data-cache="music">音乐</button>
+            <button class="btn sm ghost" data-cache="transcode">转码</button></span></div>
+        </div>
+        <div class="set-group-t">备份与恢复</div>
+        <div class="panel">
+          <div class="panel-row"><span class="k">备份与恢复<small>备份整个数据库，可按表回滚</small></span><span class="v" id="backupVal">--</span><span class="acts"><button class="btn sm" id="backupBtn">立即备份</button><button class="btn sm ghost" id="restoreBtn">恢复</button><button class="btn sm ghost" id="backupTimeline">时间线</button></span></div>
+          <div id="backupList" class="panel-bd" style="padding-top:0"></div>
+          <div class="panel-row"><span class="k">自动备份<small>空闲时按间隔自动备份，保留指定份数</small></span><span class="v" id="autoBackupVal">--</span><span class="acts">${sw('autoBackupBtn', false)}</span></div>
+          <div class="panel-row"><span class="k">备份间隔与保留<small>改完立即生效</small></span><span class="v"><select class="ipt" id="backupHours"><option value="6">每 6 小时</option><option value="24">每天</option><option value="72">每 3 天</option><option value="168">每周</option></select><select class="ipt" id="backupKeep"><option value="5">保留 5 份</option><option value="10">保留 10 份</option><option value="20">保留 20 份</option></select></span></div>
+        </div>
+        <div class="set-group-t">导出与清理</div>
+        <div class="panel">
+          <div class="panel-row"><span class="k">回收站</span><span class="v" id="trashVal">--</span><span class="acts"><button class="btn sm ghost" id="trashBtn">打开</button></span></div>
+          <div class="panel-row"><span class="k">文案导出</span><span class="v muted">导出全部作品的文案与抖音链接</span><span class="acts"><button class="btn sm ghost" id="exportDescBtn">导出</button></span></div>
+          <div class="panel-row"><span class="k">导出 CSV</span><span class="v muted">作品 / 作者 / 观看记录</span><span class="acts"><button class="btn sm ghost" data-csv="works">作品</button><button class="btn sm ghost" data-csv="authors">作者</button><button class="btn sm ghost" data-csv="watch">观看</button></span></div>
+          <div class="panel-row"><span class="k">搜索历史</span><span class="v" id="histVal">--</span><span class="acts"><button class="btn sm ghost" id="histClear">清空</button></span></div>
+        </div>`)}
+      ${sec('adv', '维护与诊断', '体检、任务、日志与运行错误', `
+        <div class="set-group-t">维护入口</div>
+        <div class="panel">
+          <div class="panel-row"><span class="k">数据体检<small>索引 / 缓存 / 日志一次检查，给出修复建议</small></span><span class="v muted">发现问题可直接修复</span><span class="acts"><button class="btn sm" id="healthBtn">打开</button></span></div>
+          <div class="panel-row"><span class="k">任务中心<small>扫描 / 同步 / 置顶 / 查重 / 备份的进度与取消</small></span><span class="v muted">右上角任务按钮也可打开</span><span class="acts"><button class="btn sm ghost" id="taskOpen">打开</button></span></div>
+          <div class="panel-row"><span class="k">采集看板<small>扫描成功率 / 耗时趋势 / 抖音通道状态</small></span><span class="v muted">最近 40 次扫描</span><span class="acts"><button class="btn sm ghost" id="dashBtn">打开</button></span></div>
+          <div class="panel-row"><span class="k">运行日志<small>错误日志尾部 + 关键词过滤 + 复制</small></span><span class="v muted">不用再去文件夹翻</span><span class="acts"><button class="btn sm ghost" id="logViewBtn">打开</button></span></div>
+        </div>
+        <div class="set-group-t">运行错误</div>
+        <div class="panel">
+          <div class="panel-row"><span class="k">错误概览</span><span class="v" id="errVal">--</span><span class="acts"><button class="btn sm ghost" id="errBtn">刷新</button><button class="btn sm ghost" id="errOpenBtn">定位日志</button><button class="btn sm ghost" id="errClearBtn">清空</button></span></div>
+          <div id="errList" class="panel-bd" style="padding-top:0"></div>
+        </div>`)}
       </div>
-      <div class="panel-row"><span class="k">字号</span><span class="v" id="fontVal">${Number(localStorage.getItem('idy-font') || 100)}%</span>
-        <button class="btn sm ghost" data-font="-1">小</button><button class="btn sm ghost" data-font="0">标准</button><button class="btn sm ghost" data-font="1">大</button></div>
-      <div class="panel-row"><span class="k">界面缩放</span><span class="v" id="scaleVal">100%</span><button class="btn sm ghost" id="scaleDown">−</button><button class="btn sm ghost" id="scaleUp">＋</button></div>
-      <div class="panel-row"><span class="k">自动连播</span><span class="v" id="autoPlayVal">--</span><button class="btn sm ghost" id="autoPlayBtn">切换</button></div>
-      <div class="panel-row"><span class="k">快捷键</span><span class="v">播放器快捷键可自定义，按 ? 随时查看</span><button class="btn sm ghost" id="shortcutBtn">打开面板</button></div>
-      <div class="panel-row"><span class="k">播放内核</span><span class="v">${esc(engine)}</span></div>
-      <div class="panel-row"><span class="k">版本</span><span class="v">0.1.0-dev · schema v1</span></div>
-    </div></div>
-
-    <div class="${csec('data')}" data-sec="data"><div class="panel" style="margin-top:10px">
-      <div class="panel-row"><span class="k">素材根目录</span><span class="v">${esc(STATE.sourceRoot || '未设置')}${s.rootExists === false ? ' · <b style="color:#e5484d">不可读</b>' : ''}</span><button class="btn sm" id="rootBtn">选择目录</button></div>
-      <div class="panel-row"><span class="k">数据目录</span><span class="v">${esc(STATE.dataDir)}</span><button class="btn sm ghost" id="dataDirBtn">打开</button></div>
-      <div class="panel-row"><span class="k">素材体积</span><span class="v">${fmtBytes((s.bytes || 0))}</span></div>
-      <div class="panel-row"><span class="k">数据库</span><span class="v">${esc(s.dbPath || '')}</span></div>
-      <div class="panel-row"><span class="k">索引</span><span class="v">${s.authors} 作者 / ${fmtCount(s.works)} 视频 / ${fmtCount(s.albums)} 图集 / ${s.mixes} 合集</span><button class="btn sm" id="scanIncBtn">增量更新</button><button class="btn sm ghost" id="rebuildBtn">全量重建</button></div>
-      <div class="panel-row"><span class="k">扫描进度</span><span class="v" id="scanProgVal">空闲</span><button class="btn sm ghost hidden" id="scanCancelBtn">取消扫描</button></div>
-      <div class="panel-row"><span class="k">自动重扫</span><span class="v" id="autoVal">--</span><button class="btn sm ghost" id="autoBtn">切换</button></div>
-      <div class="panel-row"><span class="k">文件监听</span><span class="v" id="watchVal">--</span><button class="btn sm ghost" id="watchBtn">切换</button></div>
-      <div class="panel-row"><span class="k">数据目录迁移</span><span class="v">把数据库 / 缓存 / 备份整体搬到别的盘，完成后自动重启</span><button class="btn sm ghost" id="migrateBtn">迁移</button></div>
-      <div class="panel-row"><span class="k">缩略图预热</span><span class="v" id="thumbVal">未运行</span><button class="btn sm" id="thumbBtn">开始预热</button><button class="btn sm ghost hidden" id="thumbStopBtn" style="margin-left:6px">停止</button></div>
-      <div class="panel-row"><span class="k">数据体检</span><span class="v">索引/缓存/日志一次检查，给出修复建议</span><button class="btn sm ghost" id="healthBtn">打开</button></div>
-    </div></div>
-
-    <div class="${csec('dy')}" data-sec="dy"><div class="panel" style="margin-top:10px">
-      <div class="panel-row"><span class="k">作者资料采集</span><span class="v" id="setDyVal">${dy.syncedAt ? '上次采集 ' + new Date(dy.syncedAt).toLocaleString() : '尚未采集'} · 头像/简介/抖音号按需补齐</span><button class="btn sm" id="dySyncAll">采集/更新</button><button class="btn sm ghost hidden" id="dyStop" style="margin-left:6px">停止</button></div>
-      <div class="panel-row"><span class="k">图集背景音乐</span><span class="v" id="musicVal">--</span><button class="btn sm" id="musicBtn">采集音乐</button><button class="btn sm ghost hidden" id="musicStopBtn" style="margin-left:6px">停止</button></div>
-      <div class="panel-row"><span class="k">作者置顶补齐</span><span class="v" id="pinsVal">慢速逐位作者拉取，失败会给出原因</span><button class="btn sm" id="pinsBtn">补齐置顶</button><button class="btn sm ghost hidden" id="pinsStop" style="margin-left:6px">停止</button><button class="btn sm ghost" id="pinsBulk" style="margin-left:6px">批量粘链接</button></div>
-      <div class="panel-row"><span class="k">账号修复中心</span><span class="v">缺 SEC_UID / 缺头像 / 置顶未同步，集中处理</span><button class="btn sm" id="repairBtn">打开</button></div>
-      <div class="panel-row"><span class="k">账号与安全</span><span class="v">${dy.loggedIn ? '抖音已登录（可拉取我的点赞/收藏/关注）' : '未登录'}</span><button class="btn sm ghost" id="setLogin">${dy.loggedIn ? '退出登录' : '登录抖音'}</button></div>
-      <div class="panel-row"><span class="k">自动追更下载</span><span class="v" id="autoDlVal">--</span><button class="btn sm ghost" id="autoDlBtn">切换</button></div>
-      <div class="panel-row"><span class="k">抖音通道</span><span class="v" id="dyStateVal">--</span><button class="btn sm ghost" id="dyStateBtn">刷新</button></div>
-      <div class="panel-row"><span class="k">抖音接口自检</span><span class="v" id="probeVal">未检测</span><button class="btn sm" id="probeBtn">开始检测</button></div>
-      <div id="probeList" style="padding:2px 18px 12px"></div>
-    </div></div>
-
-    <div class="${csec('collect')}" data-sec="collect"><div class="panel" style="margin-top:10px">
-      <div class="panel-row"><span class="k">每位作者最多新采</span><span class="v"><input id="csMaxNew" type="number" min="0" step="1" value="${Number(cs.maxNew) || 0}" style="width:84px"> 条 · 0 表示不限（已下载的不计数）</span></div>
-      <div class="panel-row"><span class="k">发布时间范围</span><span class="v"><input id="csStart" type="date" value="${esc(cs.startDate || '')}"> 至 <input id="csEnd" type="date" value="${esc(cs.endDate || '')}"> <span class="muted">留空不限 · 翻到起始日期之前自动停</span></span></div>
-      <div class="panel-row"><span class="k">作品类型</span><span class="v"><select id="csKind" class="select">
-          ${[[0, '横竖均采 + 图集'], [1, '仅横屏视频'], [2, '仅竖屏视频'], [3, '只采图集']].map(([v, t]) => `<option value="${v}" ${Number(cs.videoKind) === v ? 'selected' : ''}>${t}</option>`).join('')}
-        </select>
-        <label style="margin-left:12px"><input id="csAlbums" type="checkbox" ${ck('albums')}> 下载图集</label>
-        <label style="margin-left:12px">视频最长 <input id="csMaxDur" type="number" min="0" value="${Number(cs.maxDur) || 0}" style="width:64px"> 秒（0 不限）</label></span></div>
-      <div class="panel-row"><span class="k">保存方式</span><span class="v">
-        <label><input id="csByYear" type="checkbox" ${ck('byYear')}> 分年度</label>
-        <label style="margin-left:12px"><input id="csByQuarter" type="checkbox" ${ck('byQuarter')}> 分季度</label>
-        <label style="margin-left:12px"><input id="csSetTime" type="checkbox" ${ck('setFileTime')}> 文件时间=发布时间</label>
-        <label style="margin-left:12px"><input id="csCover" type="checkbox" ${ck('cover')}> 存封面（缓存目录）</label>
-        <label style="margin-left:12px"><input id="csMusic" type="checkbox" ${ck('music')}> 存原声 mp3</label></span></div>
-      <div class="panel-row"><span class="k">文件名模板</span><span class="v"><input id="csTpl" value="${esc(cs.tpl || '%ID_%Desc')}" style="width:190px"> 文案保留 <input id="csDescLen" type="number" min="0" max="200" value="${cs.descLen === undefined ? 88 : Number(cs.descLen) || 0}" style="width:60px"> 字
-        <label style="margin-left:12px"><input id="csStrip" type="checkbox" ${ck('strip')}> 去掉 # @ 符号</label></span></div>
-      <div class="panel-row"><span class="k">采集节奏</span><span class="v">请求间隔 <input id="csGap" type="number" min="300" max="8000" step="100" value="${Number(cs.gap) || 1200}" style="width:80px"> 毫秒（越大越慢越稳，1200 = 默认）
-        <label style="margin-left:12px"><input id="csSkip" type="checkbox" ${ck('skipExisting')}> 已下载跳过</label>
-        <label style="margin-left:12px"><input id="csForce" type="checkbox" ${ck('forceAll')}> 强制翻完所有作品</label></span></div>
-      <div class="muted" style="font-size:11px;padding:4px 18px 12px;line-height:1.7">模板标签：%ID %Desc %Author %Date %Year %Month %Day %Time %Ratio %Digg %Comment %Collect %Share · 分年/季目录与旧工具一致：作者/2026年/第4季度/ID_文案.mp4；图集为 ID_文案/0001.jpg + 原声.mp3 · 改动即保存，采集页生效</div>
-    </div></div>
-
-    <div class="${csec('store')}" data-sec="store"><div class="panel" style="margin-top:10px">
-      <div class="panel-row"><span class="k">存储分析</span><span class="v">按作者与类型统计，检测重复文件</span><button class="btn sm ghost" id="storageBtn">查看</button></div>
-      <div class="panel-row"><span class="k">缓存管理</span><span class="v" id="cacheVal">--</span><button class="btn sm ghost" id="cacheRefresh">刷新</button></div>
-      <div class="panel-row" style="border-top:0"><span class="k" style="width:200px">清理缓存</span><span class="v">${''}</span>
-        <button class="btn sm ghost" data-cache="thumbs">缩略图</button>
-        <button class="btn sm ghost" data-cache="avatars">头像</button>
-        <button class="btn sm ghost" data-cache="music">音乐</button>
-        <button class="btn sm ghost" data-cache="transcode">转码</button></div>
-      <div class="panel-row"><span class="k">备份与恢复</span><span class="v" id="backupVal">--</span><button class="btn sm" id="backupBtn">立即备份</button><button class="btn sm ghost" id="restoreBtn">恢复</button><button class="btn sm ghost" id="backupTimeline">时间线</button></div>
-      <div id="backupList" style="padding:2px 18px 12px"></div>
-      <div class="panel-row"><span class="k">回收站</span><span class="v" id="trashVal">--</span><button class="btn sm ghost" id="trashBtn">打开</button></div>
-      <div class="panel-row"><span class="k">自动备份</span><span class="v" id="autoBackupVal">--</span><button class="btn sm ghost" id="autoBackupBtn">切换</button>
-        <select class="select" id="backupHours"><option value="6">每 6 小时</option><option value="24">每天</option><option value="72">每 3 天</option><option value="168">每周</option></select>
-        <select class="select" id="backupKeep"><option value="5">保留 5 份</option><option value="10">保留 10 份</option><option value="20">保留 20 份</option></select></div>
-      <div class="panel-row"><span class="k">文案导出</span><span class="v">导出全部作品的文案与抖音链接</span><button class="btn sm ghost" id="exportDescBtn">导出</button></div>
-      <div class="panel-row"><span class="k">导出 CSV</span><span class="v">作品 / 作者 / 观看记录</span><button class="btn sm ghost" data-csv="works">作品</button><button class="btn sm ghost" data-csv="authors">作者</button><button class="btn sm ghost" data-csv="watch">观看</button></div>
-      <div class="panel-row"><span class="k">搜索历史</span><span class="v" id="histVal">--</span><button class="btn sm ghost" id="histClear">清空</button></div>
-    </div></div>
-
-    <div class="${csec('adv')}" data-sec="adv"><div class="panel" style="margin-top:10px">
-      <div class="panel-row"><span class="k">任务中心</span><span class="v">扫描 / 同步 / 置顶 / 查重 / 备份的进度与取消</span><button class="btn sm ghost" id="taskOpen">打开</button></div>
-      <div class="panel-row"><span class="k">运行错误</span><span class="v" id="errVal">--</span><button class="btn sm ghost" id="errBtn">刷新</button><button class="btn sm ghost" id="errOpenBtn">定位日志</button><button class="btn sm ghost" id="errClearBtn">清空</button></div>
-      <div id="errList" style="padding:0 18px 12px"></div>
-      <div class="panel-row"><span class="k">日志查看器</span><span class="v">内置 tail + 过滤 + 复制，不用再去文件夹</span><button class="btn sm ghost" id="logViewBtn">打开</button></div>
-      <div class="panel-row"><span class="k">采集看板</span><span class="v">扫描成功率 / 耗时趋势 / 抖音通道状态</span><button class="btn sm ghost" id="dashBtn">打开</button></div>
-    </div></div>
+    </div>
   </div>`;
-  // 设置分组：只有外观组默认展开，避免一屏塞满
+  // 设置分组切换
   $$('[data-sec-btn]').forEach((b) => b.onclick = () => {
     settingsSec = b.dataset.secBtn;
     $$('[data-sec-btn]').forEach((x) => x.classList.toggle('on', x === b));
-    $$('[data-sec]').forEach((s) => s.classList.toggle('hidden', s.dataset.sec !== b.dataset.secBtn));
+    $$('[data-sec]').forEach((secEl) => secEl.classList.toggle('hidden', secEl.dataset.sec !== b.dataset.secBtn));
+    const host = $('#page');
+    if (host) host.scrollTop = 0;
   });
   // 采集设置：改动即保存
   const csPatch = () => ({
@@ -185,8 +229,13 @@ async function renderSettings() {
   });
   $$('[data-sec="collect"] input, [data-sec="collect"] select').forEach((el) => el.addEventListener('change', async () => {
     const r = await window.idy.collectSettings(csPatch()).catch(() => null);
-    if (r && $('#csByQuarter')) $('#csByQuarter').checked = !!r.byQuarter;   // 不分年时季度会被强制关掉
+    if (r && $('#csByQuarter')) {
+      $('#csByQuarter').checked = !!r.byQuarter;   // 不分年时季度会被强制关掉
+      $('#csByQuarter').disabled = !r.byYear;
+      if ($('#csGap') && document.activeElement !== $('#csGap')) $('#csGap').value = r.gap;
+    }
   }));
+  $('#csByQuarter').disabled = !cs.byYear;
   $('#dataDirBtn').onclick = () => window.idy.reveal(STATE.dataDir);
   $('#shortcutBtn').onclick = () => showHelp();
   $('#healthBtn').onclick = () => { location.hash = '#/health'; };
@@ -210,7 +259,7 @@ async function renderSettings() {
   const showCache = async () => {
     const c = await window.idy.cacheStats().catch(() => null);
     if (!c || !$('#cacheVal')) return;
-    $('#cacheVal').textContent = `缩略图 ${fmtBytes(c.thumbs.bytes)} / 头像 ${fmtBytes(c.avatars.bytes)} / 音乐 ${fmtBytes(c.music.bytes)} / 转码 ${fmtBytes(c.transcode.bytes)}`;
+    $('#cacheVal').textContent = `缩略图 ${fmtBytes(c.thumbs.bytes)} · 头像 ${fmtBytes(c.avatars.bytes)} · 音乐 ${fmtBytes(c.music.bytes)} · 转码 ${fmtBytes(c.transcode.bytes)}`;
   };
   showCache();
   $('#cacheRefresh').onclick = showCache;
@@ -223,7 +272,8 @@ async function renderSettings() {
   const showBackupPolicy = async () => {
     const p = await window.idy.backupPolicy().catch(() => null);
     if (!p || !$('#autoBackupVal')) return;
-    $('#autoBackupVal').textContent = `${p.on ? '开启' : '关闭'} · 每 ${p.hours} 小时${p.last ? ' · 上次 ' + new Date(p.last).toLocaleString() : ''}`;
+    setSw('#autoBackupBtn', p.on);
+    $('#autoBackupVal').textContent = `${p.on ? '已开启' : '已关闭'} · 每 ${p.hours} 小时${p.last ? ' · 上次 ' + new Date(p.last).toLocaleString() : ''}`;
     $('#backupHours').value = String(p.hours);
     $('#backupKeep').value = String(p.keep);
   };
@@ -231,12 +281,16 @@ async function renderSettings() {
   $('#autoBackupBtn').onclick = async () => {
     const p = await window.idy.backupPolicy().catch(() => null);
     await window.idy.backupPolicy({ on: !(p && p.on) });
-    showBackupPolicy();
+    await showBackupPolicy();
     toast(p && p.on ? '已关闭自动备份' : '已开启自动备份');
   };
   $('#backupHours').onchange = async (e) => { await window.idy.backupPolicy({ hours: Number(e.target.value) }); showBackupPolicy(); };
   $('#backupKeep').onchange = async (e) => { await window.idy.backupPolicy({ keep: Number(e.target.value) }); showBackupPolicy(); };
-  $('#themeRow').onclick = toggleTheme;
+  $('#themeRow').onclick = () => {
+    toggleTheme();
+    setSw('#themeRow', document.documentElement.dataset.theme === 'dark');
+    toast('已切换主题');
+  };
   $('#setLogin').onclick = async () => {
     if (dy.loggedIn) { await window.idy.dyLogout(); toast('已退出抖音账号'); return renderRoute(); }
     const btn = $('#setLogin');
@@ -264,19 +318,33 @@ async function renderSettings() {
     const rows = await window.idy.dyProbe();
     const okN = rows.filter((r) => r.ok).length;
     $('#probeVal').textContent = `${okN} / ${rows.length} 可用`;
-    $('#probeList').innerHTML = rows.map((r) => `<div class="probe-row">
+    $('#probeList').innerHTML = rows.map((r) => `<div class="hc-row">
       <span class="probe-dot ${r.ok ? 'ok' : r.needsLogin ? 'lock' : 'bad'}"></span>
-      <span style="flex:0 0 210px">${esc(r.label)}</span>
+      <span class="k" style="flex:0 0 210px">${esc(r.label)}</span>
       <span class="${r.ok ? '' : 'muted'}" style="flex:1">${esc(r.note || (r.ok ? '可用' : r.needsLogin ? '需登录' : '失败'))}</span>
-      <span class="muted">${r.ok ? '已通' : r.needsLogin ? '待登录' : '异常'}</span></div>`).join('');
+      <span class="pill ${r.ok ? 'ok' : r.needsLogin ? 'warn' : 'bad'}">${r.ok ? '已通' : r.needsLogin ? '待登录' : '异常'}</span></div>`).join('');
     btn.disabled = false; btn.textContent = '重新检测';
   };
+  // 同步进度：只在设置页存在时更新，避免跳走后报错
+  window.idy.onDyProgress((p) => {
+    const v = $('#setDyVal');
+    if (!v) return;
+    if (p.phase === 'progress') v.textContent = `同步中 ${p.done}/${p.total} · 已回填 ${p.works} 条 · 当前 ${p.current || ''}`;
+    if (p.phase === 'done') v.textContent = p.stopped ? '已停止' : `同步完成 · 回填 ${p.works || 0} 条`;
+    if (p.phase === 'error') v.textContent = '同步失败：' + p.message;
+  });
   $('#dySyncAll').onclick = async () => {
-    $('#dySyncAll').disabled = true;
-    $('#dySyncAll').textContent = '同步中…';
+    const btn = $('#dySyncAll');
+    btn.disabled = true; btn.textContent = '同步中…';
     $('#dyStop').classList.remove('hidden');
-    await window.idy.dySync();
-    toast('已开始同步抖音数据，可在后台运行');
+    if ($('#setDyVal')) $('#setDyVal').textContent = '准备同步…';
+    const r = await window.idy.dySync().catch((e) => ({ error: e.message }));
+    if (!$('#dySyncAll')) return;
+    btn.disabled = false; btn.textContent = '采集/更新';
+    $('#dyStop').classList.add('hidden');
+    if (r && r.error) toast('同步失败：' + r.error);
+    else if (r && r.started === false) toast(r.reason || '同步已在进行中');
+    else if ($('#setDyVal') && !(r && r.stopped)) $('#setDyVal').textContent = '同步完成 · 上次 ' + new Date().toLocaleString();
   };
   $('#dyStop').onclick = async () => {
     await window.idy.dySyncStop();
@@ -285,18 +353,18 @@ async function renderSettings() {
   };
   const showMusicStats = async () => {
     const st = await window.idy.musicStats().catch(() => null);
-    if (!st) return;
+    if (!st || !$('#musicVal')) return;
     $('#musicVal').textContent = `${st.ok} / ${st.withId} 个图集已有音乐（${st.nopay} 个原声版权受限、${st.gone} 个作品已删、${st.nomusic} 个模板无音频）`;
   };
   showMusicStats();
+  window.idy.onMusicProgress((p) => { if ($('#musicVal')) $('#musicVal').textContent = `已处理 ${p.done}/${p.total} · 成功 ${p.ok} · 跳过 ${p.fail}`; });
   $('#musicBtn').onclick = async () => {
     const btn = $('#musicBtn');
     btn.disabled = true; btn.textContent = '采集中…';
     $('#musicStopBtn').classList.remove('hidden');
     $('#musicVal').textContent = '正在逐个拉取图集原声…';
-    const onProg = (p) => { $('#musicVal').textContent = `已处理 ${p.done}/${p.total} · 成功 ${p.ok} · 跳过 ${p.fail}`; };
-    window.idy.onMusicProgress(onProg);
     await window.idy.musicCollect().catch(() => null);
+    if (!$('#musicBtn')) return;
     btn.disabled = false; btn.textContent = '重新采集';
     $('#musicStopBtn').classList.add('hidden');
     await showMusicStats();
@@ -308,17 +376,17 @@ async function renderSettings() {
     $('#pinsStop').classList.remove('hidden');
     $('#pinsVal').textContent = '准备中…（每位作者间隔 8 秒，已完成的自动跳过）';
     window.idy.onPinsProgress((p) => {
-      $('#pinsVal').textContent = `${p.done}/${p.total} · ${p.name || ''}${p.reason ? ' · ' + p.reason : ''} · 已补 ${p.tops} 条置顶${p.failed ? ' · 失败 ' + p.failed : ''}`;
+      if ($('#pinsVal')) $('#pinsVal').textContent = `${p.done}/${p.total} · ${p.name || ''}${p.reason ? ' · ' + p.reason : ''} · 已补 ${p.tops} 条置顶${p.failed ? ' · 失败 ' + p.failed : ''}`;
     });
     const r = await window.idy.dySyncPins().catch((e) => ({ error: e.message }));
+    if (!$('#pinsBtn')) return;
     btn.disabled = false; btn.textContent = '补齐置顶';
     $('#pinsStop').classList.add('hidden');
-    if (!r || r.error) return toast('补齐失败：' + ((r && r.error) || ''));
+    if (!r || r.error) { $('#pinsVal').textContent = '失败：' + ((r && r.error) || ''); return toast('补齐失败：' + ((r && r.error) || '')); }
     const fails = (r.failures || []).slice(0, 4).map((f) => f.name + '：' + f.reason).join('；');
     $('#pinsVal').textContent = `完成 ${r.ok}/${r.total} 位作者，共 ${r.tops} 条置顶${r.failed ? `；失败 ${r.failed} 位` : ''}${fails ? '。原因：' + fails : ''}`;
     toast(r.failed ? `有 ${r.failed} 位作者失败，详情见设置页` : '作者置顶已补齐');
     await refreshState();
-    renderRoute();
   };
   $('#pinsBulk').onclick = async () => {
     const txt = await askText('批量粘贴作者主页链接', {
@@ -330,18 +398,22 @@ async function renderSettings() {
     const r = await window.idy.dySetSecBulk(txt).catch((e) => ({ ok: false, error: e.message }));
     if (!r || !r.ok) return toast((r && r.error) || '没识别到链接');
     const un = (r.unmatched || []).map((x) => x.nick).join('、');
-    $('#pinsVal').textContent = `已认领 ${r.matched.length} 位作者${un ? '，对不上名字：' + un : ''}。点了「补齐置顶」才会写入。`;
+    if ($('#pinsVal')) $('#pinsVal').textContent = `已认领 ${r.matched.length} 位作者${un ? '，对不上名字：' + un : ''}。点了「补齐置顶」才会写入。`;
     toast(`认领 ${r.matched.length} 位`);
   };
   $('#pinsStop').onclick = async () => { await window.idy.dyPinsStop(); toast('已请求停止，当前作者处理完即停'); };
-  $('#rebuildBtn').onclick = async () => {    if (!confirm('重建索引会重新扫描素材目录，期间可继续浏览。继续？')) return;
-    await window.idy.scan();
+  // 扫描类动作：主进程会跑完整段扫描，界面不能 await 卡住，进度由全局扫描条显示
+  $('#rebuildBtn').onclick = () => {
+    if (!confirm('重建索引会重新扫描素材目录，期间可继续浏览。继续？')) return;
     toast('已开始重建索引');
+    window.idy.scan('full').then(() => refreshState()).catch((e) => toast('重建失败：' + e.message));
   };
   const showAuto = async () => {
     const r = await window.idy.autoScan().catch(() => null);
     autoScan = !!(r && r.on);
-    $('#autoVal').textContent = autoScan ? '每 30 分钟自动扫一次新文件' : '关闭';
+    if (!$('#autoVal')) return;
+    $('#autoVal').textContent = autoScan ? '开启 · 每 30 分钟自动扫一次新文件' : '已关闭';
+    setSw('#autoBtn', autoScan);
   };
   showAuto();
   $('#autoBtn').onclick = async () => {
@@ -352,10 +424,11 @@ async function renderSettings() {
   $('#thumbBtn').onclick = async () => {
     $('#thumbVal').textContent = '预热中…';
     $('#thumbStopBtn').classList.remove('hidden');
-    // 进度由全局 onThumbs 统一刷新（这里再注册会顶掉全局监听，页头就不动了）
     const r = await window.idy.prewarmThumbs().catch(() => null);
-    if (r && r.running) toast('封面预热已在运行，进度见页头');
-    else $('#thumbStopBtn').classList.add('hidden');
+    if (!$('#thumbBtn')) return;
+    $('#thumbStopBtn').classList.add('hidden');
+    if (r && r.running) { toast('封面预热已在运行，进度见页头'); return; }
+    if (r) $('#thumbVal').textContent = r.total ? `本轮完成 ${r.done} / ${r.total}` : '已完成（无缺失封面）';
   };
   $('#thumbStopBtn').onclick = async () => { await window.idy.thumbsStop(); toast('已请求停止预热'); };
   $$('[data-csv]').forEach((b) => b.onclick = async () => {
@@ -364,17 +437,17 @@ async function renderSettings() {
   });
   const showErrs = async () => {
     const e = await window.idy.errorsRecent().catch(() => ({ last: [], blocked: 0 }));
+    if (!$('#errVal')) return;
     const last = (e.last || []).slice(-8).reverse();
-    // 连轮转文件一起统计，否则刚轮转完会显示「0 条」
     $('#errVal').textContent = `主进程错误 ${e.runtime || '0 条'}（${e.files || 0} 个日志文件 / ${fmtBytes(e.bytes || 0)}） · 深链拦截 ${e.blocked || 0} 次`;
-    $('#errList').innerHTML = last.length ? last.map((m) => `<div class="probe-row"><span class="probe-dot bad"></span>
+    $('#errList').innerHTML = last.length ? last.map((m) => `<div class="hc-row"><span class="probe-dot bad"></span>
       <span style="flex:1;word-break:break-all" class="muted">${esc(m).slice(0, 260)}</span></div>`).join('') : '<div class="muted" style="padding:6px 0">没有崩溃或异常记录</div>';
   };
   showErrs();
   $('#errBtn').onclick = showErrs;
-
   const showBackups = async () => {
     const list = await window.idy.backupList().catch(() => []);
+    if (!$('#backupVal')) return;
     $('#backupVal').textContent = list.length ? `已有 ${list.length} 份，最新 ${new Date(list[0].at).toLocaleString()}` : '暂无备份';
   };
   showBackups();
@@ -428,11 +501,14 @@ async function renderSettings() {
   // 文件监听
   const showWatch = async () => {
     const r = await window.idy.watchFilesGet().catch(() => ({ on: false, supported: false }));
-    $('#watchVal').textContent = !r.supported ? '当前平台不支持递归监听' : (r.on ? '开启 · 素材变化后 2.5 秒自动增量' : '关闭');
+    if (!$('#watchVal')) return;
+    $('#watchVal').textContent = !r.supported ? '当前平台不支持递归监听' : (r.on ? '开启 · 素材变化后 2.5 秒自动增量' : '已关闭');
     $('#watchBtn').disabled = !r.supported;
+    setSw('#watchBtn', r.on);
   };
   showWatch();
-  $('#watchBtn').onclick = async (e) => {
+  $('#watchBtn').onclick = async () => {
+    if ($('#watchBtn').disabled) return;
     const on = await window.idy.watchFiles(!((await window.idy.watchFilesGet()).on)).catch(() => false);
     toast(on ? '已开启文件监听' : '已关闭文件监听');
     showWatch();
@@ -440,7 +516,9 @@ async function renderSettings() {
   // 自动追更下载
   const showAutoDl = async () => {
     const r = await window.idy.autoDownload().catch(() => ({ on: false }));
-    $('#autoDlVal').textContent = r.on ? '开启 · 检查更新时自动下载新作品（最多 5 条/作者）' : '关闭 · 只提示不下载';
+    if (!$('#autoDlVal')) return;
+    $('#autoDlVal').textContent = r.on ? '开启 · 追更时自动下载新作品（最多 5 条/作者）' : '关闭 · 只提示不下载';
+    setSw('#autoDlBtn', r.on);
   };
   showAutoDl();
   $('#autoDlBtn').onclick = async () => {
@@ -458,27 +536,17 @@ async function renderSettings() {
   $('#trashBtn').onclick = () => { location.hash = '#/trash'; };
   const showTrash = async () => {
     const r = await window.idy.trashList({ limit: 1 }).catch(() => ({ total: 0 }));
-    $('#trashVal').textContent = r.total ? `${r.total} 条待清理（30 天后自动清）` : '空';
+    if ($('#trashVal')) $('#trashVal').textContent = r.total ? `${r.total} 条待清理（30 天后自动清）` : '空';
   };
   showTrash();
   $('#logViewBtn').onclick = () => { location.hash = '#/logs'; };
   $('#dashBtn').onclick = () => { location.hash = '#/dashboard'; };
   $$('[data-accent]').forEach((el) => el.onclick = () => {
     const c = el.dataset.accent;
-    if (c) document.documentElement.style.setProperty('--red', c);
-    else document.documentElement.style.removeProperty('--red');
+    applyAccent(c);
     try { c ? localStorage.setItem('idy-accent', c) : localStorage.removeItem('idy-accent'); } catch { }
     $$('[data-accent]').forEach((x) => x.classList.toggle('on', x === el));
     toast('主题色已更新');
-  });
-  $$('[data-font]').forEach((el) => el.onclick = () => {
-    const v = Number(el.dataset.font);
-    const pct = v < 0 ? 92 : v > 0 ? 110 : 100;
-    document.documentElement.style.fontSize = pct === 100 ? '' : (pct / 100 * 16) + 'px';
-    try { localStorage.setItem('idy-font', String(pct)); } catch { }
-    const fv = $('#fontVal');
-    if (fv) fv.textContent = pct + '%';
-    toast('字号：' + pct + '%');
   });
   $('#backupBtn').onclick = async () => {
     const r = await window.idy.backupCreate().catch(() => null);
@@ -504,10 +572,10 @@ async function renderSettings() {
     if (!r.ok) return toast('设置失败：' + (r.error || ''));
     await refreshState();
     toast('素材目录已更新，正在重建索引');
-    await window.idy.scan('full');
+    window.idy.scan('full').then(() => refreshState()).catch((e) => toast('重建失败：' + e.message));
     renderRoute();
   };
-  $('#scanIncBtn').onclick = async () => { await window.idy.scan('incremental'); toast('已开始增量更新'); };
+  $('#scanIncBtn').onclick = () => { toast('已开始增量更新（按目录指纹跳过未变化的作者）'); window.idy.scan('incremental').then(() => refreshState()).catch((e) => toast('增量更新失败：' + e.message)); };
   $('#repairBtn').onclick = () => { location.hash = '#/repair'; };
   $('#storageBtn').onclick = () => { location.hash = '#/storage'; };
   $('#exportDescBtn').onclick = async () => {
@@ -517,25 +585,27 @@ async function renderSettings() {
   const showHist = () => {
     try {
       const h = JSON.parse(localStorage.getItem('idy-search-hist') || '[]');
-      $('#histVal').textContent = h.length ? h.slice(0, 4).join(' / ') + (h.length > 4 ? '…' : '') : '暂无';
-    } catch { $('#histVal').textContent = '暂无'; }
+      if ($('#histVal')) $('#histVal').textContent = h.length ? h.slice(0, 4).join(' / ') + (h.length > 4 ? '…' : '') : '暂无';
+    } catch { if ($('#histVal')) $('#histVal').textContent = '暂无'; }
   };
   showHist();
   $('#histClear').onclick = () => { localStorage.removeItem('idy-search-hist'); loadSearchHist(); showHist(); toast('已清空搜索历史'); };
   const showAutoplay = async () => {
     const r = await window.idy.autoplay().catch(() => ({ on: true }));
     AUTOPLAY = !!(r && r.on);
-    $('#autoPlayVal').textContent = AUTOPLAY ? '开启（播完自动下一条）' : '关闭';
+    if (!$('#autoPlayVal')) return;
+    $('#autoPlayVal').textContent = AUTOPLAY ? '开启（播完自动下一条）' : '已关闭';
+    setSw('#autoPlayBtn', AUTOPLAY);
   };
   showAutoplay();
   $('#autoPlayBtn').onclick = async () => {
     const r = await window.idy.autoplay(!AUTOPLAY);
     AUTOPLAY = !!(r && r.on);
-    $('#autoPlayVal').textContent = AUTOPLAY ? '开启（播完自动下一条）' : '关闭';
+    $('#autoPlayVal').textContent = AUTOPLAY ? '开启（播完自动下一条）' : '已关闭';
+    setSw('#autoPlayBtn', AUTOPLAY);
     toast(AUTOPLAY ? '已开启自动连播' : '已关闭自动连播');
   };
 }
-
 async function renderSource() {
   const s = STATE.stats;
   $('#page').innerHTML = `<div class="me-wrap" style="max-width:900px"><div class="feed-title"><button class="btn sm ghost page-back-btn" onclick="goBack()">← 返回</button><h2>数据源</h2><div class="desc">本地 Provider · 只读</div></div>

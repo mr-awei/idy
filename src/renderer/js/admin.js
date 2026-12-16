@@ -8,10 +8,10 @@ async function renderCollections() {
   const cols = list.filter((c) => c.kind !== 'tag');
   const tags = list.filter((c) => c.kind === 'tag');
   $('#page').innerHTML = pageShell('合集', '本地整理 · 合集给整本，标签给单条', `<button class="btn sm" id="colNew">＋ 新建合集</button><button class="btn sm ghost" id="tagNew">＋ 新建标签</button>`) +
-    `<div class="vwrap"><div class="col-sec"><h3>合集 ${cols.length}</h3><div class="mix-row" style="flex-wrap:wrap">${cols.map((c) => `
+    `<div class="pg"><div class="set-group-t">合集 ${cols.length}</div><div class="mix-row" style="flex-wrap:wrap">${cols.map((c) => `
       <div class="mix-card" data-col="${c.id}" style="flex:0 0 200px"><div class="cover"><div class="ph">⊞</div></div>
-      <div class="mt">${esc(c.name)} · ${c.count}</div></div>`).join('') || '<div class="muted">还没有合集</div>'}</div></div>
-    <div class="col-sec"><h3>标签 ${tags.length}</h3><div class="tag-row">${tags.map((c) => `<span class="tag-pill" data-col="${c.id}">${esc(c.name)} ${c.count}</span>`).join('') || '<div class="muted">还没有标签</div>'}</div></div></div>`;
+      <div class="mt">${esc(c.name)} · ${c.count}</div></div>`).join('') || '<div class="muted">还没有合集</div>'}</div>
+    <div class="set-group-t">标签 ${tags.length}</div><div class="tag-row">${tags.map((c) => `<span class="tag-pill" data-col="${c.id}">${esc(c.name)} ${c.count}</span>`).join('') || '<div class="muted">还没有标签</div>'}</div></div>`;
   $('#colNew').onclick = async () => {
     const name = await askText('新建合集', { placeholder: '例如：骑行合集', hint: '合集给整本，标签给单条作品' });
     if (!name) return;
@@ -81,24 +81,26 @@ async function renderStats(rangeDays = 14) {
   $('#page').innerHTML = pageShell('观看统计', '本地累计 · 记录来自实际播放', `<div class="chips" style="margin:0">
       ${[[7, '7 天'], [14, '14 天'], [30, '30 天'], [90, '90 天'], [3650, '全部']].map(([d, label]) => `<div class="chip ${Number(rangeDays) === d ? 'active' : ''}" data-range="${d}">${label}</div>`).join('')}
     </div><button class="btn sm ghost" id="stCsv">导出 CSV</button>`) +
-    `<div class="me-wrap" style="max-width:960px">
+    `<div class="pg">
       <div class="stat-grid-lg">
         <div class="cell"><b>${fmtCount(s.watched)}</b><span>看过作品（全部）</span></div>
         <div class="cell"><b>${fmtCount(s.finished)}</b><span>完整看完</span></div>
         <div class="cell"><b>${Math.round((s.totalMs || 0) / 60000)}</b><span>累计分钟（全部）</span></div>
         <div class="cell"><b>${days.reduce((n, d) => n + d.n, 0)}</b><span>区间内观看</span></div>
       </div>
-      <div class="panel"><div class="panel-row"><span class="k">按天观看</span><span class="v">${days.length ? '最近 ' + days.length + ' 天有记录' : ''}</span></div>
-        <div class="bars" style="padding:0 18px 14px">
+      <div class="panel"><div class="panel-hd"><span class="t">按天观看</span><span class="s">${days.length ? '最近 ' + days.length + ' 天有记录' : '暂无记录'}</span></div>
+        <div class="bars" style="padding:12px 18px 16px">
           ${days.slice(-10).map((d) => `<div class="bar-row"><span>${new Date(d.day).toLocaleDateString()}</span><div class="bar-track"><div class="bar-fill" style="width:${Math.round(d.n / maxN * 100)}%"></div></div><span>${d.n} 条</span></div>`).join('') || '<div class="muted">暂无记录</div>'}
         </div>
       </div>
-      <div class="panel"><div class="panel-row"><span class="k">类型分布</span></div><div class="bars" style="padding:0 18px 14px">
+      <div class="grid-2">
+      <div class="panel"><div class="panel-hd"><span class="t">类型分布</span></div><div class="bars" style="padding:12px 18px 16px">
         ${['video', 'album'].map((k) => `<div class="bar-row"><span>${k === 'video' ? '视频' : '图集'}</span><div class="bar-track"><div class="bar-fill" style="width:${Math.round((kinds[k] || 0) / kN * 100)}%"></div></div><span>${kinds[k] || 0}</span></div>`).join('')}
       </div></div>
-      <div class="panel"><div class="panel-row"><span class="k">看得最多的作者</span></div><div class="bars" style="padding:0 18px 14px">
+      <div class="panel"><div class="panel-hd"><span class="t">看得最多的作者</span></div><div class="bars" style="padding:12px 18px 16px">
         ${(s.topAuthors || []).map((a) => `<div class="bar-row"><span data-author-link="${1}" class="muted" style="overflow:hidden;text-overflow:ellipsis">${esc(a.name)}</span><div class="bar-track"><div class="bar-fill" style="width:${Math.round(a.n / Math.max(1, s.topAuthors[0].n) * 100)}%"></div></div><span>${a.n}</span></div>`).join('') || '<div class="muted">暂无</div>'}
       </div></div>
+      </div>
     </div>`;
   $('#stCsv').onclick = async () => { const r = await window.idy.exportCsv('watch'); toast(!r ? '已取消导出' : '已导出 ' + r.n + ' 条：' + r.path); };
   $$('[data-range]').forEach((c) => c.onclick = () => renderStats(Number(c.dataset.range)));
@@ -111,7 +113,7 @@ async function renderTrash() {
   page.innerHTML = pageShell('回收站', '软删除只改索引，磁盘文件不动 · 30 天后自动清记录',
     `<span class="muted">${fmtCount(r.total || 0)} 条</span>
      <button class="btn sm ghost" id="trashPurge">清空回收站</button>`, true) +
-    `<div class="vwrap"><div class="panel" id="trashList"></div></div>`;
+    `<div class="pg"><div class="panel" id="trashList"></div></div>`;
   const box = $('#trashList');
   box.innerHTML = r.items.length ? r.items.map((w) => `<div class="panel-row">
       <img src="idy://thumb/${w.id}" style="width:56px;height:74px;border-radius:5px;object-fit:cover;flex:0 0 56px" onerror="this.style.visibility='hidden'">
@@ -152,21 +154,22 @@ async function renderDashboard() {
   const maxMs = Math.max(1, ...t.items.map((x) => x.ms));
   const rate = t.total ? Math.round((t.ok / t.total) * 100) : 0;
   $('#page').innerHTML = pageShell('采集看板', '扫描成功率 / 耗时 / 抖音通道状态', `<button class="btn sm ghost" id="dbRefresh">刷新</button>`, true) +
-    `<div class="me-wrap" style="max-width:1000px">
+    `<div class="pg">
       <div class="stat-grid-lg">
         <div class="cell"><b>${rate}%</b><span>扫描成功率（近 ${t.total} 次）</span></div>
         <div class="cell"><b>${t.avgMs ? (t.avgMs / 1000).toFixed(1) + 's' : '--'}</b><span>平均耗时</span></div>
         <div class="cell"><b>${fmtCount(d.stats.works || 0)}</b><span>本地作品</span></div>
         <div class="cell"><b>${fmtCount(d.backup.count || 0)}</b><span>备份份数</span></div>
       </div>
-      <div class="panel"><div class="panel-row"><span class="k">每次扫描耗时</span><span class="v">绿=成功 灰=中断/失败</span></div>
-        <div class="bars" style="padding:0 18px 14px">
+      <div class="panel"><div class="panel-hd"><span class="t">每次扫描耗时</span><span class="s">绿=成功 灰=中断/失败</span></div>
+        <div class="bars" style="padding:12px 18px 16px">
           ${t.items.length ? t.items.map((x) => `<div class="bar-row"><span>${new Date(x.at).toLocaleDateString()}</span>
             <div class="bar-track"><div class="bar-fill" style="width:${Math.round(x.ms / maxMs * 100)}%;background:${x.status === 'ok' ? '' : '#98a2b3'}"></div></div>
             <span>${(x.ms / 1000).toFixed(1)}s · ${x.works} 条</span></div>`).join('') : '<div class="muted">还没有扫描记录</div>'}
         </div>
       </div>
       <div class="panel">
+        <div class="panel-hd"><span class="t">运行状态</span></div>
         <div class="panel-row"><span class="k">抖音通道</span><span class="v">${d.dy.busy ? '繁忙（队列 ' + d.dy.pending + '）' : '空闲'} · 参数版本 ${d.dy.version}${d.dy.badStreak ? ' · 连续失败 ' + d.dy.badStreak : ''}</span></div>
         <div class="panel-row"><span class="k">上次备份</span><span class="v">${d.backup.last ? new Date(d.backup.last).toLocaleString() : '尚未备份'}</span></div>
         <div class="panel-row"><span class="k">抖音数据同步</span><span class="v">${d.dy.syncedAt ? new Date(d.dy.syncedAt).toLocaleString() : '尚未同步'}</span></div>
@@ -178,11 +181,11 @@ async function renderDashboard() {
 /* ---------- 日志查看器 ---------- */
 async function renderLogs() {
   const page = $('#page');
-  page.innerHTML = pageShell('运行日志', '主进程异常与深链拦截 · 只显示尾部', `<input id="logQ" placeholder="过滤关键词" style="width:180px">
+  page.innerHTML = pageShell('运行日志', '主进程异常与深链拦截 · 只显示尾部', `<input id="logQ" class="ipt" placeholder="过滤关键词" style="width:180px">
     <button class="btn sm ghost" id="logRefresh">刷新</button>
     <button class="btn sm ghost" id="logCopy">复制</button>
     <button class="btn sm ghost" id="logClear">清空</button>`, true) +
-    `<div class="vwrap"><pre class="log-box" id="logBox"></pre></div>`;
+    `<div class="pg"><pre class="log-box" id="logBox" style="margin-top:12px"></pre></div>`;
   let raw = [];
   const paint = () => {
     const q = ($('#logQ').value || '').trim().toLowerCase();
@@ -209,26 +212,26 @@ async function renderRepair() {
   const authors = data.authors || [];
   const missing = data.missingPinned || [];
   $('#page').innerHTML = pageShell('账号修复中心', '缺 SEC_UID / 缺头像 / 置顶未同步，集中处理', '', true) +
-    `<div class="me-wrap" style="max-width:1000px">
-      <div class="panel"><div class="panel-row"><span class="k">待修复作者</span><span class="v">${authors.length} 位</span>
-        <button class="btn sm" id="repairPins">补齐置顶</button></div>
-        ${authors.length ? `<div style="padding:0 18px 14px">${authors.map((a) => `
-          <div class="panel-row" style="border-top:1px solid var(--line);padding:10px 0">
-            <span class="k" style="min-width:170px">${esc(a.name)}${a.dyName ? ` <span class="muted">(${esc(a.dyName)})</span>` : ''}</span>
+    `<div class="pg">
+      <div class="panel"><div class="panel-hd"><span class="t">待修复作者</span><span class="s">${authors.length} 位</span>
+        <div class="acts"><button class="btn sm" id="repairPins">补齐置顶</button></div></div>
+        ${authors.length ? `<div class="panel-bd" style="padding-top:2px">${authors.map((a) => `
+          <div class="hc-row">
+            <span class="k">${esc(a.name)}${a.dyName ? ` <span class="muted">(${esc(a.dyName)})</span>` : ''}</span>
             <span class="v">${a.issues.map((x) => `<span class="tag-pill">${esc(x)}</span>`).join(' ')}</span>
-            <button class="btn sm ghost" data-repair-input="${a.id}" data-name="${esc(a.name)}">填链接</button>
-            <button class="btn sm ghost" data-repair-search="${a.id}" data-name="${esc(a.name)}">搜候选</button>
-          </div>`).join('')}</div>` : '<div class="muted" style="padding:0 18px 14px">全部作者状态正常</div>'}
+            <span class="acts"><button class="btn sm ghost" data-repair-input="${a.id}" data-name="${esc(a.name)}">填链接</button>
+            <button class="btn sm ghost" data-repair-search="${a.id}" data-name="${esc(a.name)}">搜候选</button></span>
+          </div>`).join('')}</div>` : '<div class="panel-bd muted" style="padding-top:8px">全部作者状态正常</div>'}
       </div>
-      <div class="panel" style="margin-top:16px"><div class="panel-row"><span class="k">本地缺失的置顶作品</span><span class="v">${missing.length} 条</span>
-        <button class="btn sm ghost" id="repairAvatars">补全部头像</button></div>
-        ${missing.length ? `<div style="padding:0 18px 14px">${missing.slice(0, 50).map((m) => `
-          <div class="panel-row" style="border-top:1px solid var(--line);padding:9px 0">
-            <span class="k" style="min-width:170px">${esc(m.authorName)}</span>
+      <div class="panel"><div class="panel-hd"><span class="t">本地缺失的置顶作品</span><span class="s">${missing.length} 条</span>
+        <div class="acts"><button class="btn sm ghost" id="repairAvatars">补全部头像</button></div></div>
+        ${missing.length ? `<div class="panel-bd" style="padding-top:2px">${missing.slice(0, 50).map((m) => `
+          <div class="hc-row">
+            <span class="k">${esc(m.authorName)}</span>
             <span class="v muted">${esc(m.awemeId)}</span>
-            <button class="btn sm" data-open-video="${esc(m.awemeId)}">打开原片</button>
-            <button class="btn sm ghost" data-copy-video="${esc(m.url)}">复制链接</button>
-          </div>`).join('')}</div>` : '<div class="muted" style="padding:0 18px 14px">没有缺失的置顶作品</div>'}
+            <span class="acts"><button class="btn sm" data-open-video="${esc(m.awemeId)}">打开原片</button>
+            <button class="btn sm ghost" data-copy-video="${esc(m.url)}">复制链接</button></span>
+          </div>`).join('')}</div>` : '<div class="panel-bd muted" style="padding-top:8px">没有缺失的置顶作品</div>'}
       </div>
     </div>`;
   // 每个动作都要有明确反馈：之前异常被吞掉，看起来就是「点了没反应」
@@ -253,10 +256,27 @@ async function renderRepair() {
     }
   };
 
-  if ($('#repairPins')) $('#repairPins').onclick = (e) => run(e.currentTarget,
-    () => window.idy.dySyncPins(), '已开始补齐置顶，可在设置页查看进度');
-  if ($('#repairAvatars')) $('#repairAvatars').onclick = (e) => run(e.currentTarget,
-    () => window.idy.dyFillAvatars(), '头像补齐任务已提交');
+  if ($('#repairPins')) $('#repairPins').onclick = (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true; btn.textContent = '补齐中…';
+    toast('已开始补齐置顶（每位作者间隔 8 秒，可到设置页看进度）');
+    window.idy.dySyncPins().then((r) => {
+      if (!btn.isConnected) return;
+      if (r && r.ok === false && r.running) { toast('置顶补齐已在进行中，可到设置页看进度'); btn.disabled = false; btn.textContent = '补齐置顶'; return; }
+      toast(r && r.ok !== false ? `置顶补齐完成：${r.ok}/${r.total} 位，补了 ${r.tops || 0} 条` : '补齐失败：' + ((r && r.error) || ''));
+      renderRepair();
+    }).catch((err) => { toast('补齐失败：' + err.message); btn.disabled = false; btn.textContent = '补齐置顶'; });
+  };
+  if ($('#repairAvatars')) $('#repairAvatars').onclick = (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true; btn.textContent = '补齐中…';
+    toast('正在补齐缺失头像…');
+    window.idy.dyFillAvatars().then((r) => {
+      if (r && r.ok === false) toast('补齐失败：' + (r.error || ''));
+      else toast(r && r.total !== undefined ? `已补 ${r.ok} / ${r.total} 位作者头像` : '头像补齐完成');
+      if (btn.isConnected) renderRepair();
+    }).catch((err) => { toast('补齐失败：' + err.message); btn.disabled = false; btn.textContent = '补全部头像'; });
+  };
 
   $$('[data-repair-input]').forEach((b) => b.onclick = async () => {
     let link;
@@ -302,27 +322,29 @@ async function renderStorage() {
   const s = await window.idy.storageStats().catch(() => null);
   if (!s) { $('#page').innerHTML = `<div class="empty"><div class="big">!</div>存储分析失败</div>`; return; }
   $('#page').innerHTML = pageShell('存储分析', '按作者与类型统计，检测重复文件', '', true) +
-    `<div class="me-wrap" style="max-width:1000px">
+    `<div class="pg">
       <div class="stat-grid-lg">
         <div class="cell"><b>${fmtBytes(s.total.bytes)}</b><span>素材总体积</span></div>
         <div class="cell"><b>${fmtCount(s.total.n)}</b><span>作品数</span></div>
         <div class="cell"><b id="dupGroups">…</b><span>重复组</span></div>
         <div class="cell"><b id="dupBytes">…</b><span>可释放空间</span></div>
       </div>
-      <div class="panel"><div class="panel-row"><span class="k">按类型</span></div><div class="bars" style="padding:0 18px 14px">
+      <div class="grid-2">
+      <div class="panel"><div class="panel-hd"><span class="t">按类型</span></div><div class="bars" style="padding:12px 18px 16px">
         ${(s.byKind || []).map((k) => `<div class="bar-row"><span>${k.kind === 'video' ? '视频' : '图集'}</span><div class="bar-track"><div class="bar-fill" style="width:${Math.round(k.bytes / Math.max(1, s.total.bytes) * 100)}%"></div></div><span>${fmtBytes(k.bytes)} · ${k.n} 条</span></div>`).join('')}
       </div></div>
-      <div class="panel"><div class="panel-row"><span class="k">占用最多的作者</span></div><div style="padding:0 18px 14px">
-        ${(s.byAuthor || []).map((a) => `<div class="panel-row" style="border-top:1px solid var(--line);padding:8px 0"><span class="k" style="min-width:170px">${esc(a.name)}</span><span class="v">${a.n} 条 · ${fmtBytes(a.bytes)}</span></div>`).join('') || '<div class="muted">暂无</div>'}
+      <div class="panel"><div class="panel-hd"><span class="t">占用最多的作者</span></div><div class="panel-bd" style="padding-top:2px">
+        ${(s.byAuthor || []).map((a) => `<div class="hc-row"><span class="k">${esc(a.name)}</span><span class="v">${a.n} 条 · ${fmtBytes(a.bytes)}</span></div>`).join('') || '<div class="muted">暂无</div>'}
       </div></div>
-      <div class="panel"><div class="panel-row"><span class="k">最大文件</span></div><div style="padding:0 18px 14px">
-        ${(s.biggest || []).slice(0, 10).map((w) => `<div class="panel-row" style="border-top:1px solid var(--line);padding:8px 0"><span class="k" style="flex:1;overflow:hidden;text-overflow:ellipsis">${esc(w.title || w.author_name)}</span><span class="v">${fmtBytes(w.size)}</span><button class="btn sm ghost" data-work="${w.id}">播放</button></div>`).join('')}
-      </div></div>
-      <div class="panel"><div class="panel-row"><span class="k">精确重复（同文件）</span><span class="v" id="dupState">正在检测…</span><button class="btn sm ghost hidden" id="dupStopBtn">取消检测</button></div>
-        <div id="dupBox" style="padding:0 18px 14px"><div class="muted">按体积分组 → 头/中/尾抽样 sha1 快筛 → 整文件 sha1 确认，后台进行，可随时取消…</div></div>
       </div>
-      <div class="panel"><div class="panel-row"><span class="k">深度查重（视频内容指纹）</span><span class="v" id="nearState">…</span><button class="btn sm" id="nearBtn">开始深度查重</button><button class="btn sm ghost hidden" id="nearStopBtn">取消</button></div>
-        <div id="nearBox" style="padding:0 18px 14px"><div class="muted">每 2 秒抽 1 帧（最多 4 帧）算 dHash 指纹，找出「不同作品 ID、改码率/分辨率/加边角」的同内容视频。指纹缓存在库里，首次要遍历全库（较慢），取消后下次接着算。</div></div>
+      <div class="panel"><div class="panel-hd"><span class="t">最大文件</span><span class="s">前 10 条</span></div><div class="panel-bd" style="padding-top:2px">
+        ${(s.biggest || []).slice(0, 10).map((w) => `<div class="hc-row"><span class="k" style="flex:1;overflow:hidden;text-overflow:ellipsis">${esc(w.title || w.author_name)}</span><span class="v" style="flex:0 0 90px">${fmtBytes(w.size)}</span><span class="acts"><button class="btn sm ghost" data-work="${w.id}">播放</button></span></div>`).join('')}
+      </div></div>
+      <div class="panel"><div class="panel-hd"><span class="t">精确重复（同文件）</span><span class="s" id="dupState">正在检测…</span><div class="acts"><button class="btn sm ghost hidden" id="dupStopBtn">取消检测</button></div></div>
+        <div id="dupBox" class="panel-bd" style="padding-top:2px"><div class="muted">按体积分组 → 头/中/尾抽样 sha1 快筛 → 整文件 sha1 确认，后台进行，可随时取消…</div></div>
+      </div>
+      <div class="panel"><div class="panel-hd"><span class="t">深度查重（视频内容指纹）</span><span class="s" id="nearState">…</span><div class="acts"><button class="btn sm" id="nearBtn">开始深度查重</button><button class="btn sm ghost hidden" id="nearStopBtn">取消</button></div></div>
+        <div id="nearBox" class="panel-bd" style="padding-top:2px"><div class="muted">每 2 秒抽 1 帧（最多 4 帧）算 dHash 指纹，找出「不同作品 ID、改码率/分辨率/加边角」的同内容视频。指纹缓存在库里，首次要遍历全库（较慢），取消后下次接着算。</div></div>
       </div>
     </div>`;
   $$('[data-reveal]').forEach((b) => b.onclick = () => window.idy.reveal(b.dataset.reveal));
@@ -382,12 +404,12 @@ async function renderStorage() {
 async function renderHealth() {
   const page = $('#page');
   page.innerHTML = pageShell('数据体检', '索引 / 缓存 / 日志一次看清，可修的直接修', '', true) +
-    `<div class="me-wrap" style="max-width:1000px"><div class="panel"><div class="panel-row"><span class="k">检查中</span><span class="v"><span class="spin"></span> 正在统计</span></div></div></div>`;
+    `<div class="pg"><div class="panel"><div class="panel-row"><span class="k">检查中</span><span class="v"><span class="spin"></span> 正在统计索引与文件状态…</span></div></div></div>`;
   const h = await window.idy.healthCheck().catch((e) => ({ error: e.message }));
   if (!h || h.error) { page.innerHTML = `<div class="empty"><div class="big">!</div>体检失败：${esc((h && h.error) || '')}</div>`; return; }
   const bad = (n, v) => `<span class="${n ? 'hc-bad' : 'hc-ok'}">${esc(v)}</span>`;
   page.innerHTML = pageShell('数据体检', '索引 / 缓存 / 日志一次看清，可修的直接修', `<button class="btn sm ghost" id="hcAgain">重新体检</button>`, true) +
-    `<div class="me-wrap" style="max-width:1000px">
+    `<div class="pg">
       <div class="stat-grid-lg">
         <div class="cell"><b>${fmtCount(h.total)}</b><span>索引作品</span></div>
         <div class="cell"><b class="${h.missing ? 'hc-bad' : ''}">${h.missing}</b><span>文件缺失</span></div>
@@ -395,29 +417,43 @@ async function renderHealth() {
         <div class="cell"><b>${fmtBytes(h.cacheBytes)}</b><span>缓存占用</span></div>
       </div>
       <div class="panel">
-        <div class="panel-row"><span class="k">数据库完整性</span><span class="v">${bad(h.integrity !== 'ok', h.integrity)}</span></div>
-        <div class="panel-row"><span class="k">最近扫描</span><span class="v">${esc(h.lastScan || '尚未扫描')} · 扫描记录 ${h.scanRuns} 条</span><button class="btn sm ghost" data-hcfix="prune">清理旧记录</button></div>
-        <div class="panel-row"><span class="k">WAL</span><span class="v">${fmtBytes(h.walSize)}</span><button class="btn sm ghost" data-hcfix="maintenance">数据库维护</button></div>
-        <div class="panel-row"><span class="k">索引文件缺失</span><span class="v">${bad(h.missing, h.missing ? h.missing + ' 条（路径不存在）' : '全部正常')}</span><button class="btn sm ghost" id="hcRescan">重建索引</button></div>
-        <div class="panel-row"><span class="k">图集体积</span><span class="v">${bad(h.emptyAlbum, h.emptyAlbum ? h.emptyAlbum + ' 个体积为 0' : '正常')}</span><button class="btn sm ghost" data-hcfix="albumSizes">重算体积</button></div>
-        <div class="panel-row"><span class="k">孤儿图集记录</span><span class="v">${bad(h.orphanImages, h.orphanImages ? h.orphanImages + ' 条' : '正常')}</span><button class="btn sm ghost" data-hcfix="orphans">清理</button></div>
-        <div class="panel-row"><span class="k">视频封面</span><span class="v">${bad(h.noThumb, h.noThumb ? h.noThumb + ' 条没有封面' : '全部有封面')}</span><button class="btn sm ghost" data-hcfix="thumbs">重置封面</button></div>
-        <div class="panel-row"><span class="k">作者 SEC_UID</span><span class="v">${bad(h.noSec, h.noSec ? h.noSec + ' 位缺失' : '全部齐全')}</span><button class="btn sm ghost" id="hcRepair">去修复中心</button></div>
-        <div class="panel-row"><span class="k">观看记录</span><span class="v">${h.watched} 条</span><button class="btn sm ghost" id="hcWipe">清空历史</button></div>
-        <div class="panel-row"><span class="k">回收站</span><span class="v">${bad(h.trash, h.trash ? h.trash + ' 条待清理（30 天后自动清）' : '空')}</span><button class="btn sm ghost" id="hcTrash">查看</button></div>
-        ${h.needsRescan ? `<div class="panel-row"><span class="k">上次扫描中断</span><span class="v">${bad(1, '库可能不完整，建议立即全量重建')}</span><button class="btn sm" data-hcfix="rescan">标记已处理</button></div>` : ''}
-      </div>
-      <div class="panel"><div class="panel-row"><span class="k">建议</span><span class="v">${h.tips.length ? h.tips.length + ' 项' : '一切正常'}</span></div>
-        <div style="padding:2px 18px 14px">${h.tips.length ? h.tips.map((t) => `<div class="hc-row"><span class="probe-dot bad"></span><span class="v">${esc(t)}</span></div>`).join('') : '<div class="muted">没有需要处理的问题</div>'}</div>
-      </div>
-      <div class="panel"><div class="panel-row"><span class="k">缓存明细</span><span class="v">${fmtBytes(h.cacheBytes)}</span><button class="btn sm ghost" id="hcCache">缓存管理</button></div>
-        <div style="padding:2px 18px 14px">
-          ${[['thumbs', '缩略图'], ['avatars', '头像'], ['music', '背景音乐'], ['transcode', '转码产物']].map(([k, label]) => `<div class="hc-row"><span class="k">${label}</span><span class="v">${fmtBytes((h.cache[k] || {}).bytes)} · ${(h.cache[k] || {}).count || 0} 个文件</span><button class="btn sm ghost" data-cache-clear="${k}">清理</button></div>`).join('')}
+        <div class="panel-hd"><span class="t">数据与索引</span><span class="s">${h.missing || h.emptyAlbum || h.orphanImages || h.noThumb || h.noSec ? '有项目需要处理' : '全部正常'}</span></div>
+        <div class="panel-bd" style="padding-top:2px">
+          <div class="hc-row"><span class="k">数据库完整性</span><span class="v">${bad(h.integrity !== 'ok', h.integrity)}</span></div>
+          <div class="hc-row"><span class="k">最近扫描</span><span class="v">${esc(h.lastScan || '尚未扫描')} · 扫描记录 ${h.scanRuns} 条</span><span class="acts"><button class="btn sm ghost" data-hcfix="prune">清理旧记录</button></span></div>
+          <div class="hc-row"><span class="k">WAL</span><span class="v">${fmtBytes(h.walSize)}</span><span class="acts"><button class="btn sm ghost" data-hcfix="maintenance">数据库维护</button></span></div>
+          <div class="hc-row"><span class="k">索引文件缺失</span><span class="v">${bad(h.missing, h.missing ? h.missing + ' 条（路径不存在）' : '全部正常')}</span><span class="acts"><button class="btn sm ghost" id="hcRescan">重建索引</button></span></div>
+          <div class="hc-row"><span class="k">图集体积</span><span class="v">${bad(h.emptyAlbum, h.emptyAlbum ? h.emptyAlbum + ' 个体积为 0' : '正常')}</span><span class="acts"><button class="btn sm ghost" data-hcfix="albumSizes">重算体积</button></span></div>
+          <div class="hc-row"><span class="k">孤儿图集记录</span><span class="v">${bad(h.orphanImages, h.orphanImages ? h.orphanImages + ' 条' : '正常')}</span><span class="acts"><button class="btn sm ghost" data-hcfix="orphans">清理</button></span></div>
+          <div class="hc-row"><span class="k">视频封面</span><span class="v">${bad(h.noThumb, h.noThumb ? h.noThumb + ' 条没有封面' : '全部有封面')}</span><span class="acts"><button class="btn sm ghost" data-hcfix="thumbs">重新获取封面</button></span></div>
+          <div class="hc-row"><span class="k">作者 SEC_UID</span><span class="v">${bad(h.noSec, h.noSec ? h.noSec + ' 位缺失' : '全部齐全')}</span><span class="acts"><button class="btn sm ghost" id="hcRepair">去修复中心</button></span></div>
         </div>
+      </div>
+      <div class="grid-2">
+        <div class="panel">
+          <div class="panel-hd"><span class="t">观看记录与回收站</span></div>
+          <div class="panel-bd" style="padding-top:2px">
+            <div class="hc-row"><span class="k">观看记录</span><span class="v">${h.watched} 条</span><span class="acts"><button class="btn sm ghost" id="hcWipe">清空历史</button></span></div>
+            <div class="hc-row"><span class="k">回收站</span><span class="v">${bad(h.trash, h.trash ? h.trash + ' 条待清理（30 天后自动清）' : '空')}</span><span class="acts"><button class="btn sm ghost" id="hcTrash">查看</button></span></div>
+            ${h.needsRescan ? `<div class="hc-row"><span class="k">上次扫描中断</span><span class="v">${bad(1, '库可能不完整，建议立即全量重建')}</span><span class="acts"><button class="btn sm" data-hcfix="rescan">重新扫描</button></span></div>` : ''}
+          </div>
+        </div>
+        <div class="panel"><div class="panel-hd"><span class="t">缓存明细</span><span class="s">${fmtBytes(h.cacheBytes)}</span><div class="acts"><button class="btn sm ghost" id="hcCache">缓存管理</button></div></div>
+          <div class="panel-bd" style="padding-top:2px">
+            ${[['thumbs', '缩略图'], ['avatars', '头像'], ['music', '背景音乐'], ['transcode', '转码产物']].map(([k, label]) => `<div class="hc-row"><span class="k">${label}</span><span class="v">${fmtBytes((h.cache[k] || {}).bytes)} · ${(h.cache[k] || {}).count || 0} 个文件</span><span class="acts"><button class="btn sm ghost" data-cache-clear="${k}">清理</button></span></div>`).join('')}
+          </div>
+        </div>
+      </div>
+      <div class="panel"><div class="panel-hd"><span class="t">建议</span><span class="s">${h.tips.length ? h.tips.length + ' 项' : '一切正常'}</span></div>
+        <div class="tip-list">${h.tips.length ? h.tips.map((t) => `<div class="tip-item"><span class="probe-dot bad"></span><span>${esc(t)}</span></div>`).join('') : '<div class="muted">没有需要处理的问题</div>'}</div>
       </div>
     </div>`;
   $('#hcAgain').onclick = () => renderHealth();
-  $('#hcRescan').onclick = async () => { toast('正在重建索引'); await window.idy.scan('full'); renderHealth(); };
+  $('#hcRescan').onclick = () => {
+    if (!confirm('全量重建索引会重新扫描素材目录，耗时较长，期间可继续使用。继续？')) return;
+    toast('已开始重建索引，进度见底部扫描条');
+    window.idy.scan('full').then(() => renderHealth()).catch((e) => toast('重建失败：' + e.message));
+  };
   $('#hcRepair').onclick = () => { location.hash = '#/repair'; };
   $('#hcTrash').onclick = () => { location.hash = '#/trash'; };
   $('#hcCache').onclick = () => { location.hash = '#/settings'; };
@@ -428,11 +464,18 @@ async function renderHealth() {
       toast(r && r.ok ? '已开始重新获取封面，进度见任务中心' : '启动失败：' + ((r && r.error) || ''));
       return;
     }
+    if (b.dataset.hcfix === 'rescan') {
+      if (!confirm('重新全量扫描索引？')) return;
+      toast('已开始重建索引');
+      window.idy.scan('full').then(() => renderHealth()).catch((e) => toast('重建失败：' + e.message));
+      return;
+    }
     const r = await window.idy.healthFix(b.dataset.hcfix).catch((e) => ({ ok: false, error: e.message }));
     toast(r && r.ok ? '已修复' : '修复失败：' + ((r && r.error) || ''));
     renderHealth();
   });
   $$('[data-cache-clear]').forEach((b) => b.onclick = async () => {
+    if (!confirm('清理该缓存？（可重新生成，不影响素材文件）')) return;
     await window.idy.cacheClear(b.dataset.cacheClear).catch(() => null);
     toast('已清理');
     renderHealth();

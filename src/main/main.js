@@ -1199,13 +1199,14 @@ app.whenReady().then(async () => {
   rpc('errors:recent', () => {
     const logInfo = logStats();
     const last = readRecent(40);
+    const totalLines = readRecent(2000).length;
     let blocked = 0;
     try {
       const f = path.join(DATA_DIR, 'nav-block.log');
       if (fs.existsSync(f)) blocked = fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).length;
     } catch { }
     return {
-      runtime: `${last.length} 条`,
+      runtime: `${totalLines} 条`,
       files: logInfo.files,
       bytes: logInfo.bytes,
       path: logInfo.path,

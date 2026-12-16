@@ -2169,7 +2169,7 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
       FROM work WHERE status='ok' GROUP BY author_name ORDER BY bytes DESC LIMIT 20`).all();
     const biggest = this.db.prepare(`SELECT id, author_name, title, kind, size FROM work
       WHERE status='ok' ORDER BY size DESC LIMIT 20`).all();
-    const total = this.db.prepare('SELECT COUNT(*) n, COALESCE(SUM(size),0) bytes FROM work').get();
+    const total = this.db.prepare("SELECT COUNT(*) n, COALESCE(SUM(size),0) bytes FROM work WHERE status='ok'").get();
     const data = { total, byKind, byAuthor, biggest };
     this.storageCache = { at: now, data };
     return data;
