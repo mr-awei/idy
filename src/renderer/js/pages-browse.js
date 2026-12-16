@@ -563,6 +563,7 @@ async function renderAuthors() {
     <div class="collect-log hidden" id="pickLog"></div>
     <div class="vwrap"><div class="author-list" id="authorList"></div></div></div>`;
   let timer = 0;
+  let profileOffs = [];
   const mountList = () => {
     const box = $('#authorList');
     if (!box) return;   // 已离开作者页：不能把下一页的 paged 销毁掉
@@ -572,6 +573,8 @@ async function renderAuthors() {
   };
   onLeave(() => {
     clearTimeout(timer);
+    profileOffs.forEach((off) => { try { off(); } catch { } });
+    profileOffs = [];
     if (pickCollectOff) { pickCollectOff(); pickCollectOff = null; }
   });
   $('#authorQ').oninput = (e) => {
@@ -614,20 +617,41 @@ async function renderAuthors() {
       if (b.isConnected) { b.disabled = false; b.textContent = '检查更新'; }
     }
   };
-  $('#authorRefreshProfiles').onclick = async (e) => {
-    const b = e.currentTarget;
-    if (b.disabled) return;
-    b.disabled = true;
-    const oldText = '刷新抖音数据';
-    let off = null;
+  const profileBtn = () => $('#authorRefreshProfiles');
+  const paintProfileState = (s) => {
+    const b = profileBtn();
+    if (!b) return;
+    if (s && s.running) {
+      b.disabled = true;
+      b.textContent = `资料 ${Number(s.done) || 0}/${Number(s.total) || 0}`;
+    } else {
+      b.disabled = false;
+      b.textContent = '刷新抖音数据';
+    }
+  };
+  window.idy.dyProfileStatus().then(paintProfileState).catch(() => { });
+  profileOffs.push(window.idy.onProfilesProgress((p) => {
+    if (!p) return;
+    if (p.phase === 'done') paintProfileState({ running: false });
+    else paintProfileState({ running: true, done: p.done, total: p.total });
+  }));
+  profileOffs.push(window.idy.onProfilesDone(() => {
+    paintProfileState({ running: false });
+    if ($('#authorList')) mountList();
+  }));
+
+  $('#authorRefreshProfiles').onclick = async () => {
+    const b = profileBtn();
+    if (!b || b.disabled) return;
+    b.disabled = true; b.textContent = '准备中…';
     try {
       const ids = await window.idy.authorIds(authorFilter).catch(() => []);
       if (!ids.length) { toast('当前列表没有可刷新的作者'); return; }
-      off = window.idy.onProfilesProgress((p) => {
-        if (!b.isConnected || !p || p.phase !== 'progress') return;
-        b.textContent = `资料 ${p.done}/${p.total}`;
-      });
       const r = await window.idy.dyRefreshProfiles({ ids }).catch((err) => ({ ok: false, error: err.message }));
+      if (r && r.running) {
+        paintProfileState(await window.idy.dyProfileStatus().catch(() => ({ running: true })));
+        return;
+      }
       if (!r || r.ok === false) { toast('刷新失败：' + ((r && r.error) || '未知原因')); return; }
       if (r.noEligible) toast('当前作者都缺少 SEC_UID，无法刷新抖音资料');
       else if (r.riskAbort) toast(`连续失败已熔断：成功 ${r.updated}，失败 ${r.failed}。请冷却后再试`);
@@ -635,8 +659,7 @@ async function renderAuthors() {
       else toast(`抖音资料刷新完成：成功 ${r.updated} 位${r.failed ? `，失败 ${r.failed} 位` : ''}`);
       mountList();
     } finally {
-      if (off) off();
-      if (b.isConnected) { b.disabled = false; b.textContent = oldText; }
+      paintProfileState(await window.idy.dyProfileStatus().catch(() => ({ running: false })));
     }
   };
 

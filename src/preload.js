@@ -237,7 +237,9 @@ contextBridge.exposeInMainWorld('idy', {
   onCollectDone: sub('collect:done'),
   dyCatchUp: (opt) => ipcRenderer.invoke('dy:catchUp', opt),
   dyRefreshProfiles: (opt) => ipcRenderer.invoke('dy:refreshProfiles', opt),
+  dyProfileStatus: () => ipcRenderer.invoke('dy:profileStatus'),
   onProfilesProgress: sub('profiles:progress'),
+  onProfilesDone: sub('profiles:done'),
   // 归档与导出
   archiveWorks: (ids) => ipcRenderer.invoke('work:archive', ids),
   exportAlbumHtml: (colId, name) => ipcRenderer.invoke('export:albumHtml', colId, name),

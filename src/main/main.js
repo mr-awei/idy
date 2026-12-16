@@ -51,6 +51,7 @@ let downloadStop = false;
 let catchUpStop = false;
 let profileRunning = false;
 let profileStop = false;
+let profileState = { running: false, done: 0, total: 0, current: '', startedAt: 0, finishedAt: 0, result: null };
 let archiveStop = false;
 let coverStop = false;
 let coverRunning = false;
@@ -1556,6 +1557,7 @@ app.whenReady().then(async () => {
   });
 
   // 关注页批量刷新资料：只请求用户资料接口，不翻作品列表，避免和采集抢分页额度。
+  rpc('dy:profileStatus', () => profileState);
   rpc('dy:refreshProfiles', async (e, opt = {}) => {
     if (profileRunning) return { ok: false, error: '作者资料刷新已在进行中', running: true };
     const collectBusy = [...tasks.values()].some((t) => ['collect', 'dyCatchUp', 'dySync'].includes(t.type) && t.status === 'running');
@@ -1579,14 +1581,16 @@ app.whenReady().then(async () => {
 
     profileRunning = true;
     profileStop = false;
-    const sender = e.sender;
+    profileState = { running: true, done: 0, total: authors.length, current: '', startedAt: Date.now(), finishedAt: 0, result: null };
     const task = taskStart('dyProfiles', '刷新作者抖音资料', { total: authors.length });
     let updated = 0, failed = 0, riskStreak = 0, riskAbort = false;
     const errors = [];
-    const emit = (done, current) => {
-      const p = { phase: 'progress', done, total: authors.length, current: current || '' };
+    const emit = (done, current, phase = 'progress') => {
+      profileState.done = done;
+      profileState.current = current || '';
+      const p = { phase, done, total: authors.length, current: current || '' };
       taskUpdate(task, { percent: (done / authors.length) * 100, note: current || '' });
-      try { if (sender && !sender.isDestroyed()) sender.send('profiles:progress', p); } catch { }
+      broadcast('profiles:progress', p);
     };
     try {
       emit(0, '');
@@ -1616,18 +1620,26 @@ app.whenReady().then(async () => {
           await new Promise((r) => setTimeout(r, 800 + Math.round(Math.random() * 900)));
         }
       }
-      emit(authors.length, '');
+      emit(authors.length, '', 'done');
       const status = profileStop ? 'cancelled' : (riskAbort || failed ? 'error' : 'done');
       const note = `成功 ${updated} · 失败 ${failed}${riskAbort ? ' · 连续失败已熔断' : ''}`;
       taskFinish(task, status, note);
       if (updated) broadcast('library:reloaded', { at: Date.now(), reason: 'profiles' });
-      return { ok: true, total: authors.length, updated, failed, errors, cancelled: profileStop, riskAbort };
+      const result = { ok: true, total: authors.length, updated, failed, errors, cancelled: profileStop, riskAbort };
+      profileState.result = result;
+      broadcast('profiles:done', result);
+      return result;
     } catch (err) {
       taskFinish(task, 'error', err.message);
-      return { ok: false, error: err.message, updated, failed, errors };
+      const result = { ok: false, error: err.message, updated, failed, errors };
+      profileState.result = result;
+      broadcast('profiles:done', result);
+      return result;
     } finally {
       profileRunning = false;
       profileStop = false;
+      profileState.running = false;
+      profileState.finishedAt = Date.now();
     }
   });
 
