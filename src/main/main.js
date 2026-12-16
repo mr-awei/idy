@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, ipcMain, protocol, shell, session } = require('electron');
+const { app, BrowserWindow, ipcMain, protocol, shell, session, Tray, Menu, nativeImage } = require('electron');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -27,6 +27,8 @@ const DATA_DIR = process.env.IDY_DATA_DIR || dataDirOverride() || (isDev ? path.
 
 let win = null;
 let miniWin = null;
+let tray = null;
+let isQuitting = false;
 let lib = null;
 let scanning = false;
 let musicCollecting = false;
@@ -305,6 +307,55 @@ function applyMpvRect() {
   }
 }
 
+// 托盘常驻：关闭/最小化可隐藏到托盘，后台采集与下载不中断
+function createTray() {
+  if (tray) return;
+  try {
+    const ico = path.join(__dirname, '..', '..', 'build', 'icon.ico');
+    const png = path.join(__dirname, '..', '..', 'build', 'icon.png');
+    let icon = fs.existsSync(ico) ? nativeImage.createFromPath(ico) : null;
+    if (!icon || icon.isEmpty()) {
+      icon = fs.existsSync(png) ? nativeImage.createFromPath(png) : null;
+      if (icon && !icon.isEmpty()) icon = icon.resize({ width: 32, height: 32 });
+    }
+    if (!icon || icon.isEmpty()) return;
+    tray = new Tray(icon);
+    tray.setToolTip('IDY · 抖音本地版');
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: '显示主界面', click: () => showMainWindow() },
+      { type: 'separator' },
+      { label: '采集列表', click: () => { showMainWindow(); try { if (win && !win.isDestroyed()) win.webContents.send('tray:nav', '#/collect'); } catch { } } },
+      { label: '作者管理', click: () => { showMainWindow(); try { if (win && !win.isDestroyed()) win.webContents.send('tray:nav', '#/projects'); } catch { } } },
+      { label: '设置', click: () => { showMainWindow(); try { if (win && !win.isDestroyed()) win.webContents.send('tray:nav', '#/settings'); } catch { } } },
+      { type: 'separator' },
+      { label: '隐藏到托盘', click: () => hideMainToTray() },
+      { label: '退出 IDY', click: () => { isQuitting = true; app.quit(); } }
+    ]));
+    tray.on('click', () => showMainWindow());
+    tray.on('double-click', () => showMainWindow());
+  } catch (e) { logError('tray', e); }
+}
+function hideMainToTray() {
+  if (!win || win.isDestroyed()) return;
+  try { if (mpv) mpv.setHostMinimized(true); } catch { }
+  try { win.hide(); } catch { }
+  try { if (miniWin && !miniWin.isDestroyed()) miniWin.hide(); } catch { }
+  if (tray) { try { tray.setToolTip('IDY · 抖音本地版（已隐藏到托盘，单击恢复）'); } catch { } }
+}
+function showMainWindow() {
+  if (!win || win.isDestroyed()) {
+    if (lib) createWindow();
+    return;
+  }
+  try {
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+    if (mpv) { mpv.setHostMinimized(false); applyMpvRect(); }
+  } catch { }
+  if (tray) { try { tray.setToolTip('IDY · 抖音本地版'); } catch { } }
+}
+
 function createWindow() {
   const saved = config ? config.get('windowBounds') : null;
   const opts = {
@@ -351,6 +402,13 @@ function createWindow() {
   };
   win.on('moved', saveBounds);
   win.on('resized', saveBounds);
+  // 关闭按钮：默认隐藏到托盘继续后台运行；从托盘「退出 IDY」或系统退出时真正关闭
+  win.on('close', (e) => {
+    if (isQuitting) return;
+    let toTray = true;
+    try { toTray = config ? config.get('trayOnClose', true) !== false : true; } catch { toTray = true; }
+    if (toTray) { e.preventDefault(); hideMainToTray(); }
+  });
   win.on('closed', () => {
     win = null;
     if (mpv) { try { mpv.destroy(); } catch { } mpv = null; }
@@ -2597,9 +2655,26 @@ app.whenReady().then(async () => {
     if (miniWin) miniWin.close();
     if (win) { win.show(); win.focus(); win.webContents.send('mini:expand', id); }
   });
-  ipcMain.on('win:min', () => win && win.minimize());
+  ipcMain.on('win:min', () => {
+    if (!win) return;
+    let toTray = false;
+    try { toTray = config ? config.get('trayOnMin', false) === true : false; } catch { toTray = false; }
+    if (toTray) hideMainToTray(); else win.minimize();
+  });
   ipcMain.on('win:max', () => { if (win) win.isMaximized() ? win.unmaximize() : win.maximize(); });
   ipcMain.on('win:close', () => win && win.close());
+  rpc('tray:get', () => ({
+    onClose: config.get('trayOnClose', true) !== false,
+    onMin: config.get('trayOnMin', false) === true,
+    available: !!tray
+  }));
+  rpc('tray:set', (_e, patch = {}) => {
+    if (patch.onClose !== undefined) config.set('trayOnClose', !!patch.onClose);
+    if (patch.onMin !== undefined) config.set('trayOnMin', !!patch.onMin);
+    return { onClose: config.get('trayOnClose', true) !== false, onMin: config.get('trayOnMin', false) === true, available: !!tray };
+  });
+  rpc('tray:hide', () => { hideMainToTray(); return true; });
+  rpc('tray:show', () => { showMainWindow(); return true; });
   rpc('win:pos', () => (win && !win.isDestroyed() ? win.getPosition() : [0, 0]));
   ipcMain.on('win:move', (_e, x, y) => {
     if (!win || win.isDestroyed()) return;
@@ -2607,6 +2682,7 @@ app.whenReady().then(async () => {
     win.setPosition(Math.round(x), Math.round(y));
   });
 
+  createTray();
   createWindow();
   armAutoScan();
   armAutoBackup();
@@ -2641,9 +2717,13 @@ app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });
 app.on('before-quit', () => {
+  isQuitting = true;
   dy.destroy();
   // mpv 的清理不能只挂在窗口 closed 上：异常退出/强制结束时，
   // mpv.exe 进程和两个透明窗口会留在桌面上（浮层窗口会一直吞鼠标）。
   if (mpv) { try { mpv.destroy(); } catch { } mpv = null; }
+});
+app.on('will-quit', () => {
+  try { if (tray) { tray.destroy(); tray = null; } } catch { }
 });
 

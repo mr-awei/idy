@@ -66,6 +66,8 @@ async function renderSettings() {
   const s = STATE.stats;
   const dy = await window.idy.dyStatus().catch(() => ({ loggedIn: false, syncedAt: 0, authors: 0 }));
   const cs = await window.idy.collectSettings().catch(() => ({}));
+  const trayCfg = await window.idy.trayGet().catch(() => ({ onClose: true, onMin: false, available: false }));
+  const trayState = { onClose: trayCfg.onClose !== false, onMin: trayCfg.onMin === true };
   const ck = (k) => (cs[k] ? 'checked' : '');
   const mi = window.idy.mpv.infoSync();
   const engine = mi && mi.available
@@ -96,6 +98,9 @@ async function renderSettings() {
         <div class="set-group-t">播放</div>
         <div class="panel">
           <div class="panel-row"><span class="k">自动连播<small>播完自动下一条</small></span><span class="v" id="autoPlayVal">--</span><span class="acts">${sw('autoPlayBtn', AUTOPLAY)}</span></div>
+          <div class="panel-row"><span class="k">关闭窗口时<small>关闭按钮不退出，隐藏到系统托盘继续后台采集/下载</small></span><span class="v" id="trayCloseVal">${trayState.onClose ? '隐藏到托盘' : '退出程序'}</span><span class="acts">${sw('trayCloseSw', trayState.onClose)}</span></div>
+          <div class="panel-row"><span class="k">最小化时<small>点最小化按钮时隐藏到系统托盘</small></span><span class="v" id="trayMinVal">${trayState.onMin ? '隐藏到托盘' : '最小化到任务栏'}</span><span class="acts">${sw('trayMinSw', trayState.onMin)}</span></div>
+          <div class="panel-row"><span class="k">系统托盘<small>托盘图标常驻；单击恢复主界面，右键可打开各页面或退出 IDY</small></span><span class="v">${trayCfg.available === false ? '<span class="pill bad">未就绪</span>' : '<span class="pill ok">常驻中</span>'}<span class="muted">退出请用托盘右键菜单（或关闭「关闭窗口时」后点关闭）</span></span></div>
           <div class="panel-row"><span class="k">快捷键<small>可自定义，按 ? 随时查看</small></span><span class="v muted">播放器快捷键</span><span class="acts"><button class="btn sm ghost" id="shortcutBtn">打开面板</button></span></div>
           <div class="panel-row"><span class="k">播放内核</span><span class="v">${esc(engine)}</span></div>
           <div class="panel-row"><span class="k">版本</span><span class="v muted">0.1.0-dev · schema v1</span></div>
@@ -611,6 +616,17 @@ async function renderSettings() {
     setSw('#autoPlayBtn', AUTOPLAY);
   };
   showAutoplay();
+  const saveTray = async (next) => {
+    const r = await window.idy.traySet(next).catch(() => null);
+    if (!r) return toast('托盘设置保存失败');
+    trayState.onClose = r.onClose !== false; trayState.onMin = r.onMin === true;
+    setSw('#trayCloseSw', trayState.onClose); setSw('#trayMinSw', trayState.onMin);
+    $('#trayCloseVal').textContent = trayState.onClose ? '隐藏到托盘' : '退出程序';
+    $('#trayMinVal').textContent = trayState.onMin ? '隐藏到托盘' : '最小化到任务栏';
+    toast('托盘设置已保存');
+  };
+  $('#trayCloseSw').onclick = () => saveTray({ onClose: !trayState.onClose });
+  $('#trayMinSw').onclick = () => saveTray({ onMin: !trayState.onMin });
   $('#autoPlayBtn').onclick = async () => {
     const r = await window.idy.autoplay(!AUTOPLAY);
     AUTOPLAY = !!(r && r.on);

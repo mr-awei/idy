@@ -172,6 +172,15 @@ async function renderCollect() {
         if (!r) return toast('拿不到目录空间信息');
         toast(`可用 ${fmtGB(r.free)} / 共 ${fmtGB(r.total)} · ${r.dir}`);
       } });
+      if (!a.hidden && !a.group) items.push({ label: '修改保存位置（迁移目录）', run: async () => {
+        const cur = a.absDir || a.dirRel || a.name;
+        const v = await askText(`修改保存位置（「${a.name}」）`, { value: cur, placeholder: '素材根目录下的目录名', hint: '会同时重命名磁盘目录并更新作者/作品索引，目录名不能含 \\ / : * ? " < > |' });
+        if (v === null || String(v).trim() === cur) return;
+        const r = await window.idy.projectsRenameDir(a.id, String(v).trim()).catch((err) => ({ ok: false, error: err.message }));
+        if (!r || !r.ok) return toast('修改保存位置失败：' + ((r && r.error) || ''));
+        toast(`已迁移目录 → ${r.dirRel}`);
+        await refreshAuthors();
+      } });
       items.push({ sep: true });
     }
     if (!a.hidden) items.push({ label: '打开作者主页', run: () => { location.hash = '#/author/' + encodeURIComponent(a.id); } });
@@ -182,7 +191,45 @@ async function renderCollect() {
       if (picked.has(a.id) && selIds.length > 1) items.push({ label: `采集选中作者（${selIds.length} 位）`, run: () => startCollect({ onlyPending: false, authorIds: selIds }, (r) => `已开始采集 ${r.started} 位作者`) });
     }
     items.push({ label: '重置该作者采集状态', run: async () => { await window.idy.collectStateReset(a.id).catch(() => { }); await refreshAuthors(); toast('已重置「' + dispName(a) + '」的采集状态'); } });
-    items.push({ label: '打开作者管理（修改/屏蔽/删除/迁移）', run: () => { location.hash = '#/projects'; } });
+    items.push({ sep: true });
+    if (!a.hidden) {
+      items.push({ label: '修改自定义名称', run: async () => {
+        const v = await askText(`修改自定义名称（原名称：${a.name}）`, { value: a.alias || '', placeholder: '留空则显示原名称', hint: '只影响显示，不改磁盘目录和原名称' });
+        if (v === null) return;
+        const r = await window.idy.collectAuthorEdit(a.id, { alias: String(v).trim() }).catch((err) => ({ ok: false, error: err.message }));
+        if (!r || !r.ok) return toast('修改失败：' + ((r && r.error) || ''));
+        toast('已保存自定义名称');
+        await refreshAuthors();
+      } });
+      items.push({ label: '修改 SEC_UID', run: async () => {
+        const v = await askText(`修改 SEC_UID（「${a.name}」）`, { value: a.secUid || '', placeholder: 'MS4w…', hint: '留空表示清空；格式不对或与其他作者冲突会保存失败' });
+        if (v === null) return;
+        const r = await window.idy.collectAuthorEdit(a.id, { secUid: String(v).trim() }).catch((err) => ({ ok: false, error: err.message }));
+        if (!r || !r.ok) return toast('修改失败：' + ((r && r.error) || ''));
+        toast('已保存 SEC_UID');
+        await refreshAuthors();
+      } });
+      items.push({ label: a.blocked ? '取消屏蔽（恢复参与采集）' : '暂时屏蔽（暂停采集，保留作品）', run: async () => {
+        const r = await window.idy.collectAuthorBlock(a.id, !a.blocked).catch((err) => ({ ok: false, error: err.message }));
+        if (!r || !r.ok) return toast('操作失败：' + ((r && r.error) || ''));
+        toast(a.blocked ? `已取消屏蔽：${dispName(a)}` : `已屏蔽（暂停采集）：${dispName(a)}`);
+        await refreshAuthors();
+      } });
+      items.push({ label: '删除作者（移入回收站，不删磁盘文件）', run: async () => {
+        const r = await window.idy.collectAuthorDelete(a.id).catch((err) => ({ ok: false, error: err.message }));
+        if (!r || !r.ok) return toast('删除失败：' + ((r && r.error) || ''));
+        toast(`已移入回收站：${dispName(a)}（可在作者管理→显示已删除中恢复）`);
+        await refreshAuthors();
+      } });
+    } else {
+      items.push({ label: '恢复作者（清除删除标记）', run: async () => {
+        const r = await window.idy.collectAuthorRestore(a.id).catch((err) => ({ ok: false, error: err.message }));
+        if (!r || !r.ok) return toast('恢复失败：' + ((r && r.error) || ''));
+        toast(`已恢复作者：${dispName(a)}`);
+        await refreshAuthors();
+      } });
+    }
+    items.push({ label: '打开作者管理', run: () => { location.hash = '#/projects'; } });
     items.push({ sep: true });
     items.push({ label: '复制作者名称', run: () => navigator.clipboard.writeText(a.name || '').then(() => toast('已复制')) });
     if (a.secUid) {

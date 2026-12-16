@@ -36,6 +36,7 @@ function showScanBar(p) {
   if (cb) cb.classList.remove('hidden');
 }
 $('#scanStopBtn').onclick = async () => { await window.idy.scanCancel(); toast('已请求取消，处理完当前作者即停'); };
+if (window.idy.onTrayNav) window.idy.onTrayNav((route) => { if (typeof route === 'string' && route.startsWith('#/')) location.hash = route; });
 
 window.idy.onScan((p) => {
   showScanBar(p);
