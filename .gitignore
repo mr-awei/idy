@@ -5,3 +5,4 @@ release/
 cache/
 logs/
 *.log
+vendor/mpv/mpv.exe
