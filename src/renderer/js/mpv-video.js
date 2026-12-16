@@ -32,10 +32,13 @@ let mpvNativeSrc = null;
 
 // ---------------- 启动与接管 ----------------
 
-function mpvInit() {
+async function mpvInit() {
   if (!window.idy || !window.idy.mpv) return;
   let info = null;
-  try { info = window.idy.mpv.infoSync(); } catch { info = null; }
+  try { info = await window.idy.mpv.info(); } catch { info = null; }
+  if (!info) {
+    try { info = window.idy.mpv.infoSync(); } catch { info = null; }
+  }
   if (!info || !info.available) {
     if (info && info.error) console.warn('[mpv] 不可用，继续用内置 <video>：' + info.error);
     return;

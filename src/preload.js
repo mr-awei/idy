@@ -166,6 +166,13 @@ contextBridge.exposeInMainWorld('idy', {
     onFatal: sub('mpv:fatal'),
     onReady: sub('mpv:ready'),
   },
+  components: {
+    status: () => ipcRenderer.invoke('components:status'),
+    check: () => ipcRenderer.invoke('components:check'),
+    repair: (id) => ipcRenderer.invoke('components:repair', id),
+    onProgress: sub('components:progress'),
+    onState: sub('components:state'),
+  },
   dyState: () => ipcRenderer.invoke('dy:state'),
   // 分页
   favs: (offset, limit) => ipcRenderer.invoke('fav:list', offset, limit),

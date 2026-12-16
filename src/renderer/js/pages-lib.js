@@ -76,6 +76,7 @@ async function renderSettings() {
   const dy = await window.idy.dyStatus().catch(() => ({ loggedIn: false, syncedAt: 0, authors: 0 }));
   const cs = await window.idy.collectSettings().catch(() => ({}));
   const trayCfg = await window.idy.trayGet().catch(() => ({ onClose: true, onMin: false, available: false }));
+  const compState = await window.idy.components.status().catch(() => null);
   if (!routeAlive(epoch)) return;   // 加载期间已切到别的页面，不能把新页面盖掉
   const trayState = { onClose: trayCfg.onClose !== false, onMin: trayCfg.onMin === true };
   const ck = (k) => (cs[k] ? 'checked' : '');
@@ -83,6 +84,14 @@ async function renderSettings() {
   const engine = mi && mi.available
     ? `libmpv · ${String(mi.bin || 'mpv.exe').split(/[\\/]/).pop()}`
     : 'Chromium 原生 video（libmpv 不可用）';
+  const mpvComp = compState?.results?.find((x) => x.id === 'mpv');
+  const compText = {
+    ok: '<span class="pill ok">完整</span>',
+    external: '<span class="pill ok">系统版本</span>',
+    missing: '<span class="pill bad">缺失</span>',
+    corrupt: '<span class="pill bad">损坏</span>',
+  }[mpvComp?.status] || '<span class="pill">未校验</span>';
+  const appVersion = compState?.appVersion || '0.2.0';
   const dark = document.documentElement.dataset.theme === 'dark';
   const sw = (id, on) => `<button class="switch ${on ? 'on' : ''}" id="${id}" type="button" role="switch" aria-checked="${on ? 'true' : 'false'}"><i></i></button>`;
   const setSw = (sel, on) => { const el = $(sel); if (el) { el.classList.toggle('on', !!on); el.setAttribute('aria-checked', on ? 'true' : 'false'); } };
@@ -112,8 +121,8 @@ async function renderSettings() {
           <div class="panel-row"><span class="k">最小化时<small>点最小化按钮时隐藏到系统托盘</small></span><span class="v" id="trayMinVal">${trayState.onMin ? '隐藏到托盘' : '最小化到任务栏'}</span><span class="acts">${sw('trayMinSw', trayState.onMin)}</span></div>
           <div class="panel-row"><span class="k">系统托盘<small>托盘图标常驻；单击恢复主界面，右键可打开各页面或退出 IDY</small></span><span class="v">${trayCfg.available === false ? '<span class="pill bad">未就绪</span>' : '<span class="pill ok">常驻中</span>'}<span class="muted">退出请用托盘右键菜单（或关闭「关闭窗口时」后点关闭）</span></span></div>
           <div class="panel-row"><span class="k">快捷键<small>可自定义，按 ? 随时查看</small></span><span class="v muted">播放器快捷键</span><span class="acts"><button class="btn sm ghost" id="shortcutBtn">打开面板</button></span></div>
-          <div class="panel-row"><span class="k">播放内核</span><span class="v">${esc(engine)}</span></div>
-          <div class="panel-row"><span class="k">版本</span><span class="v muted">0.1.0-dev · schema v1</span></div>
+          <div class="panel-row"><span class="k">播放内核<small>缺失或损坏时自动从国内镜像修复</small></span><span class="v" id="compVal">${compText}<span class="muted">${esc(engine)}</span></span><span class="acts"><button class="btn sm ghost" id="compCheckBtn">校验并修复</button></span></div>
+          <div class="panel-row"><span class="k">版本</span><span class="v muted">${esc(appVersion)} · schema v1</span></div>
         </div>`)}
       ${sec('data', '素材与索引', '素材根目录、索引扫描与文件监听', `
         <div class="set-group-t">素材目录</div>
@@ -282,6 +291,37 @@ async function renderSettings() {
   $('#csByQuarter').disabled = !cs.byYear;
   $('#dataDirBtn').onclick = () => window.idy.reveal(STATE.dataDir);
   $('#shortcutBtn').onclick = () => showHelp();
+  const compBtn = $('#compCheckBtn');
+  const compVal = $('#compVal');
+  if (compBtn) {
+    compBtn.onclick = async () => {
+      if (compBtn.disabled) return;
+      compBtn.disabled = true;
+      if (compVal) compVal.innerHTML = '<span class="muted">正在校验/下载组件…</span>';
+      try {
+        const r = await window.idy.components.repair();
+        const mpv = (r.results || []).find((x) => x.id === 'mpv');
+        if (mpv && (mpv.status === 'ok' || mpv.status === 'external')) {
+          if (compVal) compVal.innerHTML = `<span class="pill ok">${mpv.repaired ? '已修复' : '完整'}</span>`;
+          toast(mpv.repaired ? '播放内核已修复，重新播放或重启后生效' : '组件完整');
+        } else {
+          if (compVal) compVal.innerHTML = '<span class="pill bad">修复失败</span>';
+          toast(mpv?.repairError || '组件修复失败，请检查网络后重试');
+        }
+      } catch (e) {
+        if (compVal) compVal.innerHTML = '<span class="pill bad">修复失败</span>';
+        toast('组件修复失败：' + e.message);
+      } finally {
+        compBtn.disabled = false;
+      }
+    };
+    const offCompProgress = window.idy.components.onProgress((p) => {
+      if (!p || p.id !== 'mpv' || !compVal || !document.contains(compVal)) return;
+      if (p.phase === 'done') compVal.innerHTML = '<span class="pill ok">已修复</span>';
+      else if (p.message) compVal.innerHTML = `<span class="muted">${esc(p.message)}</span>`;
+    });
+    onLeave(offCompProgress);
+  }
   $('#healthBtn').onclick = () => { location.hash = '#/health'; };
   $('#taskOpen').onclick = () => openTaskDrawer(true);
   $('#errOpenBtn').onclick = () => window.idy.errorsOpen();

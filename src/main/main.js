@@ -11,6 +11,7 @@ const { Config } = require('./config');
 const { init: initLog, logError, readRecent, stats: logStats, clear: logClear } = require('./log');
 const dy = require('./douyin').default;
 const { MpvEngine } = require('./mpv');
+const { ComponentManager } = require('./components');
 let config = null;
 
 const isDev = !app.isPackaged;
@@ -24,12 +25,15 @@ function dataDirOverride() {
   return '';
 }
 const DATA_DIR = process.env.IDY_DATA_DIR || dataDirOverride() || (isDev ? path.join(__dirname, '..', '..', 'data') : path.join(app.getPath('userData'), 'data'));
+// 自动修复的组件放在可写数据目录；mpv 启动候选路径会读这个变量。
+process.env.IDY_COMPONENT_DIR = path.join(DATA_DIR, 'components');
 
 let win = null;
 let miniWin = null;
 let tray = null;
 let isQuitting = false;
 let lib = null;
+let components = null;
 let scanning = false;
 let musicCollecting = false;
 let syncing = false;
@@ -561,6 +565,14 @@ app.whenReady().then(async () => {
   initLog(DATA_DIR);
   config = new Config(DATA_DIR);
   lib = new Library(DATA_DIR, { sourceRoot: config.get('sourceRoot', '') });
+  components = new ComponentManager({
+    dataDir: DATA_DIR,
+    resourcesPath: process.resourcesPath,
+    appRoot: path.join(__dirname, '..', '..'),
+    log: logError,
+  });
+  components.on('progress', (p) => broadcast('components:progress', p));
+  components.on('state', (p) => broadcast('components:state', p));
   // 老库里作者/合集条数可能是 0（增量扫描只重算扫到的部分），启动自愈一次
   try { lib.refreshCounts(); } catch (e) { logError('refreshCounts', e); }
 
@@ -645,6 +657,21 @@ app.whenReady().then(async () => {
     } catch (e) {
       return new Response('error: ' + e.message, { status: 500 });
     }
+  });
+
+  // ---------- 组件完整性 / 国内镜像修复 ----------
+  rpc('components:status', async () => {
+    const results = await components.checkAll({ autoFix: false });
+    return { appVersion: app.getVersion(), ...components.status(), results };
+  });
+  rpc('components:check', async () => {
+    const results = await components.checkAll({ autoFix: false });
+    return { appVersion: app.getVersion(), ...components.status(), results };
+  });
+  rpc('components:repair', async (_e, id) => {
+    if (id) await components.repair(id);
+    else await components.checkAll({ autoFix: true });
+    return { appVersion: app.getVersion(), ...components.status() };
   });
 
   // ---------- 播放内核：libmpv ----------
@@ -2895,6 +2922,10 @@ app.whenReady().then(async () => {
   armAutoBackup();
   armWatcher();
   setupDevReload();
+  // 启动后静默校验 mpv 等运行组件；缺失/损坏时走国内镜像修复，不阻塞窗口。
+  setTimeout(() => {
+    components.checkAll({ autoFix: true }).catch((e) => logError('componentCheck', e));
+  }, 2500);
 
   const st = lib.stats();
   if (!st.rootExists) {

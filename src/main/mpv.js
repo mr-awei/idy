@@ -32,6 +32,8 @@ const PIPE_CONNECT_RETRY = 40;
 function mpvCandidates() {
   const out = [];
   if (process.env.IDY_MPV) out.push(process.env.IDY_MPV);
+  // 自动修复下载到可写数据目录的版本优先，避免安装目录损坏/无写权限。
+  if (process.env.IDY_COMPONENT_DIR) out.push(path.join(process.env.IDY_COMPONENT_DIR, 'mpv', 'mpv.exe'));
   // 开发态：<repo>/vendor/mpv/mpv.exe；打包态：resources/mpv/mpv.exe
   out.push(path.join(__dirname, '..', '..', 'vendor', 'mpv', 'mpv.exe'));
   if (process.resourcesPath) out.push(path.join(process.resourcesPath, 'mpv', 'mpv.exe'));
