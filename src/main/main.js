@@ -1524,12 +1524,13 @@ app.whenReady().then(async () => {
     broadcast('collect:author', { id, ...authorStateMap[id] });
   }
   function collectAuthorsList() {
-    const rows = lib.db.prepare("SELECT id,name,alias,sec_uid,dir_rel,work_count,blocked,hidden FROM author ORDER BY name COLLATE NOCASE").all();
+    const rows = lib.db.prepare("SELECT id,name,alias,sec_uid,dir_rel,work_count,blocked,hidden,dy_nickname,dy_follower_count FROM author ORDER BY name COLLATE NOCASE").all();
     return rows.map((r) => {
       const group = /^(我的点赞|我的收藏)(?:\/|$)/.test(r.dir_rel || '');
       return {
         id: r.id, name: r.name, alias: r.alias || '', displayName: r.alias || r.name, secUid: r.sec_uid || '',
-        dirRel: group ? '' : (r.dir_rel || ''), group: group ? r.dir_rel.split('/')[0] : '', workCount: r.work_count || 0,
+        dirRel: group ? '' : (r.dir_rel || ''), absDir: r.dir_rel || '', group: group ? r.dir_rel.split('/')[0] : '', workCount: r.work_count || 0,
+        dyName: r.dy_nickname || '', followerCount: r.dy_follower_count || 0,
         blocked: !!r.blocked, hidden: !!r.hidden, ...(authorStateMap[r.id] || {})
       };
     });
@@ -1599,8 +1600,8 @@ app.whenReady().then(async () => {
     broadcast('library:reloaded', { at: Date.now(), reason: 'authorAdd' });
     return { ok: true, added: true, id, name: opt.alias || nick, secUid: sec, dirRel: dir };
   }
-  rpc('collect:authorAdd', async (_e, opt = {}) => {
-    const lines = String(opt.text || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean).slice(0, 100);
+  async function authorAddByText(text) {
+    const lines = String(text || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean).slice(0, 100);
     const results = [];
     if (!lines.length) return { ok: false, error: '请输入作者主页链接或 SEC_UID' };
     for (const line of lines) {
@@ -1618,7 +1619,8 @@ app.whenReady().then(async () => {
     const restored = results.filter((r) => r.ok && r.restored).length;
     const failed = results.filter((r) => !r.ok);
     return { ok: true, added, existing, restored, failed: failed.length, results, errors: failed.map((f) => `${f.input || f.secUid || ''}：${f.error}`) };
-  });
+  }
+  rpc('collect:authorAdd', (_e, opt = {}) => authorAddByText(opt.text));
   rpc('collect:authorEdit', (_e, id, patch = {}) => {
     const a = lib.db.prepare('SELECT id,name,alias,sec_uid FROM author WHERE id=?').get(String(id || ''));
     if (!a) return { ok: false, error: '作者不存在' };
@@ -1682,15 +1684,10 @@ app.whenReady().then(async () => {
     try { fs.writeFileSync(r.filePath, text, 'utf8'); } catch (e) { return { ok: false, error: e.message }; }
     return { ok: true, path: r.filePath, count: rows.length };
   });
-  rpc('collect:importList', async () => {
-    const { dialog } = require('electron');
-    if (collectState.running) return { ok: false, error: '采集中，稍后再导入' };
-    const r = await dialog.showOpenDialog(win, { title: '导入采集列表（JSON / CSV / TXT，支持主页链接或 SEC_UID）', properties: ['openFile'], filters: [{ name: '采集列表', extensions: ['json', 'csv', 'txt'] }] });
-    if (r.canceled || !r.filePaths || !r.filePaths[0]) return { ok: false, canceled: true };
-    let raw = '';
-    try { raw = fs.readFileSync(r.filePaths[0], 'utf8').replace(/^\uFEFF/, ''); } catch (e) { return { ok: false, error: e.message }; }
+  function parseAuthorEntries(raw) {
     const entries = [];
-    const s = raw.trim();
+    const s = String(raw || '').replace(/^\uFEFF/, '').trim();
+    if (!s) return { entries };
     if (s.startsWith('{') || s.startsWith('[')) {
       try {
         const j = JSON.parse(s);
@@ -1703,7 +1700,7 @@ app.whenReady().then(async () => {
             entries.push({ line: sec || link, alias: it.alias || it.customName || '' });
           }
         }
-      } catch (e) { return { ok: false, error: 'JSON 解析失败：' + e.message }; }
+      } catch (e) { return { error: 'JSON 解析失败：' + e.message, entries: [] }; }
     } else {
       const lines = s.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
       let secIdx = -1, aliasIdx = -1;
@@ -1723,7 +1720,10 @@ app.whenReady().then(async () => {
         entries.push({ line: line || (m ? m[0] : ln), alias });
       }
     }
-    const list = entries.filter((x) => x.line).slice(0, 200);
+    return { entries };
+  }
+  async function importAuthorEntries(entries) {
+    const list = (entries || []).filter((x) => x && x.line).slice(0, 200);
     if (!list.length) return { ok: false, error: '文件里没有可导入的作者' };
     const results = [];
     for (const en of list) {
@@ -1737,6 +1737,213 @@ app.whenReady().then(async () => {
     const restored = results.filter((x) => x.ok && x.restored).length;
     const failed = results.filter((x) => !x.ok);
     return { ok: true, added, existing, restored, failed: failed.length, errors: failed.map((f) => `${f.secUid || f.input || ''}：${f.error}`) };
+  }
+  rpc('collect:importList', async (_e, opt = {}) => {
+    const { dialog } = require('electron');
+    if (collectState.running) return { ok: false, error: '采集中，稍后再导入' };
+    const r = await dialog.showOpenDialog(win, { title: opt.title || '导入采集列表（JSON / CSV / TXT，支持主页链接或 SEC_UID）', properties: ['openFile'], filters: [{ name: '采集列表', extensions: ['json', 'csv', 'txt'] }] });
+    if (r.canceled || !r.filePaths || !r.filePaths[0]) return { ok: false, canceled: true };
+    let raw = '';
+    try { raw = fs.readFileSync(r.filePaths[0], 'utf8'); } catch (e) { return { ok: false, error: e.message }; }
+    const parsed = parseAuthorEntries(raw);
+    if (parsed.error) return { ok: false, error: parsed.error };
+    return importAuthorEntries(parsed.entries);
+  });
+
+  // ---------- 项目管理页：旧工具「项目管理」对应功能 ----------
+  const projectStateMigrated = (oldId, newId) => {
+    if (!oldId || !newId || oldId === newId) return;
+    if (authorStateMap[oldId]) {
+      authorStateMap[newId] = authorStateMap[oldId];
+      delete authorStateMap[oldId];
+      saveAuthorState();
+    }
+  };
+  // 喜欢作品 / 收藏作品：对应旧工具的虚拟分组项目（我的点赞 / 我的收藏）
+  function ensureGroupProject(kind) {
+    const name = kind === 'fav' ? '我的收藏' : '我的点赞';
+    const label = kind === 'fav' ? '收藏作品' : '喜欢作品';
+    if (!lib.sourceRoot) return { ok: false, error: '尚未设置素材根目录' };
+    const ex = lib.db.prepare('SELECT id,name,hidden,blocked FROM author WHERE dir_rel=? OR name=? LIMIT 1').get(name, name);
+    if (ex) {
+      let restored = false;
+      if (ex.hidden) { lib.restoreAuthor(ex.id); restored = true; }
+      if (ex.blocked) lib.setAuthorBlocked(ex.id, false);
+      if (restored) broadcast('library:reloaded', { at: Date.now(), reason: 'groupAdd' });
+      return { ok: true, existing: true, restored, id: ex.id, name, dir: name, label };
+    }
+    let dir = name;
+    if (fs.existsSync(path.join(lib.sourceRoot, dir))) {
+      // 目录已存在但库里没有：让扫描来收，这里直接建基础记录即可
+    } else {
+      try { fs.mkdirSync(path.join(lib.sourceRoot, dir), { recursive: true }); } catch (e) { return { ok: false, error: '创建目录失败：' + e.message }; }
+    }
+    const id = idOf16('author:' + dir);
+    try {
+      lib.db.prepare('INSERT INTO author(id,name,dir_rel,work_count,like_count,follower_count,following_count,dy_work_count,last_at,hidden,blocked) VALUES(?,?,?,0,0,0,0,0,?,0,0)')
+        .run(id, dir, dir, Date.now());
+    } catch (e) { return { ok: false, error: '写入作者库失败：' + e.message }; }
+    broadcast('library:reloaded', { at: Date.now(), reason: 'groupAdd' });
+    return { ok: true, added: true, id, name, dir, label };
+  }
+  rpc('projects:add', async (_e, opt = {}) => {
+    const cats = Array.isArray(opt.cats) ? opt.cats : ['author'];
+    const groups = [];
+    if (cats.includes('like')) groups.push(ensureGroupProject('like'));
+    if (cats.includes('fav')) groups.push(ensureGroupProject('fav'));
+    let main = { ok: true, added: 0, existing: 0, restored: 0, failed: 0, errors: [] };
+    const text = String(opt.text || '').trim();
+    if (cats.includes('author') && text) {
+      const r = await authorAddByText(text);
+      if (!r.ok) main = { ok: false, error: r.error, added: 0, existing: 0, restored: 0, failed: 0, errors: [r.error] };
+      else main = r;
+    } else if (cats.includes('author') && !text && !groups.length) {
+      return { ok: false, error: '请粘贴作者主页链接 / 分享链接 / SEC_UID' };
+    }
+    const ge = groups.filter((g) => !g.ok);
+    return {
+      ok: groups.some((g) => g.ok) || main.ok !== false,
+      added: (main.added || 0) + groups.filter((g) => g.added).length,
+      existing: (main.existing || 0) + groups.filter((g) => g.existing && !g.restored).length,
+      restored: (main.restored || 0) + groups.filter((g) => g.restored).length,
+      failed: (main.failed || 0) + ge.length,
+      errors: [...(main.errors || []), ...ge.map((g) => g.error)],
+      groups
+    };
+  });
+  rpc('projects:refreshOriginal', async (_e, ids = []) => {
+    const list = (Array.isArray(ids) ? ids : []).filter(Boolean).slice(0, 50);
+    if (!list.length) return { ok: false, error: '先勾选项目' };
+    let updated = 0; const errors = [];
+    for (const id of list) {
+      const a = lib.db.prepare('SELECT id,name,sec_uid FROM author WHERE id=?').get(String(id));
+      if (!a) { errors.push('项目不存在'); continue; }
+      if (!a.sec_uid) { errors.push(`${a.name}：缺 SEC_UID`); continue; }
+      const prof = await Promise.race([dy.profile(a.sec_uid).catch(() => null), new Promise((r) => setTimeout(() => r(null), 18000))]);
+      if (!prof || !prof.nickname) { errors.push(`${a.name}：拉取资料失败（可能需登录或触发风控）`); continue; }
+      try {
+        lib.db.prepare(`UPDATE author SET dy_nickname=?, dy_signature=?, dy_follower_count=?, dy_following_count=?, dy_work_count=?, dy_like_count=?, avatar_url=?, uid=?, douyin_id=?, dy_synced_at=? WHERE id=?`)
+          .run(prof.nickname, prof.signature || '', prof.followerCount || 0, prof.followingCount || 0, prof.workCount || 0, prof.likeCount || 0, prof.avatar || '', prof.uid || '', prof.douyinId || '', Date.now(), a.id);
+        lib.ensureAvatar(a.id).catch(() => null);
+        updated++;
+      } catch (e) { errors.push(`${a.name}：写入失败 ${e.message}`); }
+      await sleep(900);
+    }
+    broadcast('library:reloaded', { at: Date.now(), reason: 'refreshOriginal' });
+    return { ok: true, updated, failed: errors.length, errors };
+  });
+  rpc('projects:renameDir', (_e, id, newName) => {
+    if (collectState.running) return { ok: false, error: '采集中，稍后再修改保存位置' };
+    const r = lib.migrateAuthorDir(String(id || ''), String(newName || ''));
+    if (r.ok && !r.unchanged) {
+      projectStateMigrated(r.oldId, r.id);
+      broadcast('library:reloaded', { at: Date.now(), reason: 'migrateDir' });
+    }
+    return r;
+  });
+  rpc('projects:batchRename', (_e, ids = [], prefix = '') => {
+    if (collectState.running) return { ok: false, error: '采集中，稍后再迁移目录' };
+    const pre = String(prefix || '').trim();
+    if (!pre) return { ok: false, error: '请输入目录前缀' };
+    const list = (Array.isArray(ids) ? ids : []).filter(Boolean).slice(0, 200);
+    if (!list.length) return { ok: false, error: '先勾选项目' };
+    let ok = 0; const errors = [];
+    for (const id of list) {
+      const a = lib.db.prepare('SELECT id,name,dir_rel FROM author WHERE id=?').get(String(id));
+      if (!a) { errors.push('项目不存在'); continue; }
+      const newName = Library.safeName(pre + (a.dir_rel || a.name));
+      const r = lib.migrateAuthorDir(a.id, newName);
+      if (r.ok) { ok++; if (!r.unchanged) projectStateMigrated(r.oldId, r.id); }
+      else errors.push(`${a.name}：${r.error}`);
+    }
+    if (ok) broadcast('library:reloaded', { at: Date.now(), reason: 'batchRename' });
+    return { ok: true, updated: ok, failed: errors.length, errors };
+  });
+  rpc('projects:purge', (_e, ids = [], deleteFiles = false) => {
+    if (collectState.running) return { ok: false, error: '采集中，稍后再彻底删除' };
+    const list = (Array.isArray(ids) ? ids : []).filter(Boolean).slice(0, 200);
+    if (!list.length) return { ok: false, error: '先勾选项目' };
+    let ok = 0, removedWorks = 0; const errors = [];
+    for (const id of list) {
+      const r = lib.purgeAuthor(String(id), { deleteFiles: !!deleteFiles });
+      if (r.ok) { ok++; removedWorks += r.removed || 0; delete authorStateMap[id]; if (r.dirError) errors.push(`${r.name || id}：删除目录失败 ${r.dirError}`); }
+      else errors.push(r.error || '删除失败');
+    }
+    saveAuthorState();
+    if (ok) broadcast('library:reloaded', { at: Date.now(), reason: 'purge' });
+    return { ok: true, removed: ok, removedWorks, failed: errors.length, errors };
+  });
+  rpc('projects:findDuplicates', () => {
+    const rows = lib.db.prepare('SELECT id,name,alias,dy_nickname,sec_uid,dir_rel,hidden FROM author').all();
+    const groups = [];
+    const by = (fn, type) => {
+      const m = new Map();
+      for (const r of rows) {
+        const k = fn(r);
+        if (!k) continue;
+        if (!m.has(k)) m.set(k, []);
+        m.get(k).push(r);
+      }
+      for (const [k, v] of m) {
+        if (v.length > 1) groups.push({ type, key: k, items: v.map((x) => ({ id: x.id, name: x.alias || x.dy_nickname || x.name, dir: x.dir_rel || '' })) });
+      }
+    };
+    by((r) => String(r.sec_uid || '').trim(), '相同 SEC_UID');
+    by((r) => String(r.name || '').trim().toLowerCase(), '相同名称');
+    by((r) => String(r.dy_nickname || '').trim().toLowerCase(), '相同原始昵称');
+    by((r) => String(r.dir_rel || '').trim().toLowerCase(), '相同保存位置');
+    return { ok: true, groups };
+  });
+  rpc('projects:importDatabase', async () => {
+    const { dialog } = require('electron');
+    if (collectState.running) return { ok: false, error: '采集中，稍后再导入' };
+    const r = await dialog.showOpenDialog(win, { title: '导入其他数据库 / 项目列表（IDY library.db / JSON / CSV / TXT）', properties: ['openFile'], filters: [{ name: '数据库或列表', extensions: ['db', 'sqlite', 'sqlite3', 'json', 'csv', 'txt'] }] });
+    if (r.canceled || !r.filePaths || !r.filePaths[0]) return { ok: false, canceled: true };
+    const file = r.filePaths[0];
+    if (/\.(db|sqlite3?|sqlite)$/i.test(file)) {
+      let db = null;
+      try {
+        const { DatabaseSync } = require('node:sqlite');
+        db = new DatabaseSync(file, { readOnly: true });
+        const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((x) => x.name);
+        if (!tables.includes('author')) return { ok: false, error: '该数据库没有 author 表：旧版工具的 dy.db 为加密格式，无法直接导入；请先在旧工具导出项目列表（Excel/TXT）后导入' };
+        const cols = db.prepare('PRAGMA table_info(author)').all().map((c) => c.name);
+        const has = (c) => cols.includes(c);
+        const rows = db.prepare(`SELECT * FROM author`).all();
+        const entries = rows.map((x) => ({
+          line: (has('sec_uid') && x.sec_uid) || '',
+          alias: (has('alias') && x.alias) || ''
+        })).filter((x) => x.line);
+        if (!entries.length) return { ok: false, error: '数据库里没有带 SEC_UID 的作者记录' };
+        const res = await importAuthorEntries(entries);
+        return { ...res, source: file, scanned: rows.length };
+      } catch (e) { return { ok: false, error: '读取数据库失败：' + e.message }; }
+      finally { try { if (db) db.close(); } catch { } }
+    }
+    let raw = '';
+    try { raw = fs.readFileSync(file, 'utf8'); } catch (e) { return { ok: false, error: e.message }; }
+    const parsed = parseAuthorEntries(raw);
+    if (parsed.error) return { ok: false, error: parsed.error };
+    return importAuthorEntries(parsed.entries);
+  });
+  rpc('projects:importLegacy', async (_e, opt = {}) => {
+    const { dialog } = require('electron');
+    if (collectState.running) return { ok: false, error: '采集中，稍后再导入' };
+    if (opt.kind === 'live') {
+      const r = await dialog.showOpenDialog(win, { title: '选择旧版「直播录制」目录', properties: ['openDirectory'] });
+      if (r.canceled || !r.filePaths || !r.filePaths[0]) return { ok: false, canceled: true };
+      let dirs = [];
+      try { dirs = fs.readdirSync(r.filePaths[0], { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name); } catch { }
+      if (!dirs.length) return { ok: false, error: '所选目录里没有录制主播文件夹' };
+      return { ok: false, error: `找到 ${dirs.length} 个旧版录制主播目录，但当前 IDY 版本不包含直播录制模块，无法导入为录制项目（可把录制文件移到作者目录后用扫描索引）` };
+    }
+    const r = await dialog.showOpenDialog(win, { title: '导入旧版本采集项目（JSON / CSV / TXT）', properties: ['openFile'], filters: [{ name: '采集项目列表', extensions: ['json', 'csv', 'txt'] }] });
+    if (r.canceled || !r.filePaths || !r.filePaths[0]) return { ok: false, canceled: true };
+    let raw = '';
+    try { raw = fs.readFileSync(r.filePaths[0], 'utf8'); } catch (e) { return { ok: false, error: e.message }; }
+    const parsed = parseAuthorEntries(raw);
+    if (parsed.error) return { ok: false, error: parsed.error };
+    return importAuthorEntries(parsed.entries);
   });
   rpc('collect:exportRecent', async () => {
     const { dialog } = require('electron');

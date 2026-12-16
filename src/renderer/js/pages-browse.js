@@ -6,9 +6,7 @@
 async function renderCollect() {
   const page = $('#page');
   page.innerHTML = pageShell('采集列表', '全量采集作者作品 · 本地已有自动跳过 · 新作品按年/季存入各自现有目录', `<span class="muted" id="colState">空闲</span>
-    <button class="btn sm" id="colAddBtn">＋ 新增作者</button>
-    <button class="btn sm ghost" id="colImportBtn">导入采集列表</button>
-    <button class="btn sm ghost" id="colExportBtn">导出采集列表</button>
+    <button class="btn sm" id="colProjectsBtn">作者管理</button>
     <button class="btn sm ghost" id="colExtraBtn">附加功能</button>
     <button class="btn sm ghost" id="colSettingsBtn">采集设置</button>`) +
     `<div class="cl-wrap">
@@ -27,11 +25,6 @@ async function renderCollect() {
       </div>
       <div class="cl-grid">
         <div class="panel cl-panel">
-          <div class="cl-filter">
-            <input id="caSearch" class="ipt" placeholder="搜索作者名称 / 自定义名 / SEC_UID">
-            <label title="显示已暂时屏蔽的作者"><input id="caShowBlocked" type="checkbox" checked> 屏蔽</label>
-            <label title="显示已移除的作者，可恢复"><input id="caShowDeleted" type="checkbox"> 已移除</label>
-          </div>
           <div class="cl-head"><span class="pi">选</span><span class="nm">作者</span><span class="stt">采集状态</span></div>
           <div class="cl-body" id="caList"><div class="muted cl-empty">加载中…</div></div>
         </div>
@@ -58,9 +51,6 @@ async function renderCollect() {
   // —— 左：采集列表（作者）——
   let caItems = [];
   let caRunning = false;
-  let caSearch = '';
-  let caShowBlocked = true;
-  let caShowDeleted = false;
   const picked = new Set();
   const dispName = (a) => a.alias || a.name;
   const selectable = (a) => !!(a.secUid && a.dirRel && !a.blocked && !a.hidden);
@@ -91,13 +81,8 @@ async function renderCollect() {
     if (ps) ps.textContent = `选中 ${avail.filter((a) => picked.has(a.id)).length} / ${avail.length}`;
     const chk = $('#clAllChk');
     if (chk) chk.checked = avail.length > 0 && avail.every((a) => picked.has(a.id));
-    const kw = caSearch.trim().toLowerCase();
-    const view = caItems.filter((a) => {
-      if (a.hidden && !caShowDeleted) return false;
-      if (a.blocked && !caShowBlocked && !a.hidden) return false;
-      if (!kw) return true;
-      return `${a.name || ''} ${a.alias || ''} ${a.secUid || ''} ${a.dirRel || ''}`.toLowerCase().includes(kw);
-    });
+    const kw = '';
+    const view = caItems.filter((a) => !a.hidden);
     const top = box.scrollTop;
     box.innerHTML = '';
     if (!view.length) { box.innerHTML = `<div class="muted cl-empty">${caItems.length ? '没有匹配的作者' : '没有作者'}</div>`; return; }
@@ -146,9 +131,6 @@ async function renderCollect() {
     if (cs) cs.textContent = caRunning ? '采集中…' : '空闲';
     paintAuthors();
   };
-  $('#caSearch').oninput = (e) => { caSearch = e.target.value || ''; paintAuthors(); };
-  $('#caShowBlocked').onchange = (e) => { caShowBlocked = e.target.checked; paintAuthors(); };
-  $('#caShowDeleted').onchange = (e) => { caShowDeleted = e.target.checked; paintAuthors(); };
   $('#caList').onclick = (e) => {
     const row = e.target.closest('.cl-row');
     if (!row) return;
@@ -199,41 +181,8 @@ async function renderCollect() {
       items.push({ label: '采集该作者', run: () => startCollect({ onlyPending: false, authorIds: [a.id] }, () => `已开始采集「${dispName(a)}」`) });
       if (picked.has(a.id) && selIds.length > 1) items.push({ label: `采集选中作者（${selIds.length} 位）`, run: () => startCollect({ onlyPending: false, authorIds: selIds }, (r) => `已开始采集 ${r.started} 位作者`) });
     }
-    // —— 作者列表管理：修改 / 暂时屏蔽 / 删除 / 恢复 ——
-    if (!a.hidden) {
-      items.push({ label: '修改作者信息（自定义名称 / SEC_UID）', run: async () => {
-        const alias = await askText(`修改「${a.name}」- 自定义名称`, { value: a.alias || '', placeholder: '留空则显示原名称', hint: '只影响软件内显示，不会改磁盘目录和原名称' });
-        if (alias === null) return;
-        const sec = await askText(`修改「${a.name}」- SEC_UID`, { value: a.secUid || '', placeholder: 'MS4wLjABAAAA...', hint: '留空可清除（作者将无法采集，建议先备份）' });
-        if (sec === null) return;
-        const r = await window.idy.collectAuthorEdit(a.id, { alias: String(alias).trim(), secUid: String(sec).trim() }).catch((err) => ({ ok: false, error: err.message }));
-        if (!r || !r.ok) return toast('修改失败：' + ((r && r.error) || '未知错误'));
-        toast('已保存作者信息');
-        await refreshAuthors();
-      } });
-      items.push({ label: a.blocked ? '取消屏蔽（恢复采集）' : '暂时屏蔽（不参与采集，保留作品）', run: async () => {
-        const r = await window.idy.collectAuthorBlock(a.id, !a.blocked).catch((err) => ({ ok: false, error: err.message }));
-        if (!r || !r.ok) return toast('操作失败：' + ((r && r.error) || ''));
-        toast(a.blocked ? `已取消屏蔽「${dispName(a)}」` : `已屏蔽「${dispName(a)}」`);
-        await refreshAuthors();
-      } });
-      items.push({ label: '删除作者（移出列表，文件保留，可恢复）', run: async () => {
-        if (caRunning) return toast('采集中，先停止再删除');
-        if (!confirm(`删除作者「${dispName(a)}」？\n\n· 从采集列表移除，作品进回收站（不删除磁盘文件）\n· 之后扫描也不会再收录该作者\n· 勾选「已移除」后可右键恢复`)) return;
-        const r = await window.idy.collectAuthorDelete(a.id).catch((err) => ({ ok: false, error: err.message }));
-        if (!r || !r.ok) return toast('删除失败：' + ((r && r.error) || ''));
-        toast(`已删除「${dispName(a)}」`);
-        await refreshAuthors();
-      } });
-    } else {
-      items.push({ label: '恢复作者（重新加入采集列表）', run: async () => {
-        const r = await window.idy.collectAuthorRestore(a.id).catch((err) => ({ ok: false, error: err.message }));
-        if (!r || !r.ok) return toast('恢复失败：' + ((r && r.error) || ''));
-        toast(`已恢复「${dispName(a)}」及作品`);
-        await refreshAuthors();
-      } });
-    }
     items.push({ label: '重置该作者采集状态', run: async () => { await window.idy.collectStateReset(a.id).catch(() => { }); await refreshAuthors(); toast('已重置「' + dispName(a) + '」的采集状态'); } });
+    items.push({ label: '打开作者管理（修改/屏蔽/删除/迁移）', run: () => { location.hash = '#/projects'; } });
     items.push({ sep: true });
     items.push({ label: '复制作者名称', run: () => navigator.clipboard.writeText(a.name || '').then(() => toast('已复制')) });
     if (a.secUid) {
@@ -362,6 +311,7 @@ async function renderCollect() {
   $('#caReset').onclick = async () => { await window.idy.collectStateReset().catch(() => { }); await refreshAuthors(); toast('已重置采集状态'); };
   $('#colSettingsBtn').onclick = () => { settingsSec = 'collect'; location.hash = '#/settings'; };
   $('#colExtraBtn').onclick = () => { location.hash = '#/extra'; };
+  $('#colProjectsBtn').onclick = () => { location.hash = '#/projects'; };
   const showImportResult = (r, verb) => {
     if (!r || !r.ok) { if (r && r.canceled) return; toast((verb || '导入') + '失败：' + ((r && r.error) || '未知错误')); return; }
     const parts = [];
@@ -371,31 +321,6 @@ async function renderCollect() {
     if (r.failed) parts.push(`失败 ${r.failed}`);
     toast(`${verb || '导入'}完成：${parts.join(' · ') || '没有变化'}${r.errors && r.errors.length ? '｜首个失败：' + r.errors[0] : ''}`);
     return true;
-  };
-  $('#colAddBtn').onclick = async () => {
-    const text = await askText('新增作者（每行一个：主页链接 / 分享链接 / SEC_UID，可用 链接|自定义名称）', {
-      multiline: true, placeholder: 'https://www.douyin.com/user/MS4wLjABAAAA...\nhttps://v.douyin.com/xxxxxx/\nMS4wLjABAAAA...|老客户A', hint: '会自动拉取昵称头像并在素材根目录创建作者目录；已存在的自动跳过，已移除的自动恢复'
-    });
-    if (text === null || !String(text).trim()) return;
-    const btn = $('#colAddBtn');
-    btn.disabled = true; const old = btn.textContent; btn.textContent = '添加中…';
-    const r = await window.idy.collectAuthorAdd({ text }).catch((e) => ({ ok: false, error: e.message }));
-    btn.disabled = false; btn.textContent = old;
-    showImportResult(r, '新增');
-    await refreshAuthors();
-  };
-  $('#colImportBtn').onclick = async () => {
-    const btn = $('#colImportBtn');
-    btn.disabled = true; const old = btn.textContent; btn.textContent = '导入中…';
-    const r = await window.idy.collectImportList().catch((e) => ({ ok: false, error: e.message }));
-    btn.disabled = false; btn.textContent = old;
-    showImportResult(r, '导入采集列表');
-    await refreshAuthors();
-  };
-  $('#colExportBtn').onclick = async () => {
-    const r = await window.idy.collectExportList({ format: 'json' }).catch((e) => ({ ok: false, error: e.message }));
-    if (!r || !r.ok) { if (r && r.canceled) return; toast('导出失败：' + ((r && r.error) || '')); return; }
-    toast(`已导出 ${r.count} 位作者 → ${r.path}`);
   };
   $('#dlExportBtn').onclick = async () => {
     const r = await window.idy.collectExportRecent().catch((e) => ({ ok: false, error: e.message }));
@@ -1306,5 +1231,347 @@ async function renderExtra() {
   });
   $btn('exGoLogin').onclick = () => { settingsSec = 'dy'; location.hash = '#/settings'; };
   loadSession();
+}
+
+/* ---------- 作者项目管理（对应旧工具“项目管理”独立窗口） ---------- */
+async function renderProjects() {
+  const page = $('#page');
+  page.innerHTML = pageShell('作者项目管理', '新增 / 修改 / 删除 / 暂时屏蔽 / 迁移目录 / 更新原始昵称 / 查重 / 彻底删除', '', true) + `
+  <div class="pg">
+    <div class="panel pj-card">
+      <div class="pj-add-hd">
+        <span>请在下方文本框输入支持的链接再点击“新增项目”按钮：</span>
+        <span class="pj-cats"><b>主链接添加项目：</b>
+          <label><input id="pjCatAuthor" type="checkbox" checked> 作者作品</label>
+          <label class="off" title="IDY 当前版本不含直播录制模块"><input id="pjCatLive" type="checkbox" disabled> 直播录制</label>
+          <label><input id="pjCatLike" type="checkbox"> 喜欢作品</label>
+          <label><input id="pjCatFav" type="checkbox"> 收藏作品</label>
+        </span>
+      </div>
+      <textarea id="pjLinks" class="collect-input pj-links" rows="4" spellcheck="false" placeholder="每行一个：作者主页链接 / v.douyin 短链 / SEC_UID，可用 链接|自定义名称&#10;勾选「喜欢作品 / 收藏作品」时无需链接，会创建对应虚拟分组项目"></textarea>
+      <div class="pj-actions">
+        <button class="btn sm" id="pjAddBtn">新增项目</button>
+        <button class="btn sm ghost" id="pjBackBtn">返回主界面</button>
+        <button class="btn sm ghost" id="pjImportDbBtn">导入其他数据库</button>
+        <button class="btn sm ghost" id="pjImportOldBtn">导入旧版本采集项目</button>
+        <button class="btn sm ghost" id="pjImportLiveBtn">导入旧版本录制主播</button>
+        <span class="muted" id="pjAddSum"></span>
+      </div>
+    </div>
+    <div class="pj-ops">
+      <span class="muted">列表操作：</span>
+      <button class="btn sm ghost" data-pjop="del">删除选中项目</button>
+      <button class="btn sm ghost" data-pjop="migrate">批量迁移目录</button>
+      <button class="btn sm ghost" data-pjop="toggle">切换工作状态</button>
+      <button class="btn sm ghost" data-pjop="refresh">更新原始名称</button>
+      <button class="btn sm ghost" data-pjop="purge">彻底删除项目</button>
+      <button class="btn sm ghost" data-pjop="dup">查找名称/位置重复</button>
+      <button class="btn sm ghost" data-pjop="clear">清除标记</button>
+    </div>
+    <div class="pj-bar">
+      <span id="pjSummary">项目列表（共 0 个，选中 0 个）：</span>
+      <label><input id="pjShowDeleted" type="checkbox"> 显示已删除</label>
+      <span class="muted">排序</span>
+      <select id="pjSort" class="ipt">
+        <option value="0">工作状态-名称-类别</option>
+        <option value="1">类别-名称-工作状态</option>
+        <option value="2">类别-工作状态-名称</option>
+        <option value="3">工作状态-类别-名称</option>
+      </select>
+      <label><input id="pjRev" type="checkbox"> 逆序</label>
+      <button class="btn sm ghost" id="pjReload">刷新</button>
+      <span class="muted" id="pjState"></span>
+    </div>
+    <div id="pjDupBox" class="pj-dup hidden"></div>
+    <div class="panel pj-wrap">
+      <table class="pj-table">
+        <thead><tr><th class="pj-c0"><input id="pjAll" type="checkbox"></th><th class="pj-c1">序号</th><th class="pj-c2">类别</th><th>自定义名称</th><th>原始名称（昵称）</th><th>保存位置</th><th class="pj-c3">工作状态</th></tr></thead>
+        <tbody id="pjBody"><tr><td colspan="7" class="muted" style="padding:22px;text-align:center">加载中…</td></tr></tbody>
+      </table>
+    </div>
+    <div class="muted pj-hint">双击<b>序号</b>列更新原始名称，双击<b>类别</b>列显示项目信息，双击<b>自定义名称</b>列修改自定义名称，双击<b>原始名称</b>列跳转网页，双击<b>保存位置</b>列修改保存位置，双击<b>工作状态</b>列切换状态</div>
+  </div>`;
+
+  const joinRoot = (rel) => {
+    const root = String(STATE.sourceRoot || '').replace(/[\\/]+$/, '');
+    const r = String(rel || '').replace(/\//g, '\\').replace(/^\\+/, '');
+    return root && r ? root + '\\' + r : (root || '');
+  };
+  const catOf = (a) => (a.group ? (a.group === '我的点赞' ? '喜欢作品' : '收藏作品') : '作者作品');
+  const origName = (a) => a.dyName || a.name || '';
+  const statusOf = (a) => {
+    if (a.hidden) return ['deleted', '已删除'];
+    if (a.group) return ['group', '虚拟分组'];
+    if (a.blocked) return ['blocked', '已屏蔽'];
+    if (!a.secUid) return ['nosec', '缺 SEC_UID'];
+    if (a.status === 'running') return ['running', `采集中 第 ${a.page || 1} 页`];
+    if (a.status === 'wait') return ['wait', '等待采集'];
+    if (a.status === 'done') return ['done', a.fresh ? `采集完成 新采 ${a.fresh}` : '采集完成'];
+    if (a.status === 'fail') return ['fail', '采集失败'];
+    return ['need', '需采集'];
+  };
+  const sRank = { running: 0, wait: 1, need: 2, fail: 3, done: 4, nosec: 5, blocked: 6, group: 7, deleted: 8 };
+  const cRank = { 作者作品: 0, 喜欢作品: 1, 收藏作品: 2 };
+
+  let pjItems = [];
+  let pjPick = new Set();
+  let pjDupIds = new Set();
+  let pjSort = 0;
+  let pjRev = false;
+  let busyOp = '';
+  const byName = (a, b) => String(a.alias || a.name || '').localeCompare(String(b.alias || b.name || ''), 'zh-CN');
+  const cmp = (x, y) => {
+    const sx = statusOf(x)[0], sy = statusOf(y)[0];
+    const cx = cRank[catOf(x)] || 0, cy = cRank[catOf(y)] || 0;
+    let v = 0;
+    if (pjSort === 1) v = (cx - cy) || (sRank[sx] - sRank[sy]) || byName(x, y);
+    else if (pjSort === 2) v = (cx - cy) || (sRank[sx] - sRank[sy]) || byName(x, y);
+    else if (pjSort === 3) v = (sRank[sx] - sRank[sy]) || (cx - cy) || byName(x, y);
+    else v = (sRank[sx] - sRank[sy]) || byName(x, y) || (cx - cy);
+    return pjRev ? -v : v;
+  };
+  const visible = () => pjItems.filter((a) => $('#pjShowDeleted').checked || !a.hidden);
+  const paint = () => {
+    const box = $('#pjBody');
+    if (!box) return;
+    const rows = visible().sort(cmp);
+    const selN = rows.filter((a) => pjPick.has(a.id)).length;
+    $('#pjSummary').textContent = `项目列表（共 ${rows.length} 个，选中 ${selN} 个）：`;
+    const all = $('#pjAll');
+    if (all) all.checked = rows.length > 0 && rows.every((a) => pjPick.has(a.id));
+    if (!rows.length) { box.innerHTML = '<tr><td colspan="7" class="muted" style="padding:22px;text-align:center">没有项目</td></tr>'; return; }
+    const top = box.closest('.pj-wrap') ? box.closest('.pj-wrap').scrollTop : 0;
+    box.innerHTML = rows.map((a, i) => {
+      const [sk, st] = statusOf(a);
+      const dir = joinRoot(a.absDir || a.dirRel || a.name);
+      const cls = [a.hidden ? 'pj-deleted' : '', a.blocked ? 'pj-blocked' : '', pjDupIds.has(a.id) ? 'pj-dup-row' : ''].filter(Boolean).join(' ');
+      return `<tr data-id="${esc(a.id)}" class="${cls}">
+        <td><input type="checkbox" class="pj-chk" data-id="${esc(a.id)}" ${pjPick.has(a.id) ? 'checked' : ''}></td>
+        <td data-cell="seq" title="双击更新原始名称">${i + 1}</td>
+        <td data-cell="cat" title="双击显示项目信息">${catOf(a)}</td>
+        <td data-cell="alias" title="双击修改自定义名称">${esc(a.alias || a.name)}</td>
+        <td data-cell="orig" title="双击跳转抖音主页">${esc(origName(a))}</td>
+        <td data-cell="dir" class="pj-path" title="${esc(dir)}&#10;双击修改保存位置">${esc(dir)}</td>
+        <td data-cell="status" class="pj-st pj-st-${sk}" title="双击切换工作状态">${esc(st)}</td>
+      </tr>`;
+    }).join('');
+    if (top) box.closest('.pj-wrap').scrollTop = top;
+  };
+  const refreshProjects = async () => {
+    const r = await window.idy.collectList().catch(() => null);
+    if (!r || !$('#pjBody')) return;
+    pjItems = r.items || [];
+    const ids = new Set(pjItems.map((a) => a.id));
+    for (const id of [...pjPick]) if (!ids.has(id)) pjPick.delete(id);
+    if (!$('#pjShowDeleted').checked) for (const a of pjItems) if (a.hidden) pjPick.delete(a.id);
+    paint();
+  };
+  const runOp = async (btn, fn) => {
+    if (busyOp) return;
+    const old = btn.textContent;
+    busyOp = btn.dataset.pjop || 'op';
+    btn.disabled = true; btn.textContent = '处理中…';
+    try { return await fn(); } finally { busyOp = ''; btn.disabled = false; btn.textContent = old; }
+  };
+  const pickedIds = () => visible().filter((a) => pjPick.has(a.id)).map((a) => a.id);
+  const pickedItems = () => visible().filter((a) => pjPick.has(a.id));
+
+  // —— 表头/行选择 ——
+  $('#pjAll').onchange = (e) => {
+    const rows = visible();
+    if (e.target.checked) for (const a of rows) pjPick.add(a.id); else for (const a of rows) pjPick.delete(a.id);
+    paint();
+  };
+  $('#pjBody').addEventListener('change', (e) => {
+    const cb = e.target.closest('.pj-chk');
+    if (!cb) return;
+    if (cb.checked) pjPick.add(cb.dataset.id); else pjPick.delete(cb.dataset.id);
+    paint();
+  });
+  $('#pjShowDeleted').onchange = () => {
+    if (!$('#pjShowDeleted').checked) for (const a of pjItems) if (a.hidden) pjPick.delete(a.id);
+    paint();
+  };
+  $('#pjSort').onchange = (e) => { pjSort = Number(e.target.value) || 0; paint(); };
+  $('#pjRev').onchange = (e) => { pjRev = e.target.checked; paint(); };
+  $('#pjReload').onclick = () => refreshProjects();
+
+  // —— 双击单元格操作（对应旧工具底部提示） ——
+  $('#pjBody').addEventListener('dblclick', async (e) => {
+    const td = e.target.closest('td[data-cell]');
+    if (!td) return;
+    const tr = td.closest('tr');
+    const a = pjItems.find((x) => x.id === tr.dataset.id);
+    if (!a) return;
+    const cell = td.dataset.cell;
+    if (cell === 'seq') {
+      $('#pjState').textContent = `正在更新「${a.name}」原始昵称…`;
+      const r = await window.idy.projectsRefreshOriginal([a.id]).catch((err) => ({ ok: false, error: err.message }));
+      $('#pjState').textContent = '';
+      toast(r && r.ok ? (r.updated ? `已更新原始昵称：${a.name}` : `更新失败：${(r.errors && r.errors[0]) || '未知原因'}`) : '更新失败');
+      await refreshProjects();
+    } else if (cell === 'cat') {
+      if (a.group) return toast(`${catOf(a)}（${a.name}）· 虚拟分组 · 本地 ${a.workCount || 0} 条`);
+      location.hash = '#/author/' + encodeURIComponent(a.id);
+    } else if (cell === 'alias') {
+      const v = await askText(`修改自定义名称（原名称：${a.name}）`, { value: a.alias || '', placeholder: '留空则显示原名称', hint: '只影响显示，不改磁盘目录和原名称' });
+      if (v === null) return;
+      const r = await window.idy.collectAuthorEdit(a.id, { alias: String(v).trim() }).catch((err) => ({ ok: false, error: err.message }));
+      if (!r || !r.ok) return toast('修改失败：' + ((r && r.error) || ''));
+      toast('已保存自定义名称');
+      await refreshProjects();
+    } else if (cell === 'orig') {
+      if (!a.secUid) return toast('该项目没有 SEC_UID，无法打开抖音主页');
+      window.idy.openExternal('https://www.douyin.com/user/' + a.secUid);
+    } else if (cell === 'dir') {
+      if (a.group) return toast('虚拟分组项目不能修改保存位置');
+      if (a.hidden) return toast('已删除项目不能修改保存位置');
+      const cur = a.absDir || a.dirRel || a.name;
+      const v = await askText(`修改保存位置（「${a.name}」）`, { value: cur, placeholder: '素材根目录下的目录名', hint: '会同时重命名磁盘目录并更新作者/作品索引，目录名不能含 \\ / : * ? " < > |' });
+      if (v === null || String(v).trim() === cur) return;
+      const r = await window.idy.projectsRenameDir(a.id, String(v).trim()).catch((err) => ({ ok: false, error: err.message }));
+      if (!r || !r.ok) return toast('修改保存位置失败：' + ((r && r.error) || ''));
+      toast(`已迁移目录 → ${r.dirRel}`);
+      await refreshProjects();
+    } else if (cell === 'status') {
+      if (a.hidden) {
+        const r = await window.idy.collectAuthorRestore(a.id).catch((err) => ({ ok: false, error: err.message }));
+        if (!r || !r.ok) return toast('恢复失败：' + ((r && r.error) || ''));
+        toast(`已清除删除标记：${a.name}`);
+      } else if (a.group) {
+        toast('虚拟分组项目无需切换状态');
+      } else {
+        const r = await window.idy.collectAuthorBlock(a.id, !a.blocked).catch((err) => ({ ok: false, error: err.message }));
+        if (!r || !r.ok) return toast('操作失败：' + ((r && r.error) || ''));
+        toast(a.blocked ? `已取消屏蔽：${a.name}` : `已屏蔽（暂停采集）：${a.name}`);
+      }
+      await refreshProjects();
+    }
+  });
+
+  // —— 顶部：新增项目 / 导入 / 返回 ——
+  $('#pjBackBtn').onclick = () => { location.hash = '#/collect'; };
+  $('#pjAddBtn').onclick = async () => {
+    const cats = [];
+    if ($('#pjCatAuthor').checked) cats.push('author');
+    if ($('#pjCatLike').checked) cats.push('like');
+    if ($('#pjCatFav').checked) cats.push('fav');
+    if (!cats.length) return toast('至少勾选一个项目类别（作者作品 / 喜欢作品 / 收藏作品）');
+    const text = $('#pjLinks').value.trim();
+    if (cats.length === 1 && cats[0] === 'author' && !text) return toast('请粘贴作者主页链接 / 分享链接 / SEC_UID');
+    const btn = $('#pjAddBtn');
+    const old = btn.textContent; btn.disabled = true; btn.textContent = '新增中…';
+    const r = await window.idy.projectsAdd({ text, cats }).catch((e) => ({ ok: false, error: e.message }));
+    btn.disabled = false; btn.textContent = old;
+    if (!r || !r.ok) { toast('新增失败：' + ((r && r.error) || '未知错误')); return; }
+    const parts = [];
+    if (r.added) parts.push(`新增 ${r.added}`);
+    if (r.existing) parts.push(`已存在 ${r.existing}`);
+    if (r.restored) parts.push(`恢复 ${r.restored}`);
+    if (r.failed) parts.push(`失败 ${r.failed}`);
+    $('#pjAddSum').textContent = `上次结果：${parts.join(' · ') || '没有变化'}${r.errors && r.errors.length ? '｜' + r.errors[0] : ''}`;
+    toast(`新增项目完成：${parts.join(' · ') || '没有变化'}`);
+    if (r.added && cats.includes('author')) $('#pjLinks').value = '';
+    await refreshProjects();
+  };
+  $('#pjImportDbBtn').onclick = async () => {
+    const btn = $('#pjImportDbBtn');
+    const old = btn.textContent; btn.disabled = true; btn.textContent = '导入中…';
+    const r = await window.idy.projectsImportDatabase().catch((e) => ({ ok: false, error: e.message }));
+    btn.disabled = false; btn.textContent = old;
+    if (!r || !r.ok) { if (r && r.canceled) return; toast('导入失败：' + ((r && r.error) || '未知错误')); return; }
+    toast(`导入数据库完成：新增 ${r.added} · 已存在 ${r.existing} · 恢复 ${r.restored} · 失败 ${r.failed}${r.errors && r.errors.length ? '｜' + r.errors[0] : ''}`);
+    await refreshProjects();
+  };
+  $('#pjImportOldBtn').onclick = async () => {
+    const btn = $('#pjImportOldBtn');
+    const old = btn.textContent; btn.disabled = true; btn.textContent = '导入中…';
+    const r = await window.idy.collectImportList({ title: '导入旧版本采集项目（JSON / CSV / TXT）' }).catch((e) => ({ ok: false, error: e.message }));
+    btn.disabled = false; btn.textContent = old;
+    if (!r || !r.ok) { if (r && r.canceled) return; toast('导入失败：' + ((r && r.error) || '未知错误')); return; }
+    toast(`导入旧项目完成：新增 ${r.added} · 已存在 ${r.existing} · 恢复 ${r.restored} · 失败 ${r.failed}${r.errors && r.errors.length ? '｜' + r.errors[0] : ''}`);
+    await refreshProjects();
+  };
+  $('#pjImportLiveBtn').onclick = async () => {
+    const r = await window.idy.projectsImportLegacy({ kind: 'live' }).catch((e) => ({ ok: false, error: e.message }));
+    if (r && r.canceled) return;
+    toast((r && r.error) || '未导入');
+  };
+
+  // —— 列表操作 ——
+  $$('[data-pjop]').forEach((btn) => btn.onclick = () => runOp(btn, async () => {
+    const op = btn.dataset.pjop;
+    const items = pickedItems();
+    const ids = items.map((a) => a.id);
+    if (op === 'dup') {
+      const r = await window.idy.projectsFindDuplicates().catch((e) => ({ ok: false, error: e.message }));
+      if (!r || !r.ok) return toast('查重失败：' + ((r && r.error) || ''));
+      pjDupIds = new Set(); const box = $('#pjDupBox');
+      if (!r.groups.length) { box.classList.add('hidden'); box.innerHTML = ''; paint(); return toast('没有发现名称 / 位置 / SEC_UID 重复的项目'); }
+      for (const g of r.groups) for (const it of g.items) pjDupIds.add(it.id);
+      box.innerHTML = `<div class="pj-dup-hd">发现 ${r.groups.length} 组重复</div>` + r.groups.map((g) => `<div class="pj-dup-line"><span class="pill bad">${esc(g.type)}</span><b>${esc(g.key)}</b><span class="muted">${g.items.map((x) => `${esc(x.name)}（${esc(x.dir)}）`).join('　|　')}</span></div>`).join('');
+      box.classList.remove('hidden');
+      paint();
+      toast(`发现 ${r.groups.length} 组重复，已高亮标出`);
+      return;
+    }
+    if (!ids.length) return toast('先勾选项目');
+    if (op === 'del') {
+      if (collectRunningGuard()) return;
+      if (!confirm(`删除选中的 ${ids.length} 个项目？\n\n· 标记为“已删除”，作品进回收站，磁盘文件保留\n· 扫描不再收录，勾选“显示已删除”后可双击工作状态恢复`)) return;
+      let ok = 0;
+      for (const id of ids) { const r = await window.idy.collectAuthorDelete(id).catch(() => null); if (r && r.ok) ok++; }
+      toast(`已删除 ${ok} 个项目`);
+      await refreshProjects();
+    } else if (op === 'migrate') {
+      const good = items.filter((a) => !a.hidden && !a.group);
+      if (!good.length) return toast('选中的项目都不能迁移目录（虚拟分组/已删除）');
+      const pre = await askText(`批量迁移目录（选中 ${good.length} 个）`, { value: '', placeholder: '例如：2026_ 或 客户A_', hint: '目录会重命名为“前缀+原目录名”，磁盘文件夹与索引同步迁移；单个改名可双击保存位置列' });
+      if (pre === null || !String(pre).trim()) return;
+      const r = await window.idy.projectsBatchRename(good.map((a) => a.id), String(pre).trim()).catch((e) => ({ ok: false, error: e.message }));
+      if (!r || !r.ok) return toast('迁移失败：' + ((r && r.error) || ''));
+      toast(`已迁移 ${r.updated} 个目录${r.failed ? `，失败 ${r.failed}：${r.errors[0] || ''}` : ''}`);
+      await refreshProjects();
+    } else if (op === 'toggle') {
+      const good = items.filter((a) => !a.hidden && !a.group);
+      if (!good.length) return toast('选中的项目没有可切换状态的对象（虚拟分组/已删除不可切换）');
+      const allBlocked = good.every((a) => a.blocked);
+      let ok = 0;
+      for (const a of good) { const r = await window.idy.collectAuthorBlock(a.id, !allBlocked).catch(() => null); if (r && r.ok) ok++; }
+      toast(allBlocked ? `已取消屏蔽 ${ok} 个项目（恢复采集）` : `已屏蔽 ${ok} 个项目（暂停采集，保留作品）`);
+      await refreshProjects();
+    } else if (op === 'refresh') {
+      const good = items.filter((a) => !a.group);
+      if (!good.length) return toast('先勾选要更新原始名称的项目');
+      $('#pjState').textContent = `正在更新 ${good.length} 个项目的原始昵称…`;
+      const r = await window.idy.projectsRefreshOriginal(good.map((a) => a.id)).catch((e) => ({ ok: false, error: e.message }));
+      $('#pjState').textContent = '';
+      if (!r || !r.ok) return toast('更新失败：' + ((r && r.error) || ''));
+      toast(`更新原始名称完成：成功 ${r.updated} · 失败 ${r.failed}${r.errors && r.errors.length ? '｜' + r.errors[0] : ''}`);
+      await refreshProjects();
+    } else if (op === 'purge') {
+      if (collectRunningGuard()) return;
+      if (!confirm(`彻底删除选中的 ${ids.length} 个项目？\n\n${ids.length} 个项目的作者记录、作品索引会从数据库删除，\n并同时删除磁盘上的作者文件夹（不可恢复）！\n\n如果只是暂时不要，请用“删除选中项目/切换工作状态”。`)) return;
+      const r = await window.idy.projectsPurge(ids, true).catch((e) => ({ ok: false, error: e.message }));
+      if (!r || !r.ok) return toast('彻底删除失败：' + ((r && r.error) || ''));
+      toast(`已彻底删除 ${r.removed} 个项目（清理 ${r.removedWorks} 条作品索引）${r.failed ? `，失败 ${r.failed}：${r.errors[0] || ''}` : ''}`);
+      pjDupIds = new Set();
+      await refreshProjects();
+    } else if (op === 'clear') {
+      const hiddenIds = items.filter((a) => a.hidden).map((a) => a.id);
+      if (!hiddenIds.length) return toast('选中的项目没有“已删除”标记');
+      let ok = 0;
+      for (const id of hiddenIds) { const r = await window.idy.collectAuthorRestore(id).catch(() => null); if (r && r.ok) ok++; }
+      toast(`已清除 ${ok} 个项目的删除标记并恢复作品`);
+      await refreshProjects();
+    }
+  }));
+  const collectRunningGuard = () => {
+    // 采集任务进行中时由后端拒绝，这里只做前置提示
+    if ($('#pjSummary') && document.querySelector('#colState') && document.querySelector('#colState').textContent.includes('采集')) return true;
+    return false;
+  };
+
+  await refreshProjects();
 }
 

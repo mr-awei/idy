@@ -1411,6 +1411,80 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
     return { ok: true, hidden: false, n: ids.length };
   }
 
+  // 迁移/重命名作者目录（素材根目录下），同步重算作者/作品/合集 ID 与全部路径，扫描后不会出现重复作者
+  migrateAuthorDir(authorId, rawNewName) {
+    const a = this.db.prepare('SELECT id,name,dir_rel FROM author WHERE id=?').get(authorId);
+    if (!a) return { ok: false, error: '作者不存在' };
+    const oldRel = String(a.dir_rel || a.name || '');
+    if (!oldRel || /[\\/]/.test(oldRel)) return { ok: false, error: '虚拟分组目录不能修改保存位置' };
+    const newName = String(rawNewName || '').trim();
+    if (!newName) return { ok: false, error: '新目录名不能为空' };
+    if (/[\\/:*?"<>|]/.test(newName) || newName === '.' || newName === '..' || newName.length > 80) return { ok: false, error: '目录名包含非法字符（\\ / : * ? " < > |）或过长' };
+    if (newName === oldRel) return { ok: true, id: authorId, unchanged: true, dirRel: newName };
+    const root = this.sourceRoot;
+    if (!root) return { ok: false, error: '尚未设置素材根目录' };
+    const dup = this.db.prepare('SELECT id FROM author WHERE (dir_rel=? OR name=?) AND id<>? LIMIT 1').get(newName, newName, authorId);
+    const oldAbs = path.join(root, oldRel), newAbs = path.join(root, newName);
+    if (dup || fs.existsSync(newAbs)) return { ok: false, error: `目标目录已存在：${newName}` };
+    const works = this.db.prepare('SELECT id,kind,rel_path,abs_path,mix_id FROM work WHERE author_id=?').all(authorId);
+    const mixes = this.db.prepare('SELECT id,dir_rel FROM mix WHERE author_id=?').all(authorId);
+    const newAuthorId = idOf('author:' + newName);
+    const mixMap = new Map(mixes.map((m) => [m.id, idOf('mix:' + newName + '/' + (m.dir_rel || ''))]));
+    const workMap = new Map(works.map((w) => [w.id, idOf(w.kind + ':' + newName + '/' + w.rel_path)]));
+    const moved = fs.existsSync(oldAbs);
+    if (moved) {
+      try { fs.renameSync(oldAbs, newAbs); } catch (e) { return { ok: false, error: '移动目录失败：' + e.message }; }
+    }
+    try {
+      this.db.exec('BEGIN');
+      this.db.prepare('UPDATE author SET id=?, name=?, dir_rel=? WHERE id=?').run(newAuthorId, newName, newName, authorId);
+      for (const m of mixes) {
+        this.db.prepare('UPDATE mix SET id=?, author_id=? WHERE id=?').run(mixMap.get(m.id), newAuthorId, m.id);
+      }
+      for (const w of works) {
+        const nid = workMap.get(w.id);
+        const abs = String(w.abs_path || '');
+        const nabs = abs.toLowerCase().startsWith(oldAbs.toLowerCase()) ? newAbs + abs.slice(oldAbs.length) : abs;
+        const nmix = w.mix_id ? (mixMap.get(w.mix_id) || w.mix_id) : null;
+        this.db.prepare('UPDATE work SET id=?, author_id=?, author_name=?, abs_path=?, mix_id=? WHERE id=?').run(nid, newAuthorId, newName, nabs, nmix, w.id);
+        for (const tb of ['work_image', 'comment', 'fav', 'watch', 'like_state', 'collection_item', 'work_fp']) {
+          try { this.db.prepare(`UPDATE ${tb} SET work_id=? WHERE work_id=?`).run(nid, w.id); } catch { }
+        }
+      }
+      this.db.exec('COMMIT');
+    } catch (e) {
+      try { this.db.exec('ROLLBACK'); } catch { }
+      if (moved) { try { fs.renameSync(newAbs, oldAbs); } catch { } }
+      return { ok: false, error: '更新数据库失败：' + e.message };
+    }
+    return { ok: true, oldId: authorId, id: newAuthorId, name: newName, dirRel: newName, works: works.length };
+  }
+
+  // 彻底删除作者：清空作者/作品/合集索引，可选同时删除磁盘作者目录（仅限素材根目录内）
+  purgeAuthor(authorId, { deleteFiles = false } = {}) {
+    const a = this.db.prepare('SELECT id,name,dir_rel FROM author WHERE id=?').get(authorId);
+    if (!a) return { ok: false, error: '作者不存在' };
+    const ids = this.db.prepare('SELECT id FROM work WHERE author_id=?').all(authorId).map((r) => r.id);
+    if (ids.length) this.purgeWorks(ids);
+    try {
+      for (const id of ids) {
+        this.db.prepare('DELETE FROM comment WHERE work_id=?').run(id);
+        this.db.prepare('DELETE FROM work_fp WHERE work_id=?').run(id);
+      }
+      this.db.prepare('DELETE FROM mix WHERE author_id=?').run(authorId);
+      this.db.prepare('DELETE FROM author WHERE id=?').run(authorId);
+    } catch (e) { return { ok: false, error: e.message }; }
+    let removedDir = '';
+    if (deleteFiles && a.dir_rel && !/[\\/]/.test(a.dir_rel) && this.sourceRoot) {
+      const dir = path.join(this.sourceRoot, a.dir_rel);
+      if (isInside(this.sourceRoot, dir) && fs.existsSync(dir)) {
+        try { fs.rmSync(dir, { recursive: true, force: true }); removedDir = dir; } catch (e) { return { ok: true, removed: ids.length, dirError: e.message }; }
+      }
+    }
+    this.refreshCounts();
+    return { ok: true, removed: ids.length, removedDir, name: a.name };
+  }
+
   // 作者「删除」= 标记隐藏（重新扫描不再收录）+ 其作品进回收站
   setAuthorHidden(authorId, hidden) {
     const a = this.db.prepare('SELECT id,name FROM author WHERE id=?').get(authorId);
