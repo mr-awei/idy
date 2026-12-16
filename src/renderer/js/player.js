@@ -4,17 +4,27 @@
 // 由 app.js 按原顺序拆出，加载顺序不可调换（见 index.html）。
 /* ---------- player ---------- */
 const VOL_KEY = 'idy-volume';
+const MUTE_KEY = 'idy-muted';
 function savedVolume() {
   const raw = localStorage.getItem(VOL_KEY);
   const v = Number(raw);
   if (raw === null || !Number.isFinite(v)) return 0.3;
   return Math.min(1, Math.max(0, v));
 }
+function savedMuted() {
+  try { return localStorage.getItem(MUTE_KEY) === '1'; } catch { return false; }
+}
 function setVolume(v) {
   const n = Math.min(1, Math.max(0, Number(v) || 0));
   localStorage.setItem(VOL_KEY, String(n));
   const vid = $('#vid');
-  if (vid) { vid.volume = n; if (n > 0 && vid.muted) vid.muted = false; }
+  if (vid) {
+    vid.volume = n;
+    if (n > 0 && vid.muted) {
+      vid.muted = false;
+      try { localStorage.removeItem(MUTE_KEY); } catch { }
+    }
+  }
   const bgm = $('#bgm');
   if (bgm) bgm.volume = n;
   const slider = $('#vol');

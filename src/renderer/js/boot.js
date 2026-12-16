@@ -135,6 +135,10 @@ window.addEventListener('dragover', (e) => {
 window.addEventListener('dragleave', (e) => {
   if (e.clientX <= 0 || e.clientY <= 0) { dragOver = false; document.body.classList.remove('dropping'); }
 });
+window.addEventListener('dragend', () => {
+  dragOver = false;
+  document.body.classList.remove('dropping');
+});
 window.addEventListener('drop', async (e) => {
   const types = (e.dataTransfer && [...e.dataTransfer.types]) || [];
   if (!types.includes('Files')) return;   // 拖选中的文字进输入框：交回浏览器默认行为
@@ -144,12 +148,13 @@ window.addEventListener('drop', async (e) => {
   const files = [...((e.dataTransfer && e.dataTransfer.files) || [])];
   const paths = files.map((f) => window.idy.getFilePath(f)).filter(Boolean);
   if (!paths.length) return toast('没有识别到文件路径');
+  const hashBeforeImport = location.hash;
   toast(`正在导入 ${paths.length} 项…`);
   const r = await window.idy.importPaths(paths).catch((err) => ({ error: err.message }));
   if (!r || r.error) return toast('导入失败：' + ((r && r.error) || ''));
   toast(`已导入 ${r.works} 条作品 / ${r.authors} 个作者`);
   refreshState();
-  renderRoute();
+  if (location.hash === hashBeforeImport) renderRoute();
 });
 
 (async function boot() {

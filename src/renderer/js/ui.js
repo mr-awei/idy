@@ -225,16 +225,20 @@ async function selAction(act) {
 }
 
 /* 列表页右键菜单 */
+let cardCtxSeq = 0;
 document.addEventListener('contextmenu', async (e) => {
   const card = e.target.closest('#page .card');
   if (!card) return;
   e.preventDefault();
+  const seq = ++cardCtxSeq;
+  const epoch = ROUTE_EPOCH;
   const id = card.dataset.work;
   const w = await window.idy.work(id).catch(() => null);
-  if (!w) return;
+  if (seq !== cardCtxSeq || !card.isConnected || !w) return;
   const authorId = w.authorId || card.dataset.author || '';
   const inAuthor = !!authorId && location.hash.startsWith('#/author/') && decodeURIComponent(location.hash.split('/')[2]) === authorId;
   const a = authorId ? await window.idy.author(authorId).catch(() => null) : null;
+  if (seq !== cardCtxSeq || !card.isConnected) return;
   const pinHint = w.userPin ? '点一次取消' : `${(a && a.userPinCount) || 0}/10`;
   const dyUrl = w.dyId ? 'https://www.douyin.com/' + (w.kind === 'album' ? 'note/' : 'video/') + w.dyId : '';
   showCtx(e.clientX, e.clientY, [
@@ -250,10 +254,10 @@ document.addEventListener('contextmenu', async (e) => {
     { sep: true },
     { label: '加入合集 / 标签', run: () => openCollectionPicker(id) },
     ...(authorId ? [{ label: w.userPin ? '取消本地置顶' : '设为本地置顶', hint: pinHint, run: async () => {
-      const r = await window.idy.pinWork(authorId, id, !w.userPin);
+      const r = await window.idy.pinWork(authorId, id, !w.userPin).catch((err) => ({ ok: false, msg: err.message }));
       if (!r || !r.ok) return toast((r && r.msg) || '置顶失败');
       toast(r.pinned ? `已置顶（${r.count}/10）` : '已取消置顶');
-      renderRoute();
+      if (routeAlive(epoch)) renderRoute();
     } }] : []),
     { label: '标记为已看过', hint: '推荐降权', run: async () => { await window.idy.saveWatch(id, 1000, 1000, true); toast('已标记，首页会更少出现'); } },
     ...(authorId && !inAuthor ? [{ label: '去该作者主页', run: () => { location.hash = '#/author/' + authorId; } }] : []),
@@ -261,10 +265,11 @@ document.addEventListener('contextmenu', async (e) => {
     { label: '查看评论', run: () => showComments(id) },
     { label: '移入回收站', hint: '30 天内可恢复', run: async () => {
       if (!confirm('把这条作品移入回收站？\n\n磁盘文件不会删除，30 天内可在回收站恢复。')) return;
-      await window.idy.workTrash([id]);
+      const r = await window.idy.workTrash([id]).catch((err) => ({ error: err.message }));
+      if (r && r.error) return toast('删除失败：' + r.error);
       toast('已移入回收站');
       await refreshState();
-      renderRoute();
+      if (routeAlive(epoch)) renderRoute();
     } },
     { label: '按作者归档到年份目录', run: async () => {
       if (!confirm('把这条视频移动到作者的年份目录并更新索引？（图集不支持归档）')) return;
@@ -322,12 +327,12 @@ $('#player').addEventListener('contextmenu', (e) => {
   showCtx(e.clientX, e.clientY, [
     ...(w.remote ? [] : [
       { label: '打开文件所在位置', run: () => window.idy.reveal(w.absPath) },
-      { label: '复制完整路径', run: () => navigator.clipboard.writeText(w.absPath || '').then(() => toast('已复制路径')) },
+      { label: '复制完整路径', run: () => copyText(w.absPath || '', '已复制路径') },
       { sep: true },
     ]),
-    { label: '复制作品文案', run: () => navigator.clipboard.writeText(w.desc || w.title || '').then(() => toast('已复制文案')) },
+    { label: '复制作品文案', run: () => copyText(w.desc || w.title || '', '已复制文案') },
     ...(dyUrl ? [
-      { label: '复制抖音链接', run: () => navigator.clipboard.writeText(dyUrl).then(() => toast('已复制链接')) },
+      { label: '复制抖音链接', run: () => copyText(dyUrl, '已复制链接') },
       { label: w.kind === 'album' ? '用浏览器打开抖音原图集' : '用浏览器打开抖音原视频', run: () => window.idy.openExternal(dyUrl) },
     ] : []),
     { sep: true },
@@ -336,6 +341,7 @@ $('#player').addEventListener('contextmenu', (e) => {
         toast('抓取中…');
         const res = await window.idy.dyRefreshWork(w.id).catch(() => null);
         if (res && res.ok && res.work) {
+          if (!playerWork || playerWork.id !== w.id) return;   // 抓取期间已切条，旧结果不能覆盖新条
           const r = res.work;
           playerWork = { ...playerWork, ...r };
           $('#pInfoDesc').textContent = r.desc || r.title || $('#pInfoDesc').textContent;
@@ -390,7 +396,12 @@ $('#seek').oninput = () => {
   const v = $('#vid');
   if (Number.isFinite(v.duration)) v.currentTime = Number($('#seek').value) / 1000 * v.duration;
 };
-$('#muteBtn').onclick = () => { const v = $('#vid'); v.muted = !v.muted; $('#muteBtn').textContent = v.muted ? '🔇' : '🔊'; };
+$('#muteBtn').onclick = () => {
+  const v = $('#vid');
+  v.muted = !v.muted;
+  try { localStorage.setItem('idy-muted', v.muted ? '1' : '0'); } catch { }
+  $('#muteBtn').textContent = v.muted ? '🔇' : '🔊';
+};
 $('#vol').oninput = () => setVolume($('#vol').value);
 function cycleSpeed() {
   const rates = [1, 1.25, 1.5, 2, 3, 0.75, 0.5];
@@ -424,7 +435,7 @@ $('#shareBtn').onclick = () => {
   if (!playerWork) return;
   const p = playerWork.absPath || playerWork.relPath || '';
   if (!p) return toast('这条没有本地文件路径');
-  navigator.clipboard.writeText(p).then(() => toast('已复制素材路径')).catch(() => toast('复制失败'));
+  copyText(p, '已复制素材路径');
 };
 $('#miniBtn').onclick = async () => {
   if (!playerWork) return;

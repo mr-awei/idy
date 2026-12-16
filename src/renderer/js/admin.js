@@ -135,7 +135,9 @@ async function renderTrash() {
   box.onclick = async (e) => {
     const rs = e.target.closest('[data-restore]');
     if (rs) {
-      await window.idy.workRestore([rs.dataset.restore]);
+      const r = await window.idy.workRestore([rs.dataset.restore]).catch((err) => ({ error: err.message }));
+      if (!routeAlive(epoch)) return;
+      if (r && r.error) return toast('恢复失败：' + r.error);
       toast('已恢复');
       renderTrash();
       return;
@@ -143,14 +145,18 @@ async function renderTrash() {
     const gn = e.target.closest('[data-gone]');
     if (gn) {
       if (!confirm('只删除索引记录，磁盘文件保留。确定？')) return;
-      await window.idy.purgeWorks([gn.dataset.gone]);
+      const r = await window.idy.purgeWorks([gn.dataset.gone]).catch((err) => ({ error: err.message }));
+      if (!routeAlive(epoch)) return;
+      if (r && r.error) return toast('移除失败：' + r.error);
       toast('已移除索引');
       renderTrash();
     }
   };
   $('#trashPurge').onclick = async () => {
     if (!confirm('清空回收站？只清索引记录，磁盘文件不受影响。')) return;
-    const n = await window.idy.purgeTrash();
+    const n = await window.idy.purgeTrash().catch((e) => ({ error: e.message }));
+    if (!routeAlive(epoch)) return;
+    if (!n || n.error) return toast('清空失败：' + ((n && n.error) || '未知错误'));
     toast(`已清理 ${n.n || 0} 条记录`);
     renderTrash();
   };

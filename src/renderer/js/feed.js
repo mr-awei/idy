@@ -11,6 +11,7 @@ class VirtualFeed {
     this.loading = false;
     this.done = false;
     this.error = null;
+    this.destroyed = false;
     this.fetcher = typeof opt.fetcher === 'function' ? opt.fetcher : null;
     this.cols = 4;
     this.rowH = 380;
@@ -19,10 +20,10 @@ class VirtualFeed {
     pageEl.addEventListener('scroll', this.onScroll, { passive: true });
     this.loadMore();
   }
-  destroy() { this.page.removeEventListener('scroll', this.onScroll); }
+  destroy() { this.destroyed = true; this.page.removeEventListener('scroll', this.onScroll); }
 
   async loadMore() {
-    if (this.loading || this.done || this.error) return;
+    if (this.destroyed || this.loading || this.done || this.error) return;
     this.loading = true;
     try {
       let rows;
@@ -39,6 +40,7 @@ class VirtualFeed {
       } else {
         rows = await loadWorksPage(this.opt, this.items.length, 60);
       }
+      if (this.destroyed) return;   // 请求期间已换页，不能再把旧数据画到新页面的 #vspace
       if (!Array.isArray(rows)) rows = [];
       this.items.push(...rows);
       if (rows.length < 60) this.done = true;
@@ -61,7 +63,8 @@ class VirtualFeed {
   // 时间线跳转：把 index 之前的页先拉下来，再滚到那一行
   async jumpTo(index) {
     let guard = 60;
-    while (this.items.length <= index && !this.done && guard-- > 0) await this.loadMore();
+    while (!this.destroyed && this.items.length <= index && !this.done && guard-- > 0) await this.loadMore();
+    if (this.destroyed) return;
     if (this.startRow === -1) this.layout();
     const row = Math.floor(index / this.cols);
     const vspace = $('#vspace');
@@ -74,12 +77,14 @@ class VirtualFeed {
     const hit = (w) => !w.pinned && (() => { const d = new Date(w.createdAt || 0); return d.getFullYear() === y && d.getMonth() + 1 === m; })();
     let guard = 60;
     let idx = this.items.findIndex(hit);
-    while (idx < 0 && !this.done && guard-- > 0) { await this.loadMore(); idx = this.items.findIndex(hit); }
-    if (idx < 0) return;
+    while (!this.destroyed && idx < 0 && !this.done && guard-- > 0) { await this.loadMore(); idx = this.items.findIndex(hit); }
+    if (this.destroyed || idx < 0) return;
     await this.jumpTo(idx);
+    if (this.destroyed) return;
     // 用实际渲染出的首卡反推真实顶端索引，逐次校正
     for (let k = 0; k < 4; k++) {
       await new Promise((r) => setTimeout(r, 120));
+      if (this.destroyed) return;
       const first = document.querySelector('#vgrid .card');
       const realIdx = first ? this.items.findIndex((w) => w.id === first.dataset.work) : -1;
       if (realIdx < 0 || Math.abs(realIdx - idx) < this.cols) break;
@@ -89,6 +94,7 @@ class VirtualFeed {
   }
 
   layout() {
+    if (this.destroyed) return;
     const vspace = $('#vspace');
     const vgrid = $('#vgrid');
     if (!vspace || !vgrid) return;
@@ -121,6 +127,7 @@ class VirtualFeed {
   }
 
   scroll(force = false) {
+    if (this.destroyed) return;
     const page = this.page;
     const vspace = $('#vspace');
     const vgrid = $('#vgrid');

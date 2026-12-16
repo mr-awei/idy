@@ -339,13 +339,18 @@ async function renderCollect() {
       if (caRunning) refreshAuthors();
     }, 1200);
   };
+  let collectStarting = false;
   const startCollect = async (opts, tip) => {
-    const r = await window.idy.collectAll(opts).catch((e) => ({ ok: false, error: e.message }));
-    if (!r || !r.ok) return toast((r && r.error) || '启动失败');
-    toast(tip(r));
-    await refreshAuthors();
-    await refreshRecent();
-    ensurePoll();
+    if (collectStarting) return;   // 连点按钮时不能重复发起采集
+    collectStarting = true;
+    try {
+      const r = await window.idy.collectAll(opts).catch((e) => ({ ok: false, error: e.message }));
+      if (!r || !r.ok) return toast((r && r.error) || '启动失败');
+      toast(tip(r));
+      await refreshAuthors();
+      await refreshRecent();
+      ensurePoll();
+    } finally { collectStarting = false; }
   };
   $('#caAll').onclick = async () => {
     const total = caItems.filter(selectable).length;
@@ -730,7 +735,8 @@ async function renderAuthor(id) {
     }
   } else {
     $('#subBtn').onclick = async () => {
-      const v = await window.idy.subAuthor(a.id);
+      const v = await window.idy.subAuthor(a.id).catch((e) => { toast('操作失败：' + e.message); return null; });
+      if (v === null || !routeAlive(epoch)) return;
       toast(v ? '已订阅，首页会提示该作者新作品' : '已取消订阅');
       renderAuthor(id);
     };
@@ -739,6 +745,7 @@ async function renderAuthor(id) {
       if (!url) return;
       const r = await window.idy.dySetSec(a.id, url).catch((e) => ({ error: e.message }));
       if (!r || r.error) return toast(r && r.error ? r.error : '没识别到 SEC_UID');
+      if (!routeAlive(epoch)) return;
       toast(`已定位账号，补到 ${r.tops || 0} 条置顶`);
       renderAuthor(id);
     };
@@ -749,7 +756,7 @@ async function renderAuthor(id) {
         const r = await window.idy.dySyncAuthor(a.id).catch((e) => ({ error: e.message }));
         if (r && r.error) return toast('同步失败：' + r.error);
         toast('抖音数据已同步（含置顶）');
-        renderAuthor(id);
+        if (routeAlive(epoch)) renderAuthor(id);
       } finally {
         if (btn.isConnected) { btn.disabled = false; btn.textContent = '刷新抖音数据'; }
       }
@@ -1383,6 +1390,7 @@ async function renderExtra() {
 
 /* ---------- 作者项目管理（对应旧工具“项目管理”独立窗口） ---------- */
 async function renderProjects() {
+  const epoch = ROUTE_EPOCH;
   const page = $('#page');
   page.innerHTML = pageShell('作者项目管理', '新增 / 修改 / 删除 / 暂时屏蔽 / 迁移目录 / 更新原始昵称 / 查重 / 彻底删除', '', true) + `
   <div class="pg">
@@ -1464,6 +1472,7 @@ async function renderProjects() {
   let pjDupIds = new Set();
   let pjSort = 0;
   let pjRev = false;
+  let pjRunning = false;
   let busyOp = '';
   const byName = (a, b) => String(a.alias || a.name || '').localeCompare(String(b.alias || b.name || ''), 'zh-CN');
   const cmp = (x, y) => {
@@ -1484,7 +1493,10 @@ async function renderProjects() {
     const selN = rows.filter((a) => pjPick.has(a.id)).length;
     $('#pjSummary').textContent = `项目列表（共 ${rows.length} 个，选中 ${selN} 个）：`;
     const all = $('#pjAll');
-    if (all) all.checked = rows.length > 0 && rows.every((a) => pjPick.has(a.id));
+    if (all) {
+      all.checked = rows.length > 0 && rows.every((a) => pjPick.has(a.id));
+      all.indeterminate = !all.checked && rows.some((a) => pjPick.has(a.id));
+    }
     if (!rows.length) { box.innerHTML = '<tr><td colspan="7" class="muted" style="padding:22px;text-align:center">没有项目</td></tr>'; return; }
     const top = box.closest('.pj-wrap') ? box.closest('.pj-wrap').scrollTop : 0;
     box.innerHTML = rows.map((a, i) => {
@@ -1505,7 +1517,8 @@ async function renderProjects() {
   };
   const refreshProjects = async () => {
     const r = await window.idy.collectList().catch(() => null);
-    if (!r || !$('#pjBody')) return;
+    if (!routeAlive(epoch) || !r || !$('#pjBody')) return;
+    pjRunning = !!r.running;
     pjItems = r.items || [];
     const ids = new Set(pjItems.map((a) => a.id));
     for (const id of [...pjPick]) if (!ids.has(id)) pjPick.delete(id);
@@ -1699,8 +1712,11 @@ async function renderProjects() {
     }
   }));
   const collectRunningGuard = () => {
-    // 采集任务进行中时由后端拒绝，这里只做前置提示
-    if ($('#pjSummary') && document.querySelector('#colState') && document.querySelector('#colState').textContent.includes('采集')) return true;
+    // 项目页没有 #colState，旧判断永远为 false；用列表状态 + 全局任务中心判断
+    if (pjRunning || (typeof TASKS !== 'undefined' && [...TASKS.values()].some((t) => t.type === 'collect' && t.status === 'running'))) {
+      toast('采集任务进行中，请先停止采集再删除或彻底删除项目');
+      return true;
+    }
     return false;
   };
 

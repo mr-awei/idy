@@ -26,7 +26,7 @@ async function renderHistory() {
     `<div class="vwrap"><div id="histList"></div></div>`;
   const row = (w) => `<div class="panel-row" style="cursor:pointer" data-work="${w.id}">
       <div style="width:72px;height:96px;border-radius:5px;overflow:hidden;background:var(--card);flex:0 0 72px"><img src="idy://thumb/${w.id}" style="width:100%;height:100%;object-fit:cover" onerror="this.style.display='none'"></div>
-      <div style="flex:1;min-width:0"><div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(w.title)}</div>
+      <div style="flex:1;min-width:0"><div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(w.title || w.desc || w.filename || '未命名作品')}</div>
       <div class="muted" style="font-size:12px;margin-top:4px">${esc(w.author)} · ${fmtTime(w.posMs / 1000)} / ${fmtTime(w.durMs / 1000)}</div></div>
       <button class="btn sm" data-hist-play="${w.id}">继续播放</button>
       <button class="btn sm ghost" data-hist-del="${w.id}" title="从历史中删除">✕</button></div>`;
@@ -37,7 +37,9 @@ async function renderHistory() {
     const del = e.target.closest('[data-hist-del]');
     if (del) {
       e.stopPropagation();
-      await window.idy.historyRemove(del.dataset.histDel);
+      const r = await window.idy.historyRemove(del.dataset.histDel).catch((err) => ({ error: err.message }));
+      if (!routeAlive(epoch)) return;
+      if (r && r.error) return toast('删除失败：' + r.error);
       toast('已从历史中删除');
       renderHistory();
       return;
@@ -47,7 +49,9 @@ async function renderHistory() {
   };
   if ($('#histClearAll')) $('#histClearAll').onclick = async () => {
     if (!confirm('清空全部观看记录？（素材文件不受影响）')) return;
-    await window.idy.historyClear();
+    const r = await window.idy.historyClear().catch((err) => ({ error: err.message }));
+    if (!routeAlive(epoch)) return;
+    if (r && r.error) return toast('清空失败：' + r.error);
     toast('观看历史已清空');
     renderHistory();
   };
@@ -284,6 +288,7 @@ async function renderSettings() {
   $('#errClearBtn').onclick = async () => {
     if (!confirm('清空全部运行错误日志？清空后无法恢复。')) return;
     const r = await window.idy.errorsClear().catch(() => null);
+    if (!routeAlive(epoch)) return;
     if (!r) return toast('清空失败');
     toast('日志已清空'); renderSettings();
   };
@@ -370,15 +375,20 @@ async function renderSettings() {
     toast('已切换主题');
   };
   $('#setLogin').onclick = async () => {
-    if (dy.loggedIn) { await window.idy.dyLogout(); toast('已退出抖音账号'); return renderRoute(); }
+    if (dy.loggedIn) {
+      await window.idy.dyLogout();
+      toast('已退出抖音账号');
+      if (routeAlive(epoch)) renderRoute();
+      return;
+    }
     const btn = $('#setLogin');
     btn.disabled = true; btn.textContent = '等待扫码…';
     try {
       const r = await window.idy.dyLogin().catch((e) => ({ loggedIn: false, error: e.message }));
       if (r.error) toast('登录失败：' + r.error);
       else toast(r.loggedIn ? `登录成功：${(r.user && r.user.nickname) || ''}` : (r.cancelled ? '已取消登录' : '未完成登录'));
-    } finally { btn.disabled = false; btn.textContent = '登录'; }
-    renderRoute();
+    } finally { if (btn.isConnected) { btn.disabled = false; btn.textContent = '登录'; } }
+    if (routeAlive(epoch)) renderRoute();
   };
   let scale = Number(localStorage.getItem('idy-scale') || 1);
   const apply = () => { $('#scaleVal').textContent = Math.round(scale * 100) + '%'; document.documentElement.style.zoom = scale; localStorage.setItem('idy-scale', scale); };

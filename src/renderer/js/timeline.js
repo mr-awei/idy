@@ -85,8 +85,11 @@ function paintTimeline() {
   }
 }
 
+let tlPreviewSeq = 0;
 async function refreshTlPreview() {
   if (!tl || $('#tlModal').classList.contains('hidden')) return;
+  const seq = ++tlPreviewSeq;
+  const token = tl;
   const ms = tl.mode === 'gif' ? tl.start : tl.pos;
   const v = $('#vid');
   let url = '';
@@ -95,11 +98,11 @@ async function refreshTlPreview() {
     url = await grabFrame(v);
   } catch (e) {
     // canvas 被污染（理论上加了 CORS 就不会）：退回主进程 ffmpeg 抽帧
-    const r = await window.idy.framePreview(tl.id, ms).catch(() => null);
+    const r = await window.idy.framePreview(token.id, ms).catch(() => null);
     if (r && r.dataUrl) url = r.dataUrl;
-    else $('#tlEmpty').textContent = (r && r.error === 'no-ffmpeg') ? '没检测到 ffmpeg：预览不可用，但仍可按时间保存' : '预览不可用';
+    else if (seq === tlPreviewSeq) $('#tlEmpty').textContent = (r && r.error === 'no-ffmpeg') ? '没检测到 ffmpeg：预览不可用，但仍可按时间保存' : '预览不可用';
   }
-  if (!tl) return;
+  if (seq !== tlPreviewSeq || tl !== token) return;   // 已切时间/关闭/换作品，旧帧不能覆盖
   if (url) {
     $('#tlImg').src = url;
     $('#tlImg').classList.remove('hidden');
@@ -120,7 +123,9 @@ $('#tlRange').oninput = () => {
 };
 $('#tlStart').oninput = () => {
   if (!tl) return;
-  tl.start = Math.min(Number($('#tlStart').value), tl.end - 200);
+  // 与结束点一致：最短 200ms、最长 30s，不能只限制结束滑块
+  const min = Math.max(0, tl.end - 30000);
+  tl.start = Math.max(min, Math.min(Number($('#tlStart').value), tl.end - 200));
   $('#tlStart').value = String(tl.start);
   paintTimeline();
   queuePreview();
@@ -150,6 +155,7 @@ $('#tlPrevFrame').onclick = () => tlStep(-1);
 $('#tlNextFrame').onclick = () => tlStep(1);
 function closeTimeline() {
   clearTimeout(tlTimer);
+  tlPreviewSeq++;
   tl = null;
   $('#tlModal').classList.add('hidden');
   $('#tlImg').removeAttribute('src');
@@ -291,13 +297,19 @@ function openPlayer(w, keepPos = false, refetched = false) {
     $('#vid').src = w.media;
     $('#vid').currentTime = 0;
     setVolume(savedVolume());
+    const startMuted = savedMuted();
+    $('#vid').muted = startMuted;
+    $('#muteBtn').textContent = startMuted ? '🔇' : '🔊';
     if (!w.remote) window.idy.watch(w.id).then((st) => {
       if (!st || !st.pos_ms || st.finished) return;
       if (!playerWork || playerWork.id !== w.id) return;   // 已切到别的作品，别把旧进度盖到新视频上
-      $('#vid').addEventListener('loadedmetadata', () => {
+      const seekResume = () => {
         if (!playerWork || playerWork.id !== w.id) return;
         try { $('#vid').currentTime = st.pos_ms / 1000; } catch { }
-      }, { once: true });
+      };
+      // watch IPC 返回时元数据可能已经就绪，再监听 loadedmetadata 会永远等不到
+      if ($('#vid').readyState >= 1) seekResume();
+      else $('#vid').addEventListener('loadedmetadata', seekResume, { once: true });
       toast('已恢复上次进度 ' + fmtTime(st.pos_ms / 1000));
     }).catch(() => {});
     $('#vid').play().catch(() => toast('点击播放开始'));

@@ -64,6 +64,7 @@ function closeTopLayer() {
     const el = $(sel);
     if (el && !el.classList.contains('hidden')) {
       if (sel === '#tlModal') { closeTimeline(); return true; }
+      if (sel === '#commentModal') { const b = $('#cmClose'); if (b) b.click(); else el.classList.add('hidden'); return true; }
       if (sel === '#pickModal') { const b = $('#pickClose'); if (b) b.click(); else el.classList.add('hidden'); return true; }
       if (sel === '#inputModal') { const b = $('#inputCancel'); if (b) b.click(); else el.classList.add('hidden'); return true; }
       el.classList.add('hidden');

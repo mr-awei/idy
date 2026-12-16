@@ -6,25 +6,34 @@
 class PagedList {
   constructor(pageEl, boxEl, fetcher, render, opt = {}) {
     this.page = pageEl; this.box = boxEl; this.fetcher = fetcher; this.render = render;
-    this.offset = 0; this.loading = false; this.done = false; this.pageSize = opt.pageSize || 60;
+    this.offset = 0; this.loading = false; this.done = false; this.failed = false; this.destroyed = false; this.pageSize = opt.pageSize || 60;
     this.onItems = opt.onItems || null;
     this.onScroll = () => this.check();
     pageEl.addEventListener('scroll', this.onScroll, { passive: true });
     this.load();
   }
-  destroy() { this.page.removeEventListener('scroll', this.onScroll); }
+  destroy() { this.destroyed = true; this.page.removeEventListener('scroll', this.onScroll); }
   check() {
-    if (this.loading || this.done || !this.box.isConnected) return;
+    if (this.loading || this.done || this.failed || !this.box.isConnected) return;
     const bottom = this.box.getBoundingClientRect().bottom - this.page.getBoundingClientRect().bottom;
     if (bottom < 800) this.load();
+  }
+  retry() {
+    if (this.loading) return;
+    this.done = false;
+    this.failed = false;
+    if (this.offset === 0) this.box.innerHTML = '';
+    this.load();
   }
   async load() {
     if (this.loading || this.done) return;
     this.loading = true;
+    this.failed = false;
+    const first = this.offset === 0;
     try {
       const r = await this.fetcher(this.offset, this.pageSize);
+      if (this.destroyed || !this.box.isConnected) return;   // 已换页，旧结果不能再写 DOM / pageQueue
       const arr = Array.isArray(r) ? r : ((r && r.items) || []);
-      const first = this.offset === 0;
       this.offset += arr.length;
       if (arr.length < this.pageSize) this.done = true;
       if (first) this.box.innerHTML = '';
@@ -32,8 +41,14 @@ class PagedList {
       if (this.onItems) this.onItems(arr);
       this.check();
     } catch (e) {
-      this.box.insertAdjacentHTML('beforeend', `<div class="empty" style="grid-column:1/-1"><div class="big">!</div>加载失败：${esc(e.message)}</div>`);
-      this.done = true;
+      if (this.destroyed || !this.box.isConnected) return;
+      this.failed = true;
+      const msg = esc(e && e.message ? e.message : '网络或数据库异常');
+      const html = `<div class="empty" style="grid-column:1/-1"><div class="big">!</div>${first ? '加载失败' : '加载下一页失败'}：${msg}<div style="margin-top:10px"><button class="btn sm" data-pl-retry>重试</button></div></div>`;
+      if (first) this.box.innerHTML = html;
+      else this.box.insertAdjacentHTML('beforeend', html);
+      const btn = this.box.querySelector('[data-pl-retry]:last-of-type') || this.box.querySelector('[data-pl-retry]');
+      if (btn) btn.onclick = () => this.retry();
     } finally { this.loading = false; }
   }
 }
@@ -111,7 +126,12 @@ window.idy.onTask((t) => {
 // 恢复备份 / 清缓存之后：状态与页面全部重来，不然还显示旧数据
 window.idy.onLibraryReloaded((p) => {
   refreshState();
-  if (playerWork) window.idy.work(playerWork.id).then((w) => { if (w) playerWork = w; }).catch(() => { });
+  if (playerWork) {
+    const reloadId = playerWork.id;
+    window.idy.work(reloadId).then((w) => {
+      if (w && playerWork && playerWork.id === reloadId) playerWork = w;
+    }).catch(() => { });
+  }
   // 播放中只刷新后台数据，不重建页面，否则原生画面会闪一下
   if (!playerWork) renderRoute();
   if (p && p.reason === 'cache') toast('缓存已清理，正在重新加载');
@@ -131,6 +151,8 @@ async function renderRoute() {
   if (feed) { feed.destroy(); feed = null; }
   if (paged) { paged.destroy(); paged = null; }
   if (window.__idyDyScroll) { window.__idyDyScroll.page.removeEventListener('scroll', window.__idyDyScroll.fn); window.__idyDyScroll = null; }
+  const scrollPage = $('#page');
+  if (scrollPage) scrollPage.scrollTop = 0;   // 新页面不能停在上一页的滚动深度
   pageQueue = [];   // 换页必须清空，否则会拿上一页的顺序去连播
   const token = ++renderSeq;
   ROUTE_EPOCH = token;
