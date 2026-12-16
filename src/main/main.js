@@ -4,6 +4,7 @@ const { app, BrowserWindow, ipcMain, protocol, shell, session } = require('elect
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { Readable } = require('node:stream');
 const { Library } = require('./library');
 const { Config } = require('./config');
@@ -1447,12 +1448,21 @@ app.whenReady().then(async () => {
     cover: false,       // 额外保存封面到缓存目录
     music: false,       // 额外保存原声 mp3
     gap: 1200,          // 请求间隔（毫秒，越大越慢越稳）
+    maxPages: 0,        // 每位作者最多翻几页（0 = 不限）
+    minLikes: 0,        // 最低点赞数（0 = 不限）
+    excludeWords: '',   // 文案排除关键词（逗号/空格分隔）
+    skipTop: false,     // 跳过置顶作品
+    retries: 3,         // 单条下载失败重试次数
   };
   function collectSettings() {
     const saved = config.get('collectSettings', {}) || {};
     const o = { ...COLLECT_DEF };
     for (const k of Object.keys(COLLECT_DEF)) if (saved[k] !== undefined && saved[k] !== null) o[k] = saved[k];
     o.maxNew = Math.max(0, Math.min(100000, Math.round(Number(o.maxNew) || 0)));
+    o.maxPages = Math.max(0, Math.min(300, Math.round(Number(o.maxPages) || 0)));
+    o.minLikes = Math.max(0, Math.round(Number(o.minLikes) || 0));
+    o.retries = Math.max(1, Math.min(8, Math.round(Number(o.retries) || 3)));
+    o.excludeWords = String(o.excludeWords || '').slice(0, 300);
     o.maxDur = Math.max(0, Math.min(36000, Number(o.maxDur) || 0));
     o.videoKind = [0, 1, 2, 3].includes(Number(o.videoKind)) ? Number(o.videoKind) : 0;
     o.descLen = Math.max(0, Math.min(200, Math.round(Number(o.descLen) || 0)));
@@ -1460,7 +1470,7 @@ app.whenReady().then(async () => {
     o.startDate = /^\d{4}-\d{2}-\d{2}$/.test(String(o.startDate || '')) ? String(o.startDate) : '';
     o.endDate = /^\d{4}-\d{2}-\d{2}$/.test(String(o.endDate || '')) ? String(o.endDate) : '';
     o.tpl = String(o.tpl || '%ID_%Desc').slice(0, 80) || '%ID_%Desc';
-    for (const k of ['skipExisting', 'forceAll', 'albums', 'byYear', 'byQuarter', 'strip', 'setFileTime', 'cover', 'music']) o[k] = !!o[k];
+    for (const k of ['skipExisting', 'forceAll', 'albums', 'byYear', 'byQuarter', 'strip', 'setFileTime', 'cover', 'music', 'skipTop']) o[k] = !!o[k];
     if (o.byQuarter && !o.byYear) o.byQuarter = false;
     return o;
   }
@@ -1514,10 +1524,14 @@ app.whenReady().then(async () => {
     broadcast('collect:author', { id, ...authorStateMap[id] });
   }
   function collectAuthorsList() {
-    const rows = lib.db.prepare("SELECT id,name,sec_uid,dir_rel,work_count FROM author WHERE COALESCE(hidden,0)=0 ORDER BY name COLLATE NOCASE").all();
+    const rows = lib.db.prepare("SELECT id,name,alias,sec_uid,dir_rel,work_count,blocked,hidden FROM author ORDER BY name COLLATE NOCASE").all();
     return rows.map((r) => {
       const group = /^(我的点赞|我的收藏)(?:\/|$)/.test(r.dir_rel || '');
-      return { id: r.id, name: r.name, secUid: r.sec_uid || '', dirRel: group ? '' : (r.dir_rel || ''), group: group ? r.dir_rel.split('/')[0] : '', workCount: r.work_count || 0, ...(authorStateMap[r.id] || {}) };
+      return {
+        id: r.id, name: r.name, alias: r.alias || '', displayName: r.alias || r.name, secUid: r.sec_uid || '',
+        dirRel: group ? '' : (r.dir_rel || ''), group: group ? r.dir_rel.split('/')[0] : '', workCount: r.work_count || 0,
+        blocked: !!r.blocked, hidden: !!r.hidden, ...(authorStateMap[r.id] || {})
+      };
     });
   }
   rpc('collect:list', () => ({ running: collectState.running, items: collectAuthorsList() }));
@@ -1528,12 +1542,268 @@ app.whenReady().then(async () => {
     return true;
   });
 
+  // ---------- 采集列表作者管理：新增 / 修改 / 删除 / 暂时屏蔽 ----------
+  const isSecUid = (s) => /^MS4w[A-Za-z0-9_\-]{20,}$/.test(String(s || '').trim());
+  const idOf16 = (t) => crypto.createHash('sha1').update(t).digest('hex').slice(0, 16);
+  async function secFromInput(line) {
+    let s = String(line || '').trim();
+    if (!s) return '';
+    if (isSecUid(s)) return s;
+    let t = parseTarget(s);
+    if (t && t.type === 'short') { const real = await resolveShort(t.url); t = real ? parseTarget(real) : null; }
+    if (t && t.type === 'author' && isSecUid(t.secUid)) return t.secUid;
+    if (t && t.type === 'video') {
+      const sec = await dy.secFromVideo(t.awemeId).catch(() => '');
+      return isSecUid(sec) ? sec : '';
+    }
+    const m = s.match(/MS4w[A-Za-z0-9_\-]{20,}/);
+    return m ? m[0] : '';
+  }
+  async function addAuthorBySec(secUid, opt = {}) {
+    const sec = String(secUid || '').trim();
+    if (!isSecUid(sec)) return { ok: false, secUid: sec, error: '不是有效的 SEC_UID' };
+    const ex = lib.db.prepare('SELECT id,name,alias,dir_rel,hidden,blocked,sec_uid FROM author WHERE sec_uid=? LIMIT 1').get(sec);
+    if (ex) {
+      let restored = false;
+      if (ex.hidden) { lib.restoreAuthor(ex.id); restored = true; }
+      if (ex.blocked) lib.setAuthorBlocked(ex.id, false);
+      if (opt.alias) lib.db.prepare('UPDATE author SET alias=? WHERE id=?').run(String(opt.alias).trim().slice(0, 40), ex.id);
+      if (!ex.sec_uid) lib.db.prepare('UPDATE author SET sec_uid=? WHERE id=?').run(sec, ex.id);
+      if (restored) broadcast('library:reloaded', { at: Date.now(), reason: 'authorAdd' });
+      return { ok: true, existing: true, restored, id: ex.id, name: opt.alias || ex.alias || ex.name, secUid: sec };
+    }
+    if (!lib.sourceRoot) return { ok: false, secUid: sec, error: '尚未设置素材根目录' };
+    let prof = null;
+    prof = await Promise.race([dy.profile(sec).catch(() => null), new Promise((r) => setTimeout(() => r(null), 20000))]);
+    if (!prof) return { ok: false, secUid: sec, error: '拉取作者资料失败（请先登录抖音，或检查主页链接）' };
+    const nick = String(prof.nickname || '').trim();
+    if (!nick) return { ok: false, secUid: sec, error: '作者昵称为空，无法创建目录' };
+    const root = lib.sourceRoot;
+    const used = (d) => !!lib.db.prepare('SELECT 1 FROM author WHERE dir_rel=? OR name=? LIMIT 1').get(d, d) || fs.existsSync(path.join(root, d));
+    let dir = Library.safeName(nick) || ('作者_' + sec.slice(-6));
+    if (used(dir)) {
+      let base = dir + '_' + sec.slice(-4), i = 2;
+      while (used(base)) base = dir + '_' + sec.slice(-4) + '_' + (i++);
+      dir = base;
+    }
+    try { fs.mkdirSync(path.join(root, dir), { recursive: true }); } catch (e) { return { ok: false, secUid: sec, error: '创建作者目录失败：' + e.message }; }
+    const id = idOf16('author:' + dir);
+    try {
+      lib.db.prepare(`INSERT INTO author(id,name,dir_rel,sec_uid,dy_nickname,alias,uid,douyin_id,signature,dy_signature,avatar_url,dy_work_count,dy_follower_count,dy_following_count,dy_like_count,work_count,last_at,hidden,blocked)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,0,0)`).run(
+        id, dir, dir, sec, nick, String(opt.alias || '').trim().slice(0, 40) || null,
+        prof.uid || '', prof.douyinId || '', prof.signature || '', prof.signature || '', prof.avatar || '',
+        prof.workCount || 0, prof.followerCount || 0, prof.followingCount || 0, prof.likeCount || 0, Date.now());
+    } catch (e) { return { ok: false, secUid: sec, error: '写入作者库失败：' + e.message }; }
+    lib.ensureAvatar(id).catch(() => null);
+    broadcast('library:reloaded', { at: Date.now(), reason: 'authorAdd' });
+    return { ok: true, added: true, id, name: opt.alias || nick, secUid: sec, dirRel: dir };
+  }
+  rpc('collect:authorAdd', async (_e, opt = {}) => {
+    const lines = String(opt.text || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean).slice(0, 100);
+    const results = [];
+    if (!lines.length) return { ok: false, error: '请输入作者主页链接或 SEC_UID' };
+    for (const line of lines) {
+      if (collectState.running) { results.push({ ok: false, input: line, error: '采集中，稍后再新增' }); continue; }
+      const sec = await secFromInput(line);
+      if (!sec) { results.push({ ok: false, input: line, error: '没识别到 SEC_UID（请粘作者主页链接 / 分享链接 / SEC_UID）' }); continue; }
+      let alias = '';
+      if (line.includes('|')) alias = line.split('|').slice(1).join('|').trim();
+      const r = await addAuthorBySec(sec, { alias });
+      results.push({ ...r, input: line });
+      await sleep(700);
+    }
+    const added = results.filter((r) => r.ok && r.added).length;
+    const existing = results.filter((r) => r.ok && r.existing).length;
+    const restored = results.filter((r) => r.ok && r.restored).length;
+    const failed = results.filter((r) => !r.ok);
+    return { ok: true, added, existing, restored, failed: failed.length, results, errors: failed.map((f) => `${f.input || f.secUid || ''}：${f.error}`) };
+  });
+  rpc('collect:authorEdit', (_e, id, patch = {}) => {
+    const a = lib.db.prepare('SELECT id,name,alias,sec_uid FROM author WHERE id=?').get(String(id || ''));
+    if (!a) return { ok: false, error: '作者不存在' };
+    const alias = patch.alias !== undefined ? String(patch.alias || '').trim().slice(0, 40) : (a.alias || '');
+    let sec = a.sec_uid || '';
+    if (patch.secUid !== undefined) {
+      const input = String(patch.secUid || '').trim();
+      if (input) {
+        if (!isSecUid(input)) return { ok: false, error: 'SEC_UID 格式不对（应以 MS4w 开头）' };
+        const dup = lib.db.prepare('SELECT id,name FROM author WHERE sec_uid=? AND id<>? LIMIT 1').get(input, a.id);
+        if (dup) return { ok: false, error: `该 SEC_UID 已被作者「${dup.name}」使用` };
+        sec = input;
+      } else sec = '';
+    }
+    lib.db.prepare('UPDATE author SET alias=?, sec_uid=? WHERE id=?').run(alias || null, sec || null, a.id);
+    broadcast('library:reloaded', { at: Date.now(), reason: 'authorEdit' });
+    return { ok: true, alias, secUid: sec };
+  });
+  rpc('collect:authorBlock', (_e, id, on) => {
+    const r = lib.setAuthorBlocked(String(id || ''), !!on);
+    if (r.ok) broadcast('library:reloaded', { at: Date.now(), reason: 'authorBlock' });
+    return r;
+  });
+  rpc('collect:authorDelete', (_e, id) => {
+    if (collectState.running) return { ok: false, error: '采集中，稍后再删除' };
+    const r = lib.setAuthorHidden(String(id || ''), true);
+    if (r.ok) broadcast('library:reloaded', { at: Date.now(), reason: 'authorDelete' });
+    return r;
+  });
+  rpc('collect:authorRestore', (_e, id) => {
+    const r = lib.restoreAuthor(String(id || ''));
+    if (r.ok) broadcast('library:reloaded', { at: Date.now(), reason: 'authorRestore' });
+    return r;
+  });
+
+  // ---------- 采集列表 / 下载列表 导入导出 ----------
+  const csvCell = (v) => { const s = String(v === undefined || v === null ? '' : v); return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+  const stampName = () => { const d = new Date(); const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`; };
+  function collectExportRows() {
+    return lib.db.prepare('SELECT id,name,alias,sec_uid,dir_rel,work_count,blocked,hidden FROM author ORDER BY name COLLATE NOCASE').all()
+      .filter((r) => !r.hidden)
+      .map((r) => ({
+        name: r.alias || r.name, localName: r.name, alias: r.alias || '', secUid: r.sec_uid || '',
+        dirRel: r.dir_rel || '', workCount: r.work_count || 0, blocked: !!r.blocked,
+        home: r.sec_uid ? 'https://www.douyin.com/user/' + r.sec_uid : ''
+      }));
+  }
+  rpc('collect:exportList', async (_e, opt = {}) => {
+    const { dialog } = require('electron');
+    const fmt = ['csv', 'txt'].includes(opt.format) ? opt.format : 'json';
+    const rows = collectExportRows();
+    const filters = fmt === 'json' ? [{ name: 'JSON', extensions: ['json'] }] : fmt === 'csv' ? [{ name: 'CSV / Excel', extensions: ['csv'] }] : [{ name: '文本', extensions: ['txt'] }];
+    const r = await dialog.showSaveDialog(win, { title: '导出采集列表', defaultPath: `IDY-采集列表-${stampName()}.${fmt}`, filters });
+    if (r.canceled || !r.filePath) return { ok: false, canceled: true };
+    let text;
+    if (fmt === 'json') text = JSON.stringify({ app: 'IDY', type: 'collect-authors', version: 1, exportedAt: Date.now(), items: rows }, null, 2);
+    else if (fmt === 'csv') {
+      text = '\uFEFF' + ['名称,自定义名称,SEC_UID,保存目录,作品数,已屏蔽,主页链接',
+        ...rows.map((x) => [x.name, x.alias, x.secUid, x.dirRel, x.workCount, x.blocked ? 1 : 0, x.home].map(csvCell).join(','))].join('\r\n');
+    } else text = rows.map((x) => `${x.name}\t${x.alias}\t${x.secUid}\t${x.dirRel}`).join('\r\n');
+    try { fs.writeFileSync(r.filePath, text, 'utf8'); } catch (e) { return { ok: false, error: e.message }; }
+    return { ok: true, path: r.filePath, count: rows.length };
+  });
+  rpc('collect:importList', async () => {
+    const { dialog } = require('electron');
+    if (collectState.running) return { ok: false, error: '采集中，稍后再导入' };
+    const r = await dialog.showOpenDialog(win, { title: '导入采集列表（JSON / CSV / TXT，支持主页链接或 SEC_UID）', properties: ['openFile'], filters: [{ name: '采集列表', extensions: ['json', 'csv', 'txt'] }] });
+    if (r.canceled || !r.filePaths || !r.filePaths[0]) return { ok: false, canceled: true };
+    let raw = '';
+    try { raw = fs.readFileSync(r.filePaths[0], 'utf8').replace(/^\uFEFF/, ''); } catch (e) { return { ok: false, error: e.message }; }
+    const entries = [];
+    const s = raw.trim();
+    if (s.startsWith('{') || s.startsWith('[')) {
+      try {
+        const j = JSON.parse(s);
+        const arr = Array.isArray(j) ? j : (j.items || j.authors || []);
+        for (const it of arr) {
+          if (typeof it === 'string') entries.push({ line: it, alias: '' });
+          else if (it && typeof it === 'object') {
+            const sec = it.secUid || it.sec_uid || '';
+            const link = it.home || it.url || it.link || '';
+            entries.push({ line: sec || link, alias: it.alias || it.customName || '' });
+          }
+        }
+      } catch (e) { return { ok: false, error: 'JSON 解析失败：' + e.message }; }
+    } else {
+      const lines = s.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+      let secIdx = -1, aliasIdx = -1;
+      const head = (lines[0] || '').split(',').map((x) => x.replace(/^"|"$/g, ''));
+      if (head.some((h) => /SEC_UID/i.test(h))) {
+        secIdx = head.findIndex((h) => /SEC_UID/i.test(h));
+        aliasIdx = head.findIndex((h) => /自定义名称/.test(h));
+        lines.shift();
+      }
+      for (const ln of lines) {
+        let line = ln, alias = '';
+        if (secIdx >= 0) {
+          const cols = ln.split(',').map((x) => x.replace(/^"|"$/g, '').replace(/""/g, '"'));
+          line = cols[secIdx] || ln; alias = aliasIdx >= 0 ? (cols[aliasIdx] || '') : '';
+        }
+        const m = ln.match(/MS4w[A-Za-z0-9_\-]{20,}/);
+        entries.push({ line: line || (m ? m[0] : ln), alias });
+      }
+    }
+    const list = entries.filter((x) => x.line).slice(0, 200);
+    if (!list.length) return { ok: false, error: '文件里没有可导入的作者' };
+    const results = [];
+    for (const en of list) {
+      const sec = await secFromInput(en.line);
+      if (!sec) { results.push({ ok: false, input: en.line, error: '没识别到 SEC_UID' }); continue; }
+      results.push(await addAuthorBySec(sec, { alias: en.alias }));
+      await sleep(600);
+    }
+    const added = results.filter((x) => x.ok && x.added).length;
+    const existing = results.filter((x) => x.ok && x.existing).length;
+    const restored = results.filter((x) => x.ok && x.restored).length;
+    const failed = results.filter((x) => !x.ok);
+    return { ok: true, added, existing, restored, failed: failed.length, errors: failed.map((f) => `${f.secUid || f.input || ''}：${f.error}`) };
+  });
+  rpc('collect:exportRecent', async () => {
+    const { dialog } = require('electron');
+    const r = await dialog.showSaveDialog(win, { title: '导出下载列表', defaultPath: `IDY-下载列表-${stampName()}.json`, filters: [{ name: 'JSON', extensions: ['json'] }] });
+    if (r.canceled || !r.filePath) return { ok: false, canceled: true };
+    try {
+      fs.writeFileSync(r.filePath, JSON.stringify({ app: 'IDY', type: 'collect-recent', version: 1, exportedAt: Date.now(), items: collectRecent }, null, 2), 'utf8');
+    } catch (e) { return { ok: false, error: e.message }; }
+    return { ok: true, path: r.filePath, count: collectRecent.length };
+  });
+  rpc('collect:importRecent', async () => {
+    const { dialog } = require('electron');
+    const r = await dialog.showOpenDialog(win, { title: '导入下载列表（JSON / TXT）', properties: ['openFile'], filters: [{ name: '下载列表', extensions: ['json', 'txt'] }] });
+    if (r.canceled || !r.filePaths || !r.filePaths[0]) return { ok: false, canceled: true };
+    let raw = '';
+    try { raw = fs.readFileSync(r.filePaths[0], 'utf8').replace(/^\uFEFF/, ''); } catch (e) { return { ok: false, error: e.message }; }
+    let rows = [];
+    const s = raw.trim();
+    if (s.startsWith('{') || s.startsWith('[')) {
+      try {
+        const j = JSON.parse(s);
+        rows = Array.isArray(j) ? j : (j.items || j.recent || []);
+      } catch (e) { return { ok: false, error: 'JSON 解析失败：' + e.message }; }
+    } else {
+      for (const ln of s.split(/\r?\n/).map((x) => x.trim()).filter(Boolean)) {
+        const t = parseTarget(ln);
+        if (t && t.type === 'video') rows.push({ awemeId: t.awemeId, desc: ln.slice(0, 120), status: 'fail', reason: '导入的历史记录', kind: 'video' });
+        else if (t && t.type === 'author') rows.push({ author: ln.slice(0, 60), desc: '导入的作者主页记录', status: 'fail', reason: '导入的历史记录', kind: 'author', secUid: t.secUid });
+      }
+    }
+    if (!Array.isArray(rows) || !rows.length) return { ok: false, error: '文件里没有可导入的下载记录' };
+    const seen = new Set(collectRecent.map((x) => `${x.awemeId || ''}|${x.dir || ''}|${x.status || ''}`));
+    const added = [];
+    for (const it of rows.slice(0, 400)) {
+      if (!it || typeof it !== 'object') continue;
+      const row = {
+        rid: 'r' + (++recentSeq) + '_' + Date.now() + '_' + added.length,
+        at: Number(it.at) || Date.now(),
+        awemeId: String(it.awemeId || it.id || ''),
+        author: String(it.author || it.nickname || ''),
+        desc: String(it.desc || it.title || ''),
+        durationMs: Number(it.durationMs) || 0,
+        status: ['done', 'fail', 'downloading', 'wait'].includes(it.status) ? it.status : 'fail',
+        reason: String(it.reason || ''),
+        file: String(it.file || ''),
+        kind: it.kind || 'video',
+        dir: String(it.dir || ''),
+        imported: true,
+      };
+      if (row.status === 'downloading') { row.status = 'fail'; row.reason = row.reason || '导入时未完成'; }
+      const key = `${row.awemeId}|${row.dir}|${row.status}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      added.push(row);
+    }
+    if (!added.length) return { ok: true, added: 0, skipped: rows.length };
+    collectRecent = [...added, ...collectRecent].slice(0, 400);
+    recentDirty = true; recentSave();
+    return { ok: true, added: added.length, skipped: rows.length - added.length };
+  });
+
   // 采集列表全部作者的全部作品：后台顺序跑，跳过本地已有，按年/季存进各自现有目录
   rpc('collect:all', (_e, opt = {}) => {
     if (collectState.running) return { ok: false, error: '已有采集任务在进行中' };
     const onlyPending = !!opt.onlyPending;
     const allow = Array.isArray(opt.authorIds) && opt.authorIds.length ? new Set(opt.authorIds) : null;
-    const list = collectAuthorsList().filter((a) => a.secUid && a.dirRel);
+    const list = collectAuthorsList().filter((a) => a.secUid && a.dirRel && !a.blocked && !a.hidden);
     const wanted = allow ? list.filter((a) => allow.has(a.id)) : list;
     const picked = onlyPending ? wanted.filter((a) => a.status !== 'done') : wanted;
     if (!picked.length) return { ok: false, error: onlyPending ? '没有未完成的作者（可点「全部重采」）' : '采集列表里没有带 SEC_UID 的作者' };
@@ -1640,10 +1910,14 @@ app.whenReady().then(async () => {
     const startMs = st.startDate ? new Date(st.startDate + 'T00:00:00').getTime() : 0;
     const endMs = st.endDate ? new Date(st.endDate + 'T23:59:59').getTime() : 0;
     const isAlbumItem = (it) => (Array.isArray(it.imageUrls) && it.imageUrls.length > 0) || (!it.videoUrl && Number(it.imageCount) > 0);
+    const exWords = String(st.excludeWords || '').split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean);
     const filterReason = (it) => {
       const t = Number(it.createTime) || 0;
       if (startMs && t && t < startMs) return '早于起始日期';
       if (endMs && t && t > endMs) return '晚于结束日期';
+      if (st.skipTop && it.isTop) return '设置跳过置顶作品';
+      if (st.minLikes && Number(it.likes || 0) < st.minLikes) return `点赞低于 ${st.minLikes}`;
+      if (exWords.length && exWords.some((w) => String(it.desc || '').includes(w))) return '命中排除关键词';
       if (isAlbumItem(it)) return st.albums ? '' : '设置不下载图集';
       if (st.videoKind === 3) return '设置只采图集';
       const w = Number(it.width) || 0, h = Number(it.height) || 0;
@@ -1684,10 +1958,10 @@ app.whenReady().then(async () => {
       return null;
     };
 
-    // 单条下载：网络抖动重试 3 次；「没有可用地址」这类是作品本身的问题，不重试
+    // 单条下载：网络抖动重试 N 次；「没有可用地址」这类是作品本身的问题，不重试
     const downloadOne = async (item, dir) => {
       let lastErr = null;
-      for (let attempt = 0; attempt < 3; attempt++) {
+      for (let attempt = 0; attempt < st.retries; attempt++) {
         try {
           return await lib.downloadAweme(item, () => { }, {
             group, dirRel: dir.dirRel, tpl: st.tpl, descLen: st.descLen, strip: st.strip,
@@ -1788,7 +2062,7 @@ app.whenReady().then(async () => {
           return '';
         };
         let cursor = 0, seen = 0, fresh = 0, page = 0, stopAuthor = false, oldStreak = 0, authorFailed = 0, lastErrMsg = '', secFixed = '';
-        while (!stopAuthor && !stopped() && page < 300) {
+        while (!stopAuthor && !stopped() && page < 300 && (!st.maxPages || page < st.maxPages)) {
           page++;
           let p = await fetchPosts(t.secUid, cursor);
           if (!p && page === 1 && t.id) {
@@ -1887,8 +2161,8 @@ app.whenReady().then(async () => {
     const ids = Array.isArray(opt.authorIds) ? opt.authorIds.filter(Boolean).slice(0, 500) : [];
     if (!ids.length) return { ok: false, error: '没有选中作者' };
     const rows = ids
-      .map((id) => lib.db.prepare('SELECT id,name,sec_uid,dir_rel FROM author WHERE id=?').get(id))
-      .filter(Boolean);
+      .map((id) => lib.db.prepare('SELECT id,name,sec_uid,dir_rel,blocked,hidden FROM author WHERE id=?').get(id))
+      .filter((r) => r && !r.blocked && !r.hidden);
     const noSec = rows.filter((r) => !r.sec_uid).map((r) => r.name);
     const targets = rows.filter((r) => r.sec_uid).map((r) => ({
       type: 'author', id: r.id, secUid: r.sec_uid, name: r.name, dirHint: r.dir_rel || '', raw: r.name,
@@ -1900,6 +2174,86 @@ app.whenReady().then(async () => {
 
   rpc('dy:collectStop', () => { collectState.stop = true; return true; });
   rpc('authors:ids', (_e, opt) => lib.authorIds(opt || {}));
+
+  // ---------- 附加功能：搜索用户/作品、关注/粉丝列表、采集评论、Cookie 信息 ----------
+  rpc('extra:searchUsers', (_e, kw) => dy.searchUsers(String(kw || '').trim()).catch((e) => { logError('extra.searchUsers', e); return []; }));
+  rpc('extra:searchWorks', async (_e, kw) => {
+    const k = String(kw || '').trim();
+    if (!k) return { ok: false, error: '请输入关键词' };
+    const r = await dy.search(k, 0, 12).catch((e) => ({ error: e.message }));
+    if (!r || r.needVerify) return { ok: false, error: '搜索接口触发风控/验证，请稍后重试或先登录抖音' };
+    if (r.error) return { ok: false, error: r.error };
+    return { ok: true, items: (r.items || []).map((it) => ({
+      awemeId: it.awemeId, desc: it.desc || '', author: it.nickname || '', secUid: it.secUid || '', likes: it.likes || 0,
+      durationMs: it.durationMs || 0, imageCount: it.imageCount || 0, createTime: it.createTime || 0
+    })) };
+  });
+  rpc('extra:relation', async (_e, opt = {}) => {
+    const kind = opt.kind === 'fans' ? 'fans' : 'following';
+    const sec = await secFromInput(opt.target);
+    if (!sec) return { ok: false, error: '没识别到 SEC_UID（请粘主页链接 / 分享链接 / SEC_UID）' };
+    const offset = Math.max(0, Number(opt.offset) || 0);
+    const r = kind === 'fans' ? await dy.followersOf(sec, offset, 20).catch((e) => ({ error: e.message })) : await dy.followingsOf(sec, offset, 20).catch((e) => ({ error: e.message }));
+    if (r && r.error) return { ok: false, error: r.error, items: [] };
+    return { ok: true, secUid: sec, kind, offset, items: (r.items || []).map((u) => ({
+      secUid: u.secUid, nickname: u.nickname || '', avatar: u.avatar || '', douyinId: u.douyinId || '',
+      followerCount: u.followerCount || 0, workCount: u.workCount || 0, signature: u.signature || ''
+    })), hasMore: !!r.hasMore, total: r.total || 0 };
+  });
+  rpc('extra:comments', async (_e, opt = {}) => {
+    let awemeId = String(opt.target || '').trim();
+    if (!/^\d{8,25}$/.test(awemeId)) {
+      const t = parseTarget(awemeId);
+      if (t && t.type === 'video') awemeId = t.awemeId;
+      else { const m = awemeId.match(/\d{15,25}/); awemeId = m ? m[0] : ''; }
+    }
+    if (!awemeId) return { ok: false, error: '没识别到作品 ID（请输入纯作品ID或作品链接）' };
+    const maxPages = Math.max(1, Math.min(10, Number(opt.pages) || 3));
+    const all = []; let total = 0, cursor = 0, hasMore = true, lastCursor = -1;
+    for (let i = 0; i < maxPages && hasMore; i++) {
+      const r = await dy.commentList(awemeId, cursor, 20).catch(() => null);
+      if (!r) { if (!all.length) return { ok: false, error: '拉取评论失败（可能需要登录或触发风控）' }; break; }
+      total = r.total || total;
+      all.push(...(r.items || []));
+      hasMore = !!r.hasMore && r.cursor !== lastCursor && (r.items || []).length > 0;
+      lastCursor = cursor; cursor = r.cursor || 0;
+      if (all.length >= 300) break;
+      await sleep(800);
+    }
+    let saved = 0, localWorkId = null;
+    const w = lib.db.prepare('SELECT id FROM work WHERE douyin_id=? LIMIT 1').get(awemeId);
+    if (w) {
+      localWorkId = w.id;
+      saved = lib.saveComments(w.id, all.map((c) => ({ id: c.id, user: c.user, text: c.text, likes: c.likes, createTime: c.at })));
+    }
+    return { ok: true, awemeId, total, items: all, saved, localWorkId };
+  });
+  rpc('extra:session', async () => {
+    const st = await dy.loginState().catch(() => ({ loggedIn: false, cookies: 0 }));
+    let self = null;
+    try { if (st.loggedIn) self = await Promise.race([dy.self(), new Promise((r) => setTimeout(() => r(null), 12000))]); } catch { self = null; }
+    let cookies = [];
+    try { cookies = await dy.ses.cookies.get({ domain: '.douyin.com' }); } catch { cookies = []; }
+    return {
+      loggedIn: !!st.loggedIn, cookieCount: cookies.length,
+      cookies: cookies.map((c) => ({ name: c.name, domain: c.domain, expires: c.expirationDate ? Math.round(c.expirationDate * 1000) : 0, httpOnly: !!c.httpOnly, secure: !!c.secure })),
+      self: self ? { nickname: self.nickname || '', uid: self.uid || '', secUid: self.secUid || '', douyinId: self.douyinId || '', avatar: self.avatar || '', followerCount: self.followerCount || 0, followingCount: self.followingCount || 0, workCount: self.workCount || 0 } : null
+    };
+  });
+  rpc('extra:cookieText', async () => {
+    try {
+      const cookies = await dy.ses.cookies.get({ domain: '.douyin.com' });
+      return { ok: true, text: cookies.map((c) => `${c.name}=${c.value}`).join('; '), count: cookies.length };
+    } catch (e) { return { ok: false, error: e.message }; }
+  });
+  rpc('extra:saveText', async (_e, opt = {}) => {
+    const { dialog } = require('electron');
+    const name = String(opt.name || `IDY-导出-${stampName()}.txt`).replace(/[\\/:*?"<>|]/g, '_');
+    const r = await dialog.showSaveDialog(win, { title: opt.title || '导出文本', defaultPath: name, filters: [{ name: '文本', extensions: [String(opt.ext || 'txt').replace(/^\./, '')] }] });
+    if (r.canceled || !r.filePath) return { ok: false, canceled: true };
+    try { fs.writeFileSync(r.filePath, String(opt.text || ''), 'utf8'); } catch (e) { return { ok: false, error: e.message }; }
+    return { ok: true, path: r.filePath };
+  });
 
   // ---------- 归档整理 ----------
   rpc('work:archive', async (_e, ids) => {

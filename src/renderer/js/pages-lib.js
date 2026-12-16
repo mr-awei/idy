@@ -126,6 +126,12 @@ async function renderSettings() {
             </select><label><input id="csAlbums" type="checkbox" ${ck('albums')}> 下载图集</label></span></div>
           <div class="panel-row"><span class="k">视频最长时长<small>0 = 不限</small></span><span class="v"><input id="csMaxDur" type="number" min="0" value="${Number(cs.maxDur) || 0}" style="width:90px"><span class="muted">秒</span></span></div>
         </div>
+        <div class="set-group-t">内容过滤</div>
+        <div class="panel">
+          <div class="panel-row"><span class="k">最低点赞数<small>低于该点赞数的作品跳过，0 = 不限</small></span><span class="v"><input id="csMinLikes" type="number" min="0" step="100" value="${Number(cs.minLikes) || 0}" style="width:100px"><span class="muted">赞</span></span></div>
+          <div class="panel-row"><span class="k">文案排除关键词<small>文案里含任一关键词就跳过，多个用逗号或空格分隔</small></span><span class="v"><input id="csExWords" value="${esc(cs.excludeWords || '')}" placeholder="例如：广告, 直播预告" style="width:240px"></span></div>
+          <div class="panel-row"><span class="k">置顶作品</span><span class="v"><label><input id="csSkipTop" type="checkbox" ${ck('skipTop')}> 跳过置顶作品（不下载）</label></span></div>
+        </div>
         <div class="set-group-t">保存与命名</div>
         <div class="panel">
           <div class="panel-row"><span class="k">目录结构</span><span class="v"><label><input id="csByYear" type="checkbox" ${ck('byYear')}> 分年度（2026年）</label><label><input id="csByQuarter" type="checkbox" ${ck('byQuarter')}> 分季度（第4季度）</label><span class="muted">存进作者现有目录</span></span></div>
@@ -136,6 +142,8 @@ async function renderSettings() {
         <div class="set-group-t">节奏与去重</div>
         <div class="panel">
           <div class="panel-row"><span class="k">请求间隔<small>越大越慢越稳，建议 ≥1200 毫秒</small></span><span class="v"><input id="csGap" type="number" min="300" max="8000" step="100" value="${Number(cs.gap) || 1200}" style="width:90px"><span class="muted">毫秒</span></span></div>
+          <div class="panel-row"><span class="k">每位作者最多翻页<small>0 = 翻到底；限制后更省请求也不易风控</small></span><span class="v"><input id="csMaxPages" type="number" min="0" max="300" step="1" value="${Number(cs.maxPages) || 0}" style="width:90px"><span class="muted">页（约 18 条/页）</span></span></div>
+          <div class="panel-row"><span class="k">下载失败重试<small>网络抖动时单条重试次数</small></span><span class="v"><input id="csRetries" type="number" min="1" max="8" step="1" value="${Number(cs.retries) || 3}" style="width:70px"><span class="muted">次</span></span></div>
           <div class="panel-row"><span class="k">去重与翻页</span><span class="v"><label><input id="csSkip" type="checkbox" ${ck('skipExisting')}> 已下载跳过</label><label><input id="csForce" type="checkbox" ${ck('forceAll')}> 强制翻完所有作品</label></span></div>
           <div class="set-foot">模板标签：%ID %Desc %Author %Date %Year %Month %Day %Time %Ratio %Digg %Comment %Collect %Share · 分年/季目录与旧工具一致：作者/2026年/第4季度/ID_文案.mp4；图集为 ID_文案/0001.jpg + 原声.mp3 · 改动即保存，采集页生效</div>
         </div>`)}
@@ -215,6 +223,11 @@ async function renderSettings() {
     videoKind: Number($('#csKind').value) || 0,
     albums: $('#csAlbums').checked,
     maxDur: Math.max(0, Number($('#csMaxDur').value) || 0),
+    minLikes: Math.max(0, Number($('#csMinLikes').value) || 0),
+    excludeWords: $('#csExWords').value.trim().slice(0, 300),
+    skipTop: $('#csSkipTop').checked,
+    maxPages: Math.max(0, Math.min(300, Number($('#csMaxPages').value) || 0)),
+    retries: Math.max(1, Math.min(8, Number($('#csRetries').value) || 3)),
     byYear: $('#csByYear').checked,
     byQuarter: $('#csByQuarter').checked,
     setFileTime: $('#csSetTime').checked,

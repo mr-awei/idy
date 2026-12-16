@@ -510,6 +510,22 @@ class Douyin {
       .then((r) => (r ? { items: (r.followers || []).map(normalizeUser), hasMore: !!r.has_more, total: r.total || 0 } : null));
   }
 
+  // 查看任意用户的关注 / 粉丝列表（多数情况需要登录态）
+  async _relationOf(secUid, kind, offset = 0, count = 20) {
+    const prof = await this.profile(secUid).catch(() => null);
+    if (!prof) return { items: [], hasMore: false, total: 0, error: '拿不到用户资料（可能需要登录，或 SEC_UID 无效）' };
+    const isFans = kind === 'fans';
+    const r = await this.enqueue(() => this.api(isFans ? '/aweme/v1/web/user/follower/list/' : '/aweme/v1/web/user/following/list/', {
+      sec_user_id: secUid, user_id: prof.uid || '', count, offset, source: 'channel_pc_web', scene: 1
+    })).catch(() => null);
+    if (!r) return { items: [], hasMore: false, total: 0, error: '接口无返回（关注/粉丝列表通常需要先登录抖音）' };
+    if (r.status_code && r.status_code !== 0) return { items: [], hasMore: false, total: 0, error: '抖音返回错误 ' + r.status_code + '（可能需要登录或触发风控）' };
+    const raw = (isFans ? r.followers : r.followings) || [];
+    return { items: raw.map(normalizeUser), hasMore: !!r.has_more, total: r.total || 0 };
+  }
+  followingsOf(secUid, offset = 0, count = 20) { return this._relationOf(secUid, 'following', offset, count); }
+  followersOf(secUid, offset = 0, count = 20) { return this._relationOf(secUid, 'fans', offset, count); }
+
   // 登录：抖音对被抓狠的身份不给登录入口，所以先清身份再在同一分区扫码；
   // 清之前把旧 cookie 存一份，扫码取消/超时就还回去，别把已登录的人踢下线
   // 先等队列排空再独占窗口（期间 paused 会挡住新任务），避免把抓取任务打断

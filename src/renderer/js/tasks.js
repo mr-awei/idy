@@ -137,6 +137,7 @@ async function renderRoute() {
   else if (route === '#/home' || route === '#/') fn = () => renderHome('new');
   else if (route === '#/authors') fn = renderAuthors;
   else if (route === '#/collect') fn = renderCollect;
+  else if (route === '#/extra') fn = renderExtra;
   else if (route.startsWith('#/author/')) fn = () => renderAuthor(decodeURIComponent(route.split('/')[2]));
   else if (route.startsWith('#/mix/')) fn = () => renderMix(decodeURIComponent(route.split('/')[2]));
   else if (route.startsWith('#/search')) {

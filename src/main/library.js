@@ -236,7 +236,8 @@ class Library {
       ['dy_follower_count', 'INTEGER DEFAULT 0'], ['dy_following_count', 'INTEGER DEFAULT 0'],
       ['avatar_url', 'TEXT'], ['last_aweme_id', 'TEXT'], ['dy_synced_at', 'INTEGER'],
       ['subscribed', 'INTEGER DEFAULT 0'], ['dy_new_count', 'INTEGER DEFAULT 0'], ['pin_work_id', 'TEXT'],
-      ['pin_synced_at', 'INTEGER'], ['hidden', 'INTEGER DEFAULT 0'], ['auto_download', 'INTEGER DEFAULT 0']
+      ['pin_synced_at', 'INTEGER'], ['hidden', 'INTEGER DEFAULT 0'], ['auto_download', 'INTEGER DEFAULT 0'],
+      ['blocked', 'INTEGER DEFAULT 0'], ['alias', 'TEXT']
     ]);
     this.ensureColumns('work', [
       ['dy_desc', 'TEXT'], ['dy_likes', 'INTEGER DEFAULT 0'], ['dy_comments', 'INTEGER DEFAULT 0'],
@@ -1390,6 +1391,24 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
     this.refreshCounts();
     return { n: list.length };
+  }
+
+  // 暂时屏蔽：只退出采集/自动追更，不隐藏作者、不动作品
+  setAuthorBlocked(authorId, blocked) {
+    const a = this.db.prepare('SELECT id FROM author WHERE id=?').get(authorId);
+    if (!a) return { ok: false, error: '作者不存在' };
+    this.db.prepare('UPDATE author SET blocked=? WHERE id=?').run(blocked ? 1 : 0, authorId);
+    return { ok: true, blocked: !!blocked };
+  }
+
+  // 恢复被移除（hidden=1）的作者，并把它进回收站的作品还原
+  restoreAuthor(authorId) {
+    const a = this.db.prepare('SELECT id FROM author WHERE id=?').get(authorId);
+    if (!a) return { ok: false, error: '作者不存在' };
+    this.db.prepare('UPDATE author SET hidden=0 WHERE id=?').run(authorId);
+    const ids = this.db.prepare("SELECT id FROM work WHERE author_id=? AND status='trash'").all(authorId).map((r) => r.id);
+    if (ids.length) this.restoreWorks(ids);
+    return { ok: true, hidden: false, n: ids.length };
   }
 
   // 作者「删除」= 标记隐藏（重新扫描不再收录）+ 其作品进回收站
@@ -2796,7 +2815,8 @@ function mapAuthor(a) {
     workCount: a.work_count, likeCount: a.like_count, followerCount: a.follower_count, followingCount: a.following_count,
     dyWorkCount: a.dy_work_count, dyLikeCount: a.dy_like_count, dyFollowerCount: a.dy_follower_count,
     dyFollowingCount: a.dy_following_count, avatarUrl: a.avatar_url, syncedAt: a.dy_synced_at, lastAt: a.last_at,
-    subscribed: !!a.subscribed, dyNewCount: a.dy_new_count || 0
+    subscribed: !!a.subscribed, dyNewCount: a.dy_new_count || 0,
+    alias: a.alias || '', blocked: !!a.blocked, hidden: !!a.hidden
   };
 }
 

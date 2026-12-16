@@ -293,3 +293,33 @@ html[data-theme="light"] .set-foot{background:rgba(0,0,0,.025)}
   .author-list{grid-template-columns:repeat(2,1fr)}
   .panel-row .k{flex:0 0 120px;width:120px}
 }
+
+/* ---------- 采集页作者管理 + 附加功能 ---------- */
+.cl-filter{display:flex;align-items:center;gap:10px;padding:8px 12px;border-bottom:1px solid var(--line);font-size:12px;flex-wrap:wrap}
+.cl-filter .ipt{flex:1;min-width:120px;height:28px;font-size:12px}
+.cl-filter label{display:flex;align-items:center;gap:4px;cursor:pointer;color:var(--txt2);white-space:nowrap}
+.cl-row.blocked{background:rgba(120,120,120,.08)}
+.cl-row.removed{opacity:.55;filter:grayscale(.6)}
+.ex-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:start}
+.ex-card{padding:0;overflow:hidden}
+.ex-card .panel-hd{padding:12px 14px;display:flex;flex-direction:column;gap:3px;border-bottom:1px solid var(--line);background:var(--panel2)}
+.ex-card .panel-hd b{font-size:13px}
+.ex-card .panel-hd .muted{font-size:11px;font-weight:400}
+.ex-row{display:flex;align-items:center;gap:8px;padding:10px 14px;flex-wrap:wrap}
+.ex-row .ipt{flex:1;min-width:140px;height:30px;font-size:12px}
+.ex-res{padding:4px 14px 12px;max-height:300px;overflow:auto;font-size:12px}
+.ex-item{display:flex;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid var(--line)}
+.ex-item:last-child{border-bottom:0}
+.ex-item .avatar{flex:0 0 auto;border-radius:50%;overflow:hidden;display:inline-flex}
+.ex-item .avatar img{width:100%;height:100%;object-fit:cover}
+.ex-main{flex:1;min-width:0}
+.ex-t{font-weight:600;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ex-s{font-size:11px;color:var(--txt3);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ex-kv{display:flex;gap:10px;padding:4px 0;font-size:12px;line-height:1.5}
+.ex-kv>span{flex:0 0 92px;color:var(--txt3)}
+.ex-kv>b{font-weight:500;min-width:0}
+.ex-break{word-break:break-all}
+.ex-cks{margin-top:6px}
+.ex-cks summary{cursor:pointer;color:var(--txt2);font-size:12px}
+.ex-cklist{margin-top:6px;max-height:180px;overflow:auto;border-top:1px solid var(--line);padding-top:4px}
+@media (max-width:1100px){.ex-grid{grid-template-columns:1fr}}
