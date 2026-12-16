@@ -808,7 +808,8 @@ async function renderAuthor(id) {
         <span><b>${fmtCount(a.dyFollowingCount || a.followingCount)}</b> 关注</span>
         <span class="muted">本地 ${fmtCount(a.workCount)} 条</span>
       </div>`;
-  const actionsHTML = group ? '' : `<button class="btn sm ghost" id="dySyncOne">${a.syncedAt ? '刷新抖音数据' : '同步抖音数据'}</button>
+  const actionsHTML = group ? '' : `${a.secUid ? '<button class="btn sm ghost" id="dyHomeBtn">抖音主页</button>' : ''}
+    <button class="btn sm ghost" id="dySyncOne"${a.secUid ? ' style="margin-left:8px"' : ''}>${a.syncedAt ? '刷新抖音数据' : '同步抖音数据'}</button>
     <button class="btn sm ${a.subscribed ? '' : 'ghost'}" id="subBtn" style="margin-left:8px">${a.subscribed ? '已订阅更新' : '订阅更新'}</button>
     ${a.secUid ? '' : '<button class="btn sm ghost" id="secBtn" style="margin-left:8px">粘主页链接补置顶</button>'}`;
   page.innerHTML = `
@@ -841,6 +842,10 @@ async function renderAuthor(id) {
       }).catch(() => put('--'));
     }
   } else {
+    if ($('#dyHomeBtn')) $('#dyHomeBtn').onclick = () => {
+      if (!a.secUid) return toast('这位作者没有 SEC_UID');
+      window.idy.openExternal('https://www.douyin.com/user/' + a.secUid);
+    };
     $('#subBtn').onclick = async () => {
       const v = await window.idy.subAuthor(a.id).catch((e) => { toast('操作失败：' + e.message); return null; });
       if (v === null || !routeAlive(epoch)) return;
