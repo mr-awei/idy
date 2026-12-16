@@ -679,6 +679,8 @@ function normalizeAweme(a) {
     desc: a.desc || '',
     createTime: a.create_time ? a.create_time * 1000 : 0,
     durationMs: video.duration || 0,
+    width: Number(video.width || 0),
+    height: Number(video.height || 0),
     coverUrl: cover[0] || '',
     dynamicCoverUrl: dyn[0] || '',
     likes: st.digg_count || 0,

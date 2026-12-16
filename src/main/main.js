@@ -1386,6 +1386,65 @@ app.whenReady().then(async () => {
   // ---------- 批量采集：作者主页链接 / 单作品链接 ----------
   // 一行一个链接，支持分享文案里夹带的 URL、v.douyin.com 短链、纯 SEC_UID / 纯作品 ID
   const collectState = { running: false, stop: false };
+  // 采集设置（对标旧采集工具的 [采集] 设置页）：落 data/config.json，采集/下载共用
+  const COLLECT_DEF = {
+    maxNew: 0,          // 每位作者最多采集的新作品数（0 不限）
+    startDate: '',      // 起始日期 YYYY-MM-DD
+    endDate: '',        // 结束日期 YYYY-MM-DD
+    skipExisting: true, // 已下载的跳过
+    forceAll: false,    // 强制翻完作者全部作品（不因整页都是已存在而提前停）
+    albums: true,       // 下载图集作品
+    maxDur: 0,          // 视频最大时长（秒，0 不限）
+    videoKind: 0,       // 0 横竖均采 / 1 仅横屏 / 2 仅竖屏 / 3 只采图集
+    byYear: true,       // 按年度建子目录
+    byQuarter: true,    // 按季度建子目录（需先开分年）
+    tpl: '%ID_%Desc',   // 文件名模板
+    descLen: 88,        // 文案保留字数
+    strip: true,        // 文案去掉 # @ 符号
+    setFileTime: true,  // 文件时间 = 作品发布时间
+    cover: false,       // 额外保存封面到缓存目录
+    music: false,       // 额外保存原声 mp3
+    gap: 1200,          // 请求间隔（毫秒，越大越慢越稳）
+  };
+  function collectSettings() {
+    const saved = config.get('collectSettings', {}) || {};
+    const o = { ...COLLECT_DEF };
+    for (const k of Object.keys(COLLECT_DEF)) if (saved[k] !== undefined && saved[k] !== null) o[k] = saved[k];
+    o.maxNew = Math.max(0, Math.min(100000, Math.round(Number(o.maxNew) || 0)));
+    o.maxDur = Math.max(0, Math.min(36000, Number(o.maxDur) || 0));
+    o.videoKind = [0, 1, 2, 3].includes(Number(o.videoKind)) ? Number(o.videoKind) : 0;
+    o.descLen = Math.max(0, Math.min(200, Math.round(Number(o.descLen) || 0)));
+    o.gap = Math.max(300, Math.min(8000, Math.round(Number(o.gap) || 1200)));
+    o.startDate = /^\d{4}-\d{2}-\d{2}$/.test(String(o.startDate || '')) ? String(o.startDate) : '';
+    o.endDate = /^\d{4}-\d{2}-\d{2}$/.test(String(o.endDate || '')) ? String(o.endDate) : '';
+    o.tpl = String(o.tpl || '%ID_%Desc').slice(0, 80) || '%ID_%Desc';
+    for (const k of ['skipExisting', 'forceAll', 'albums', 'byYear', 'byQuarter', 'strip', 'setFileTime', 'cover', 'music']) o[k] = !!o[k];
+    if (o.byQuarter && !o.byYear) o.byQuarter = false;
+    return o;
+  }
+  rpc('collect:settings', (_e, next) => {
+    if (next === undefined) return collectSettings();
+    const merged = { ...collectSettings(), ...(next && typeof next === 'object' ? next : {}) };
+    config.set('collectSettings', merged);
+    return collectSettings();
+  });
+  // 「下载列表」= 最近 400 条采集/下载记录，落盘，重启还能看
+  const RECENT_FILE = path.join(DATA_DIR, 'collect-recent.json');
+  let collectRecent = [];
+  try { collectRecent = JSON.parse(fs.readFileSync(RECENT_FILE, 'utf8')) || []; } catch { collectRecent = []; }
+  let recentDirty = false;
+  function recentPush(row) {
+    collectRecent.unshift(row);
+    if (collectRecent.length > 400) collectRecent.length = 400;
+    recentDirty = true;
+  }
+  function recentSave() {
+    if (!recentDirty) return;
+    recentDirty = false;
+    try { fs.writeFileSync(RECENT_FILE, JSON.stringify(collectRecent)); } catch { }
+  }
+  rpc('collect:recent', () => collectRecent.slice(0, 400));
+  rpc('collect:recentClear', () => { collectRecent = []; recentDirty = true; recentSave(); return true; });
   function extractUrl(line) {
     const s = String(line || '').trim();
     if (!s) return '';
@@ -1436,13 +1495,19 @@ app.whenReady().then(async () => {
   async function runCollect(targets, opt = {}) {
     if (collectState.running) return { ok: false, error: '已有采集任务在进行中' };
     if (!lib.sourceRoot) return { ok: false, error: '尚未设置素材根目录' };
-    const limit = Math.max(0, Number(opt.limit) || 0);        // 0 = 该作者全部
-    const skipExisting = opt.skipExisting !== false;
+    const st = collectSettings();
+    if (opt.limit !== undefined && opt.limit !== null && opt.limit !== '') st.maxNew = Math.max(0, Number(opt.limit) || 0);
+    if (opt.skipExisting !== undefined) st.skipExisting = !!opt.skipExisting;
+    const limit = st.maxNew;        // 0 = 该作者全部
+    const skipExisting = st.skipExisting;
     const group = ['我的点赞', '我的收藏'].includes(opt.group) ? opt.group : '';
     collectState.running = true;
     collectState.stop = false;
+    // 采集节奏系数：设置里的「请求间隔」越大越慢（1200ms = 原来的默认节奏）
+    const gapK = Math.max(0.35, Math.min(6, st.gap / 1200));
+    const pace = { pageMin: PACE.pageMin * gapK, pageSpan: PACE.pageSpan * gapK, itemMin: PACE.itemMin * gapK, itemSpan: PACE.itemSpan * gapK, authorMin: PACE.authorMin * gapK, authorSpan: PACE.authorSpan * gapK };
     // 采集期间把抖音请求的最小间隔拉大，结束再恢复
-    if (dy.setPacing) dy.setPacing(650);
+    if (dy.setPacing) dy.setPacing(650 * gapK);
     const task = taskStart('collect', `采集 ${targets.length} 个目标`, { total: targets.length, cancelable: true });
     const report = [];
     let downloaded = 0, skipped = 0, failed = 0, streakFail = 0;
@@ -1453,6 +1518,37 @@ app.whenReady().then(async () => {
       const row = lib.db.prepare('SELECT abs_path,status FROM work WHERE douyin_id=? LIMIT 1').get(String(awemeId));
       if (!row || row.status !== 'ok' || !row.abs_path) return false;
       return fs.existsSync(row.abs_path);
+    };
+    // —— 采集设置过滤（对标旧工具的「采集条件」：日期区间 / 图集 / 时长 / 横竖屏）——
+    const startMs = st.startDate ? new Date(st.startDate + 'T00:00:00').getTime() : 0;
+    const endMs = st.endDate ? new Date(st.endDate + 'T23:59:59').getTime() : 0;
+    const isAlbumItem = (it) => (Array.isArray(it.imageUrls) && it.imageUrls.length > 0) || (!it.videoUrl && Number(it.imageCount) > 0);
+    const filterReason = (it) => {
+      const t = Number(it.createTime) || 0;
+      if (startMs && t && t < startMs) return '早于起始日期';
+      if (endMs && t && t > endMs) return '晚于结束日期';
+      if (isAlbumItem(it)) return st.albums ? '' : '设置不下载图集';
+      if (st.videoKind === 3) return '设置只采图集';
+      const w = Number(it.width) || 0, h = Number(it.height) || 0;
+      if (w && h) {
+        if (st.videoKind === 1 && h > w) return '竖屏视频（设置仅横屏）';
+        if (st.videoKind === 2 && w > h) return '横屏视频（设置仅竖屏）';
+      }
+      if (st.maxDur && Number(it.durationMs) > st.maxDur * 1000) return `时长超过 ${st.maxDur} 秒`;
+      return '';
+    };
+    // 目标目录：作者[/YYYY年][/第N季度]（分年/分季与 scan 的识别规则一致）
+    const dirFor = (authorDirName, it) => {
+      const t = Number(it.createTime) || 0;
+      const parts = [authorDirName];
+      let year = 0, quarter = 0;
+      if (t && st.byYear) {
+        const d = new Date(t);
+        year = d.getFullYear();
+        parts.push(year + '年');
+        if (st.byQuarter) { quarter = Math.floor(d.getMonth() / 3) + 1; parts.push('第' + quarter + '季度'); }
+      }
+      return { dirRel: parts.join('/'), year, quarter };
     };
     // 未登录时抖音只给很少的数据，先说清楚，别让用户误以为是采集失败
     const loginState = await dy.loginState().catch(() => null);
@@ -1466,23 +1562,25 @@ app.whenReady().then(async () => {
         if (stopped()) return null;
         const p = await dy.posts(secUid, cursor, 18).catch(() => null);
         if (p && Array.isArray(p.items) && (p.items.length || !p.hasMore)) return p;
-        await sleep(jitter(PACE.pageMin * 2, PACE.pageSpan * 2) * (attempt + 1));
+        await sleep(jitter(pace.pageMin * 2, pace.pageSpan * 2) * (attempt + 1));
       }
       return null;
     };
 
     // 单条下载：网络抖动重试 3 次；「没有可用地址」这类是作品本身的问题，不重试
-    const downloadOne = async (item, authorDir) => {
+    const downloadOne = async (item, dir) => {
       let lastErr = null;
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
-          await lib.downloadAweme(item, () => { }, { group, authorDir });
-          return true;
+          return await lib.downloadAweme(item, () => { }, {
+            group, dirRel: dir.dirRel, tpl: st.tpl, descLen: st.descLen, strip: st.strip,
+            setFileTime: st.setFileTime, cover: st.cover, music: st.music, year: dir.year, quarter: dir.quarter,
+          });
         } catch (e) {
           lastErr = e;
           if (/没有可用的视频地址|缺少作品 ID|图片全部下载失败/.test(e.message)) break;
           if (stopped()) break;
-          await sleep(jitter(1200, 1800) * (attempt + 1));
+          await sleep(jitter(1200, 1800) * gapK * (attempt + 1));
         }
       }
       throw lastErr || new Error('下载失败');
@@ -1515,22 +1613,27 @@ app.whenReady().then(async () => {
                 item = p.items.find((x) => String(x.awemeId) === String(t.awemeId)) || null;
                 if (!p.hasMore) break;
                 cursor = p.cursor;
-                await sleep(jitter(PACE.pageMin, PACE.pageSpan));
+                await sleep(jitter(pace.pageMin, pace.pageSpan));
               }
             }
           }
           if (!item) { push({ target: t.raw, ok: false, reason: '拿不到作品详情（可能需要登录或作品已删除）' }); failed++; continue; }
           if (skipExisting && hasLocal(item.awemeId)) { push({ target: t.raw, ok: true, skipped: true, title: item.desc }); skipped++; continue; }
+          const singleDir = dirFor(existingAuthorDir(item.secUid, item.nickname) || Library.safeName(item.nickname || '抖音下载') || '抖音下载', item);
           try {
-            await downloadOne(item, existingAuthorDir(item.secUid, item.nickname));
+            const res = await downloadOne(item, singleDir);
             downloaded++;
+            recentPush({ at: Date.now(), awemeId: item.awemeId, author: item.nickname || '', desc: item.desc || '', durationMs: item.durationMs || 0, status: 'done', reason: '', kind: isAlbumItem(item) ? 'album' : 'video', file: res && res.file });
+            recentSave();
             push({ target: t.raw, ok: true, title: item.desc, author: item.nickname });
           } catch (err) {
             failed++;
+            recentPush({ at: Date.now(), awemeId: item.awemeId, author: item.nickname || '', desc: item.desc || '', durationMs: item.durationMs || 0, status: 'fail', reason: err.message });
+            recentSave();
             push({ target: t.raw, ok: false, reason: err.message });
           }
           taskUpdate(task, { percent: ((ti + 1) / targets.length) * 100 });
-          await sleep(jitter(PACE.itemMin, PACE.itemSpan));
+          await sleep(jitter(pace.itemMin, pace.itemSpan));
           continue;
         }
 
@@ -1541,7 +1644,8 @@ app.whenReady().then(async () => {
           authorName = (prof && prof.nickname) || '';
         }
         const dirHint = (t.dirHint && !/[\\/]/.test(t.dirHint)) ? t.dirHint : existingAuthorDir(t.secUid, authorName);
-        let cursor = 0, got = 0, page = 0, stopAuthor = false;
+        const authorDirName = dirHint || Library.safeName(authorName || '抖音下载') || '抖音下载';
+        let cursor = 0, seen = 0, fresh = 0, page = 0, stopAuthor = false, oldStreak = 0;
         while (!stopAuthor && !stopped() && page < 300) {
           page++;
           const p = await fetchPosts(t.secUid, cursor);
@@ -1551,35 +1655,49 @@ app.whenReady().then(async () => {
             break;
           }
           streakFail = 0;
+          let pageFresh = 0;
           for (const it of p.items) {
             if (stopped()) break;
-            if (limit && got >= limit) { stopAuthor = true; break; }
-            if (skipExisting && hasLocal(it.awemeId)) { skipped++; got++; continue; }
+            if (limit && fresh >= limit) { stopAuthor = true; break; }
+            seen++;
+            // 起始日期之前的作品：帖子按发布时间倒序，连续 3 条都早于起始日期就不再往前翻（置顶除外）
+            const tms = Number(it.createTime) || 0;
+            if (startMs && tms && tms < startMs && !it.isTop) {
+              if (++oldStreak >= 3) { stopAuthor = true; break; }
+            } else oldStreak = 0;
+            const why = filterReason(it);
+            if (why) { skipped++; continue; }
+            if (skipExisting && hasLocal(it.awemeId)) { skipped++; continue; }
             const full = { ...it, nickname: it.nickname || authorName, authorName: it.nickname || authorName };
+            const dir = dirFor(authorDirName, it);
             try {
-              await downloadOne(full, dirHint);
-              downloaded++;
+              const res = await downloadOne(full, dir);
+              downloaded++; fresh++; pageFresh++;
+              recentPush({ at: Date.now(), awemeId: it.awemeId, author: authorName, desc: it.desc || '', durationMs: it.durationMs || 0, status: 'done', reason: '', kind: isAlbumItem(it) ? 'album' : 'video', file: res && res.file });
               push({ target: it.awemeId, ok: true, author: full.authorName, title: it.desc });
             } catch (err) {
-              failed++;
+              failed++; fresh++; pageFresh++;
+              recentPush({ at: Date.now(), awemeId: it.awemeId, author: authorName, desc: it.desc || '', durationMs: it.durationMs || 0, status: 'fail', reason: err.message });
               push({ target: it.awemeId, ok: false, author: full.authorName, reason: err.message });
             }
-            got++;
-            taskUpdate(task, { percent: ((ti + (got / Math.max(1, limit || got))) / targets.length) * 100, note: `${full.authorName || t.secUid} · 已下载 ${downloaded}` });
-            await sleep(jitter(PACE.itemMin, PACE.itemSpan));
+            recentSave();
+            taskUpdate(task, { note: `${full.authorName || t.secUid} · 本次新采 ${fresh}${limit ? '/' + limit : ''} · 累计下载 ${downloaded}` });
+            await sleep(jitter(pace.itemMin, pace.itemSpan));
           }
+          // 整页都是已存在 / 被过滤，且没开「强制获取全部」：更早的作品基本也采过了，提前收手省请求
+          if (!pageFresh && !st.forceAll && skipExisting && !stopAuthor) stopAuthor = true;
           if (!p.hasMore || p.cursor === cursor) break;   // cursor 不前进就别再翻，防止原地打转
           cursor = p.cursor;
-          await sleep(jitter(PACE.pageMin, PACE.pageSpan));
+          if (!stopAuthor) await sleep(jitter(pace.pageMin, pace.pageSpan));
         }
-        if (!got) {
+        if (!seen) {
           failed++;
           push({ target: t.raw || authorName, ok: false, author: authorName, reason: '没拉到作品：可能需要先登录抖音，或该作者作品不可见' });
         } else {
-          push({ target: t.raw || authorName, ok: true, author: authorName, summary: `作者作品 ${got} 条` });
+          push({ target: t.raw || authorName, ok: true, author: authorName, summary: `本次新采 ${fresh} 条 · 跳过 ${seen - fresh} 条` });
         }
         taskUpdate(task, { percent: ((ti + 1) / targets.length) * 100 });
-        if (ti + 1 < targets.length && !stopped()) await sleep(jitter(PACE.authorMin, PACE.authorSpan));
+        if (ti + 1 < targets.length && !stopped()) await sleep(jitter(pace.authorMin, pace.authorSpan));
       }
       const note = `下载 ${downloaded} 条 · 跳过 ${skipped} 条 · 失败 ${failed} 条`;
       taskFinish(task, stopped() ? 'cancelled' : (failed && !downloaded ? 'error' : 'done'), note);
@@ -1589,6 +1707,7 @@ app.whenReady().then(async () => {
       taskFinish(task, 'error', err.message);
       return { ok: false, error: err.message, downloaded, skipped, failed, report };
     } finally {
+      recentSave();
       collectState.running = false;
       collectState.stop = false;
       if (dy.setPacing) dy.setPacing(260);

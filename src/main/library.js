@@ -952,8 +952,32 @@ class Library {
     return String(s || '').replace(/[\\/:*?"<>|\r\n\t]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
   }
 
-  // 下载一条抖音作品到 素材根/【分组/】作者/…
+  // 文件名基础名：按模板生成（默认 %ID_%Desc），文案按 descLen 截断、可选去掉 # @ 符号
+  static fileBase(item, awemeId, opts = {}) {
+    const tpl = String(opts.tpl || '%ID_%Desc');
+    const d = new Date(item.createTime || Date.now());
+    const p2 = (n) => String(n).padStart(2, '0');
+    let desc = String(item.desc || item.title || '').replace(/\r?\n/g, ' ').trim();
+    if (opts.strip !== false) desc = desc.replace(/[#@]/g, ' ');
+    desc = desc.replace(/\s+/g, ' ').trim();
+    const len = Math.max(0, Math.min(200, opts.descLen === undefined ? 88 : Number(opts.descLen) || 0));
+    if (len) desc = desc.slice(0, len);
+    const map = {
+      ID: awemeId, Desc: desc || '无文案', Author: item.nickname || item.authorName || '',
+      Date: `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}`, date: `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`,
+      Year: d.getFullYear(), year: d.getFullYear(), Month: p2(d.getMonth() + 1), Day: p2(d.getDate()),
+      Time: `${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`, Hour: p2(d.getHours()), Min: p2(d.getMinutes()), Sec: p2(d.getSeconds()),
+      Ratio: item.width && item.height ? (item.width / item.height).toFixed(2) : '',
+      Digg: item.likes || 0, Comment: item.comments || 0, Collect: item.collects || 0, Share: item.shares || 0,
+    };
+    let s = tpl.replace(/%(ID|Desc|Author|Date|date|Year|year|Month|Day|Time|Hour|Min|Sec|Ratio|Digg|Comment|Collect|Share)/g, (_, k) => String(map[k]));
+    s = s.replace(/[\\/:*?"<>|\r\n\t]/g, ' ').replace(/\s+/g, ' ').trim().replace(/^\.+|\.+$/g, '');
+    return s.slice(0, 110) || awemeId;
+  }
+
+  // 下载一条抖音作品到 素材根/【分组/】作者/[年份/季度/]…
   //   group = '我的点赞' | '我的收藏' | ''（不分组，直接落作者目录）
+  //   opts.dirRel：完整相对目录（如 作者/2026年/第4季度），采集设置勾了分年/分季时传入
   // 视频：作者/ID_标题.mp4；图文：作者/ID_标题/0001.jpg + 原声.mp3 + 文案.md
   // 目录与 ID 规则必须和 scan() 完全一致，否则下次扫描会多出一条重复作品
   async downloadAweme(item, onProgress = () => { }, opts = {}) {
@@ -963,15 +987,20 @@ class Library {
     if (!awemeId) throw new Error('缺少作品 ID');
     const group = ['我的点赞', '我的收藏'].includes(opts.group) ? opts.group : '';
     const relPrefix = '';
+    const dirRel = String(opts.dirRel || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const subParts = dirRel ? dirRel.split('/').slice(1) : [];
+    const relSub = subParts.length ? path.join(...subParts) : '';
     // 不再按作者再分一层：我的点赞 / 我的收藏 本身就是作者目录，作品直接铺在里面
     // opts.authorDir：库里已有的作者目录，采集时沿用它，避免同一个作者出现两个文件夹
-    const authorName = group
-      || (opts.authorDir ? String(opts.authorDir) : (Library.safeName(item.nickname || item.authorName || '抖音下载') || '抖音下载'));
+    const authorName = dirRel ? dirRel.split('/')[0] : (group
+      || (opts.authorDir ? String(opts.authorDir) : (Library.safeName(item.nickname || item.authorName || '抖音下载') || '抖音下载')));
     const authorDir = path.join(this.sourceRoot, authorName);
-    if (!isInside(this.sourceRoot, authorDir)) throw new Error('作者目录不合法');
-    await fsp.mkdir(authorDir, { recursive: true });
+    const outDir = relSub ? path.join(authorDir, relSub) : authorDir;
+    if (!isInside(this.sourceRoot, authorDir) || !isInside(this.sourceRoot, outDir)) throw new Error('作者目录不合法');
+    await fsp.mkdir(outDir, { recursive: true });
     const rawDesc = String(item.desc || item.title || '').trim();
     const title = Library.safeName(rawDesc) || '无文案';
+    const base = Library.fileBase(item, awemeId, opts);
     const stamp = Date.now();
     const authorId = idOf('author:' + relPrefix + authorName);
     this.db.prepare(`INSERT INTO author(id,name,dir_rel,work_count,like_count,follower_count,following_count,dy_work_count,last_at)
@@ -985,6 +1014,21 @@ class Library {
       if (!res.ok || !res.body) return 0;
       await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(dest));
       try { return fs.statSync(dest).size; } catch { return 0; }
+    };
+    // 设置文件时间为作品发布时间（资源管理器里按时间排序 = 抖音发布时间）
+    const fixTime = async (file) => {
+      if (!opts.setFileTime || !item.createTime) return;
+      try { const d = new Date(item.createTime); await fsp.utimes(file, d, d); } catch { }
+    };
+    // 封面单独放缓存目录，不落素材根（素材根里的图片会被扫描当成图集作品）
+    const saveCover = async () => {
+      if (!opts.cover || !item.coverUrl) return null;
+      try {
+        const dir = path.join(this.dataDir, 'cache', 'covers');
+        await fsp.mkdir(dir, { recursive: true });
+        const dest = path.join(dir, awemeId + '.jpg');
+        return (await get(item.coverUrl, dest)) ? dest : null;
+      } catch { return null; }
     };
     // 只有特别长（超过 100 字）或带换行的文案才另存 md，常规文案就用文件名承载
     const needMd = rawDesc.length > 100 || /\n/.test(rawDesc);
@@ -1004,15 +1048,17 @@ class Library {
     ].filter((x) => x !== null).join('\n');
 
     const isAlbum = Array.isArray(item.imageUrls) && item.imageUrls.length > 0;
+    const ct = item.createTime || Date.now();
+    const yq = [Number(opts.year) || 0, Number(opts.quarter) || 0];
     if (isAlbum) {
-      const dirName = (awemeId + '_' + title).slice(0, 90);
-      const dir = path.join(authorDir, dirName);
+      const dirName = base;
+      const dir = path.join(outDir, dirName);
       await fsp.mkdir(dir, { recursive: true });
       const images = [];
       for (let i = 0; i < item.imageUrls.length; i++) {
         const name = String(i + 1).padStart(4, '0') + '.jpg';
         const size = await get(item.imageUrls[i], path.join(dir, name)).catch(() => 0);
-        if (size) images.push({ idx: i, name, size });
+        if (size) { images.push({ idx: i, name, size }); await fixTime(path.join(dir, name)); }
         onProgress({ phase: 'image', done: i + 1, total: item.imageUrls.length });
       }
       if (!images.length) throw new Error('图片全部下载失败');
@@ -1023,39 +1069,46 @@ class Library {
       }
       if (needMd) await fsp.writeFile(path.join(dir, '文案.md'), mdText, 'utf8').catch(() => { });
       const first = images[0].name;
-      const mixId = idOf('mix:' + relPrefix + authorName + '/' + dirName);
-      this.db.prepare(`INSERT INTO mix(id,author_id,title,dir_rel,item_count) VALUES(?,?,?,?,1)
-        ON CONFLICT(id) DO UPDATE SET title=excluded.title, dir_rel=excluded.dir_rel`)
-        .run(mixId, authorId, title, relPrefix ? relPrefix + authorName + '/' + dirName : dirName);
-      const workId = idOf('album:' + relPrefix + authorName + '/' + path.join(dirName, first));
+      // 年份/季度目录里的图集不是合集（与 scan 一致：只有作者根下的目录才算合集）
+      const mixId = relSub ? null : idOf('mix:' + relPrefix + authorName + '/' + dirName);
+      if (mixId) {
+        this.db.prepare(`INSERT INTO mix(id,author_id,title,dir_rel,item_count) VALUES(?,?,?,?,1)
+          ON CONFLICT(id) DO UPDATE SET title=excluded.title, dir_rel=excluded.dir_rel`)
+          .run(mixId, authorId, title, relPrefix ? relPrefix + authorName + '/' + dirName : dirName);
+      }
+      const workId = idOf('album:' + relPrefix + authorName + '/' + path.join(relSub, dirName, first));
       const bytes = images.reduce((s, x) => s + x.size, 0);
-      this.db.prepare(`INSERT INTO work(id,author_id,author_name,douyin_id,kind,title,filename,rel_path,abs_path,size,mtime,mix_id,created_at,status)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'ok')
+      this.db.prepare(`INSERT INTO work(id,author_id,author_name,douyin_id,kind,title,filename,rel_path,abs_path,size,mtime,mix_id,created_at,status,year,quarter,dy_create_time,duration_ms)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'ok',?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET size=excluded.size, mtime=excluded.mtime`)
-        .run(workId, authorId, authorName, awemeId, 'album', title, first, relPrefix + path.join(dirName, first),
-          path.join(dir, first), bytes, Date.now(), mixId, item.createTime || Date.now());
+        .run(workId, authorId, authorName, awemeId, 'album', title, first, relPrefix + path.join(relSub, dirName, first),
+          path.join(dir, first), bytes, Date.now(), mixId, ct, yq[0], yq[1], ct, 0);
       this.db.prepare('DELETE FROM work_image WHERE work_id=?').run(workId);
       const insI = this.db.prepare('INSERT INTO work_image(work_id,idx,rel_path,abs_path) VALUES(?,?,?,?)');
-      for (const im of images) insI.run(workId, im.idx, relPrefix + path.join(dirName, im.name), path.join(dir, im.name));
+      for (const im of images) insI.run(workId, im.idx, relPrefix + path.join(relSub, dirName, im.name), path.join(dir, im.name));
       this.refreshCounts();
       return { ok: true, kind: 'album', workId, file: dir, images: images.length, music: !!musicSize, md: needMd };
     }
 
     const url = item.videoUrl || (Array.isArray(item.videoUrls) ? item.videoUrls[0] : '');
     if (!url) throw new Error('没有可用的视频地址（可能需要登录或接口已变更）');
-    const baseName = (awemeId + '_' + title).slice(0, 90);
-    const fileName = baseName + '.mp4';
-    const file = path.join(authorDir, fileName);
+    const fileName = base + '.mp4';
+    const file = path.join(outDir, fileName);
     onProgress({ phase: 'download', percent: 0 });
     const size = await get(url, file);
     if (!size) throw new Error('下载失败或文件为空');
-    if (needMd) await fsp.writeFile(path.join(authorDir, baseName + '.md'), mdText, 'utf8').catch(() => { });
-    const workId = idOf('video:' + relPrefix + authorName + '/' + fileName);
-    this.db.prepare(`INSERT INTO work(id,author_id,author_name,douyin_id,kind,title,filename,rel_path,abs_path,size,mtime,cover_path,created_at,status,video_url)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'ok',?)
+    await fixTime(file);
+    if (needMd) await fsp.writeFile(path.join(outDir, base + '.md'), mdText, 'utf8').catch(() => { });
+    // 可选：原声 mp3 放视频旁边（.mp3 不会被扫描当成作品）
+    if (opts.music && item.musicUrl) await get(item.musicUrl, path.join(outDir, base + '.mp3')).catch(() => 0);
+    const coverPath = await saveCover();
+    const workId = relSub ? idOf('video:' + path.join(relSub, fileName)) : idOf('video:' + relPrefix + authorName + '/' + fileName);
+    const relPath = relSub ? path.join(relSub, fileName) : relPrefix + fileName;
+    this.db.prepare(`INSERT INTO work(id,author_id,author_name,douyin_id,kind,title,filename,rel_path,abs_path,size,mtime,cover_path,created_at,status,video_url,duration_ms,dy_create_time,year,quarter)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'ok',?,?,?,?,?)
       ON CONFLICT(id) DO UPDATE SET abs_path=excluded.abs_path, size=excluded.size, mtime=excluded.mtime, status='ok'`)
-      .run(workId, authorId, authorName, awemeId, 'video', title, fileName, relPrefix + fileName,
-        file, size, Date.now(), null, item.createTime || Date.now(), url);
+      .run(workId, authorId, authorName, awemeId, 'video', title, fileName, relPath,
+        file, size, Date.now(), coverPath, ct, url, Number(item.durationMs) || 0, ct, yq[0], yq[1]);
     this.refreshCounts();
     return { ok: true, kind: 'video', workId, file, size, md: needMd };
   }

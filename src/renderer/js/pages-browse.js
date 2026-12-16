@@ -5,21 +5,47 @@
 /* ---------- 批量采集：作者主页 / 单个作品 ---------- */
 async function renderCollect() {
   const page = $('#page');
+  const st = await window.idy.collectSettings().catch(() => ({}));
+  const ck = (k) => (st[k] ? 'checked' : '');
   page.innerHTML = pageShell('采集', '粘贴作者主页链接或作品链接，一行一个 · 作者会按作品全量采集', '<span class="muted" id="collectState">空闲</span>') +
     `<div class="me-wrap" style="max-width:920px">
       <div class="panel">
         <div style="padding:14px 18px 4px">
-          <textarea id="collectInput" class="collect-input" rows="6" spellcheck="false" placeholder="https://www.douyin.com/user/MS4wLjAB...   ← 作者主页，整号采集&#10;https://www.douyin.com/video/7603908267895387569   ← 单个作品&#10;也支持 v.douyin.com 短链和整段分享文案"></textarea>
+          <textarea id="collectInput" class="collect-input" rows="5" spellcheck="false" placeholder="https://www.douyin.com/user/MS4wLjAB...   ← 作者主页，整号采集&#10;https://www.douyin.com/video/7603908267895387569   ← 单个作品&#10;也支持 v.douyin.com 短链和整段分享文案"></textarea>
           <div class="muted" style="font-size:11px;margin-top:6px">链接里带 sec_uid 或作品 ID 即可识别；同一行多余文字会自动忽略</div>
         </div>
-        <div class="panel-row"><span class="k">每位作者最多</span>
-          <span class="v"><input id="collectLimit" type="number" min="0" step="1" value="0" style="width:88px"> 条 · 0 表示全部</span></div>
-        <div class="panel-row"><span class="k">已下载的作品</span>
-          <span class="v"><label><input id="collectSkip" type="checkbox" checked> 跳过，不重复下载</label></span></div>
+        <div class="panel-row"><span class="k">每位作者最多新采</span>
+          <span class="v"><input id="cMaxNew" type="number" min="0" step="1" value="${Number(st.maxNew) || 0}" style="width:84px"> 条 · 0 表示不限（已下载的不计数）</span></div>
+        <div class="panel-row"><span class="k">发布时间范围</span>
+          <span class="v"><input id="cStart" type="date" value="${esc(st.startDate || '')}"> 至 <input id="cEnd" type="date" value="${esc(st.endDate || '')}"> <span class="muted">留空不限</span></span></div>
+        <div class="panel-row"><span class="k">作品类型</span>
+          <span class="v"><select id="cKind" class="select">
+              ${[[0, '横竖均采 + 图集'], [1, '仅横屏视频'], [2, '仅竖屏视频'], [3, '只采图集']].map(([v, t]) => `<option value="${v}" ${Number(st.videoKind) === v ? 'selected' : ''}>${t}</option>`).join('')}
+            </select>
+            <label style="margin-left:10px"><input id="cAlbums" type="checkbox" ${ck('albums')}> 下载图集</label>
+            <label style="margin-left:10px">视频最长 <input id="cMaxDur" type="number" min="0" value="${Number(st.maxDur) || 0}" style="width:64px"> 秒（0 不限）</label></span></div>
+        <div class="panel-row"><span class="k">保存方式</span>
+          <span class="v"><label><input id="cByYear" type="checkbox" ${ck('byYear')}> 分年度</label>
+            <label style="margin-left:10px"><input id="cByQuarter" type="checkbox" ${ck('byQuarter')}> 分季度</label>
+            <label style="margin-left:10px"><input id="cSetTime" type="checkbox" ${ck('setFileTime')}> 文件时间=发布时间</label>
+            <label style="margin-left:10px"><input id="cCover" type="checkbox" ${ck('cover')}> 存封面</label>
+            <label style="margin-left:10px"><input id="cMusic" type="checkbox" ${ck('music')}> 存原声</label></span></div>
+        <div class="panel-row"><span class="k">文件名模板</span>
+          <span class="v"><input id="cTpl" value="${esc(st.tpl || '%ID_%Desc')}" style="width:190px"> 文案保留 <input id="cDescLen" type="number" min="0" max="200" value="${st.descLen === undefined ? 88 : Number(st.descLen) || 0}" style="width:60px"> 字
+            <label style="margin-left:10px"><input id="cStrip" type="checkbox" ${ck('strip')}> 去掉 # @ 符号</label></span></div>
+        <div class="panel-row"><span class="k">采集节奏</span>
+          <span class="v">请求间隔 <input id="cGap" type="number" min="300" max="8000" step="100" value="${Number(st.gap) || 1200}" style="width:80px"> 毫秒（越大越慢越稳）
+            <label style="margin-left:10px"><input id="cSkip" type="checkbox" ${ck('skipExisting')}> 已下载跳过</label>
+            <label style="margin-left:10px"><input id="cForce" type="checkbox" ${ck('forceAll')}> 强制翻完所有作品</label></span></div>
+        <div class="muted" style="font-size:11px;padding:0 18px 8px">模板标签：%ID %Desc %Author %Date %Year %Month %Day %Time %Ratio %Digg %Comment %Collect %Share · 分年/季目录与旧工具一致：作者/2026年/第4季度/</div>
         <div class="panel-row"><span class="k">开始</span>
           <span class="v"><button class="btn" id="collectGo">开始采集</button>
           <button class="btn ghost" id="collectStop">停止</button>
           <span class="muted" id="collectSum" style="margin-left:8px"></span></span></div>
+      </div>
+      <div class="panel" style="margin-top:14px">
+        <div class="panel-row"><span class="k">下载列表</span><span class="v muted" id="collectListSum">最近 400 条</span><button class="btn sm ghost" id="collectListClear">清空记录</button></div>
+        <div class="collect-log" id="collectList" style="max-height:260px;overflow:auto"><div class="muted" style="padding:2px 0">还没有记录</div></div>
       </div>
       <div class="panel" style="margin-top:14px">
         <div class="panel-row"><span class="k">采集记录</span><span class="v muted">按时间倒序，最多显示 300 条</span></div>
@@ -38,6 +64,59 @@ async function renderCollect() {
     log.prepend(d);
     while (log.children.length > 300) log.lastElementChild.remove();
   };
+  const formValues = () => ({
+    maxNew: Math.max(0, Number($('#cMaxNew').value) || 0),
+    startDate: $('#cStart').value || '',
+    endDate: $('#cEnd').value || '',
+    videoKind: Number($('#cKind').value) || 0,
+    albums: $('#cAlbums').checked,
+    maxDur: Math.max(0, Number($('#cMaxDur').value) || 0),
+    byYear: $('#cByYear').checked,
+    byQuarter: $('#cByQuarter').checked,
+    setFileTime: $('#cSetTime').checked,
+    cover: $('#cCover').checked,
+    music: $('#cMusic').checked,
+    tpl: $('#cTpl').value.trim() || '%ID_%Desc',
+    descLen: Math.max(0, Math.min(200, Number($('#cDescLen').value) || 0)),
+    strip: $('#cStrip').checked,
+    gap: Math.max(300, Math.min(8000, Number($('#cGap').value) || 1200)),
+    skipExisting: $('#cSkip').checked,
+    forceAll: $('#cForce').checked,
+  });
+  // 任何一项改动即保存，下次打开/重启沿用
+  let saveTimer = 0;
+  $('#page').querySelectorAll('.panel input, .panel select').forEach((el) => {
+    if (el.id === 'collectInput') return;
+    el.addEventListener('change', () => {
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(() => window.idy.collectSettings(formValues()).catch(() => { }), 150);
+    });
+  });
+
+  const fmtDur = (ms) => {
+    const sec = Math.round((Number(ms) || 0) / 1000);
+    if (!sec) return '图集';
+    return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0');
+  };
+  const paintList = async () => {
+    const box = $('#collectList');
+    if (!box) return;
+    const rows = await window.idy.collectRecent().catch(() => []);
+    const sum = $('#collectListSum');
+    if (sum) sum.textContent = rows.length ? `${rows.length} 条 · 成功 ${rows.filter((r) => r.status === 'done').length} · 失败 ${rows.filter((r) => r.status === 'fail').length}` : '最近 400 条';
+    if (!rows.length) { box.innerHTML = '<div class="muted" style="padding:2px 0">还没有记录</div>'; return; }
+    box.innerHTML = '';
+    for (const r of rows) {
+      const d = document.createElement('div');
+      d.className = 'collect-line ' + (r.status === 'done' ? 'ok' : 'bad');
+      const t = new Date(r.at || Date.now());
+      const hm = String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0');
+      const head = `${hm} ${r.status === 'done' ? '✓' : '✕'} ${r.author || ''} · ${fmtDur(r.durationMs)} · `;
+      d.textContent = head + String(r.desc || '').slice(0, 56) + (r.status === 'done' ? '' : ' · ' + (r.reason || '失败'));
+      box.appendChild(d);
+    }
+  };
+  paintList();
 
   window.idy.onCollect((p) => {
     if (!$('#collectLog')) return;
@@ -60,12 +139,13 @@ async function renderCollect() {
   $('#collectGo').onclick = async () => {
     const text = $('#collectInput').value.trim();
     if (!text) return toast('先粘贴链接');
-    const limit = Math.max(0, Number($('#collectLimit').value) || 0);
-    const skipExisting = !!$('#collectSkip').checked;
+    const sv = formValues();
+    await window.idy.collectSettings(sv).catch(() => { });
     running(true);
     $('#collectSum').textContent = '正在识别链接…';
-    const r = await window.idy.dyCollect({ text, limit, skipExisting }).catch((err) => ({ ok: false, error: err.message }));
+    const r = await window.idy.dyCollect({ text, limit: sv.maxNew, skipExisting: sv.skipExisting }).catch((err) => ({ ok: false, error: err.message }));
     running(false);
+    paintList();
     if (!r || !r.ok) {
       $('#collectSum').textContent = '';
       return toast('采集失败：' + ((r && r.error) || '未知原因'));
@@ -75,6 +155,7 @@ async function renderCollect() {
     await refreshState();
   };
   $('#collectStop').onclick = async () => { await window.idy.dyCollectStop(); toast('已请求停止，当前这条下完就收手'); };
+  $('#collectListClear').onclick = async () => { await window.idy.collectRecentClear().catch(() => { }); paintList(); toast('已清空下载列表'); };
 }
 
 let authorFilter = { q: '', sort: 'recent', subscribedOnly: false, hasNew: false };
