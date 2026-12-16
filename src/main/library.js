@@ -2175,45 +2175,237 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
     return data;
   }
 
-  // 同尺寸文件先分组，再比对前 256KB 的 sha1，避免全量哈希拖慢
-  // 每读一个文件都让出一次事件循环，并支持进度回调与中途取消
+  // 精确查重（第一层）：同体积分组 → 头/中/尾各抽 64KB 做 sha1 快速筛 → 命中再整文件 sha1 确认
+  // 只比头部会被同片头/同黑帧骗到，全量哈希又太慢；这样抽样筛掉 99% 候选、只对可疑的做全量
   async duplicateGroups(onProgress = () => { }, shouldStop = () => false) {
-    const rows = this.db.prepare('SELECT id,abs_path,title,author_name,size,kind FROM work WHERE size>1048576 ORDER BY size DESC').all();
+    const rows = this.db.prepare("SELECT id,abs_path,title,author_name,size,kind,width,height,douyin_id FROM work WHERE status='ok' AND size>0 ORDER BY size").all();
     const bySize = new Map();
     for (const r of rows) {
       if (!bySize.has(r.size)) bySize.set(r.size, []);
       bySize.get(r.size).push(r);
     }
+    let cand = 0;
+    for (const l of bySize.values()) if (l.length > 1) cand += l.length;
+    const CH = 65536;
+    const readAt = async (fh, pos, len) => {
+      const buf = Buffer.alloc(len);
+      const { bytesRead } = await fh.read(buf, 0, len, pos);
+      return buf.subarray(0, bytesRead);
+    };
+    const sampleHash = async (file, size) => {
+      const fh = await fsp.open(file, 'r');
+      try {
+        if (size <= CH * 3) return crypto.createHash('sha1').update(await readAt(fh, 0, size)).digest('hex');
+        const h = crypto.createHash('sha1');
+        h.update(await readAt(fh, 0, CH));
+        h.update(await readAt(fh, Math.floor(size / 2 - CH / 2), CH));
+        h.update(await readAt(fh, size - CH, CH));
+        return h.digest('hex');
+      } finally { await fh.close(); }
+    };
+    const fullHash = (file) => new Promise((resolve) => {
+      const h = crypto.createHash('sha1');
+      const s = fs.createReadStream(file, { highWaterMark: 1 << 20 });
+      s.on('data', (d) => h.update(d));
+      s.on('end', () => resolve(h.digest('hex')));
+      s.on('error', () => resolve(''));
+    });
     const groups = [];
-    let seen = 0;
-    const cand = rows.length;
+    let done = 0;
+    const tick = async () => {
+      done++;
+      if (done % 8 === 0) {
+        onProgress({ done: Math.min(done, cand), total: cand });
+        await new Promise((res) => setImmediate(res));
+      }
+    };
     for (const [size, list] of bySize) {
       if (shouldStop()) break;
       if (list.length < 2) continue;
-      const byHash = new Map();
+      const bySample = new Map();
       for (const r of list) {
         if (shouldStop()) break;
         let h = '';
-        try {
-          const fh = await fsp.open(r.abs_path, 'r');
-          try {
-            const buf = Buffer.alloc(Math.min(262144, size));
-            await fh.read(buf, 0, buf.length, 0);
-            h = crypto.createHash('sha1').update(buf).digest('hex');
-          } finally { await fh.close(); }
-        } catch { continue; }
-        if (!byHash.has(h)) byHash.set(h, []);
-        byHash.get(h).push(r);
-        // 逐文件让出事件循环，避免大库把主进程卡死
-        seen++;
-        if (seen % 8 === 0) {
-          onProgress({ done: seen, total: cand });
+        try { h = await sampleHash(r.abs_path, size); } catch { continue; }
+        if (!bySample.has(h)) bySample.set(h, []);
+        bySample.get(h).push(r);
+        await tick();
+      }
+      for (const [, sub] of bySample) {
+        if (shouldStop()) break;
+        if (sub.length < 2) continue;
+        const byFull = new Map();
+        for (const r of sub) {
+          if (shouldStop()) break;
+          const fh = await fullHash(r.abs_path);
+          if (!fh) continue;
+          if (!byFull.has(fh)) byFull.set(fh, []);
+          byFull.get(fh).push(r);
           await new Promise((res) => setImmediate(res));
         }
+        for (const [hash, items] of byFull) if (items.length > 1) {
+          // 推荐保留位：分辨率高的排前（没有分辨率信息就按体积）
+          items.sort((a, b) => ((b.width || 0) * (b.height || 0)) - ((a.width || 0) * (a.height || 0)) || b.size - a.size);
+          groups.push({ hash, size, items });
+        }
       }
-      for (const [hash, items] of byHash) if (items.length > 1) groups.push({ hash, size, items });
     }
-    return groups.sort((a, b) => b.size * b.items.length - a.size * a.items.length);
+    onProgress({ done: cand, total: cand });
+    return groups.sort((a, b) => b.size * (b.items.length - 1) - a.size * (a.items.length - 1));
+  }
+
+  // ---------- 深度查重（第二层）：视频内容指纹 ----------
+  // 每 2 秒抽 1 帧（最多 4 帧），缩成 9x8 灰度算 dHash(64 位)，存 work_fp 增量缓存
+  // 同内容不同作品 ID、改码率/改分辨率/加边角水印，通常仍有 ≥60% 帧汉明距离 ≤10
+  fpEnsure() {
+    this.db.exec('CREATE TABLE IF NOT EXISTS work_fp (work_id TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, frames INTEGER, hash TEXT, at INTEGER)');
+  }
+  fpStats() {
+    this.fpEnsure();
+    const total = this.db.prepare("SELECT COUNT(*) n FROM work WHERE status='ok' AND kind='video' AND size>0").get().n;
+    const cached = this.db.prepare('SELECT COUNT(*) n FROM work_fp WHERE frames>0').get().n;
+    return { total, cached };
+  }
+  fpExtract(file) {
+    return new Promise((resolve) => {
+      // 一次解码抽 4 帧：比每帧单独 -ss 起一次 ffmpeg 快 3 倍左右
+      execFile(ffmpegBinPath(), ['-v', 'error', '-i', file, '-vf', 'fps=1/2,scale=9:8:flags=area', '-frames:v', '4', '-pix_fmt', 'gray', '-f', 'rawvideo', 'pipe:1'],
+        { encoding: 'buffer', timeout: 20000, windowsHide: true, maxBuffer: 1 << 20 }, (err, out) => {
+          if (err || !out || !out.length) return resolve({ frames: 0, hash: '' });
+          const n = Math.min(4, Math.floor(out.length / 72));
+          if (!n) return resolve({ frames: 0, hash: '' });
+          const parts = [];
+          for (let f = 0; f < n; f++) {
+            const base = f * 72;
+            let hi = 0, lo = 0, bit = 0;
+            for (let r = 0; r < 8; r++) {
+              for (let c = 0; c < 8; c++, bit++) {
+                if (out[base + r * 9 + c] < out[base + r * 9 + c + 1]) {
+                  if (bit < 32) hi = (hi | (1 << (31 - bit))) >>> 0;
+                  else lo = (lo | (1 << (31 - (bit - 32)))) >>> 0;
+                }
+              }
+            }
+            parts.push(hi.toString(16).padStart(8, '0') + lo.toString(16).padStart(8, '0'));
+          }
+          resolve({ frames: n, hash: parts.join('') });
+        });
+    });
+  }
+  // 给还没指纹（或文件已变）的视频补指纹：并发 ffmpeg，可停可续
+  async fingerprintAll({ onProgress = () => { }, shouldStop = () => false, concurrency = 3 } = {}) {
+    this.fpEnsure();
+    const todo = this.db.prepare(`SELECT w.id,w.abs_path,w.size,w.mtime FROM work w LEFT JOIN work_fp f ON f.work_id=w.id
+      WHERE w.status='ok' AND w.kind='video' AND w.size>0 AND (f.work_id IS NULL OR f.size<>w.size OR f.mtime<>w.mtime)`).all();
+    const total = todo.length;
+    if (!total) return { total: 0, done: 0, failed: 0, stopped: false };
+    const stmt = this.db.prepare('INSERT OR REPLACE INTO work_fp(work_id,size,mtime,frames,hash,at) VALUES (?,?,?,?,?,?)');
+    let done = 0, failed = 0, stopped = false, idx = 0;
+    const worker = async () => {
+      while (!stopped) {
+        const i = idx++;
+        if (i >= todo.length) return;
+        const w = todo[i];
+        const r = await this.fpExtract(w.abs_path);
+        if (!r.frames) failed++;
+        try { stmt.run(w.id, w.size || 0, w.mtime || 0, r.frames, r.hash, Date.now()); } catch { }
+        done++;
+        if (done % 5 === 0 || done === total) {
+          onProgress({ done, total, failed });
+          await new Promise((res) => setImmediate(res));
+          if (shouldStop()) stopped = true;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, total) }, worker));
+    return { total, done, failed, stopped: stopped || shouldStop() };
+  }
+  async nearDuplicateGroups({ onProgress = () => { }, shouldStop = () => false } = {}) {
+    this.fpEnsure();
+    const ph = await this.fingerprintAll({
+      shouldStop,
+      onProgress: (p) => onProgress({ phase: 'fp', total: p.total, done: p.done, failed: p.failed, percent: p.total ? Math.round((p.done / p.total) * 55) : 55 }),
+    });
+    if (shouldStop()) return { ok: false, stopped: true, groups: [], fp: ph };
+    const rows = this.db.prepare(`SELECT f.work_id, f.frames, f.hash, w.author_name, w.title, w.abs_path, w.size, w.douyin_id
+      FROM work_fp f JOIN work w ON w.id=f.work_id WHERE f.frames>0 AND w.status='ok' ORDER BY f.work_id`).all();
+    const items = [];
+    for (const r of rows) {
+      const hex = r.hash || '';
+      const hs = [];
+      for (let i = 0; i + 16 <= hex.length; i += 16) hs.push([parseInt(hex.slice(i, i + 8), 16), parseInt(hex.slice(i + 8, i + 16), 16)]);
+      if (hs.length) items.push({ ...r, hs });
+    }
+    const pop = (x) => { x -= (x >> 1) & 0x55555555; x = (x & 0x33333333) + ((x >> 2) & 0x33333333); return (((x + (x >> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24; };
+    const hdist = (a, b) => pop((a[0] ^ b[0]) >>> 0) + pop((a[1] ^ b[1]) >>> 0);
+    const R = 10;
+    // 用 BK-tree 按「首帧」「中间帧」两个索引找半径 R 的邻居，避免几万条两两比较
+    const build = (pick) => {
+      let root = null;
+      for (let i = 0; i < items.length; i++) {
+        const h = pick(items[i]);
+        const node = { h, ids: [i], kids: new Map() };
+        if (!root) { root = node; continue; }
+        let cur = root;
+        for (;;) {
+          const d = hdist(h, cur.h);
+          if (d === 0) { cur.ids.push(i); break; }
+          const nx = cur.kids.get(d);
+          if (!nx) { cur.kids.set(d, node); break; }
+          cur = nx;
+        }
+      }
+      return { root, pick };
+    };
+    const query = (tree, h, out) => {
+      if (!tree.root) return;
+      const stack = [tree.root];
+      while (stack.length) {
+        const n = stack.pop();
+        const d = hdist(h, n.h);
+        if (d <= R) for (const i of n.ids) out.add(i);
+        for (const [edge, child] of n.kids) if (Math.abs(edge - d) <= R) stack.push(child);
+      }
+    };
+    const parent = new Int32Array(items.length);
+    for (let i = 0; i < items.length; i++) parent[i] = i;
+    const find = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+    const unite = (a, b) => { a = find(a); b = find(b); if (a !== b) parent[a] = b; };
+    const trees = [build((it) => it.hs[0]), build((it) => it.hs[it.hs.length >> 1])];
+    for (let i = 0; i < items.length; i++) {
+      if ((i & 511) === 0) {
+        if (shouldStop()) return { ok: false, stopped: true, groups: [], fp: ph };
+        onProgress({ phase: 'near', done: i, total: items.length, percent: 55 + Math.round((i / Math.max(1, items.length)) * 45) });
+        await new Promise((res) => setImmediate(res));
+      }
+      const a = items[i];
+      const cand = new Set();
+      for (const t of trees) query(t, t.pick(a), cand);
+      for (const j of cand) {
+        if (j <= i) continue;
+        const b = items[j];
+        const m = Math.min(a.hs.length, b.hs.length);
+        let ok = 0;
+        for (let f = 0; f < m; f++) if (hdist(a.hs[f], b.hs[f]) <= R) ok++;
+        if (ok >= Math.max(1, Math.ceil(m * 0.6))) unite(i, j);
+      }
+    }
+    const gm = new Map();
+    for (let i = 0; i < items.length; i++) {
+      const r = find(i);
+      if (!gm.has(r)) gm.set(r, []);
+      gm.get(r).push(items[i]);
+    }
+    const groups = [...gm.values()].filter((g) => g.length > 1).map((g) => {
+      g.sort((a, b) => (b.size || 0) - (a.size || 0));
+      return {
+        size: g[0].size || 0,
+        frames: Math.min(...g.map((x) => x.frames || 0)),
+        items: g.map((x) => ({ id: x.work_id, author_name: x.author_name, title: x.title, abs_path: x.abs_path, size: x.size, douyin_id: x.douyin_id || '', frames: x.frames })),
+      };
+    }).sort((a, b) => b.items.length - a.items.length || b.size - a.size);
+    onProgress({ phase: 'near', done: items.length, total: items.length, percent: 100, groups: groups.length });
+    return { ok: true, groups, fp: ph, scanned: items.length };
   }
 
   // ---------- 文案导出 ----------

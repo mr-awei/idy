@@ -318,13 +318,17 @@ async function renderStorage() {
       <div class="panel"><div class="panel-row"><span class="k">最大文件</span></div><div style="padding:0 18px 14px">
         ${(s.biggest || []).slice(0, 10).map((w) => `<div class="panel-row" style="border-top:1px solid var(--line);padding:8px 0"><span class="k" style="flex:1;overflow:hidden;text-overflow:ellipsis">${esc(w.title || w.author_name)}</span><span class="v">${fmtBytes(w.size)}</span><button class="btn sm ghost" data-work="${w.id}">播放</button></div>`).join('')}
       </div></div>
-      <div class="panel"><div class="panel-row"><span class="k">重复文件</span><span class="v" id="dupState">正在检测…</span><button class="btn sm ghost hidden" id="dupStopBtn">取消检测</button></div>
-        <div id="dupBox" style="padding:0 18px 14px"><div class="muted">正在按文件大小分组并抽样比对，全程在后台进行，可随时取消…</div></div>
+      <div class="panel"><div class="panel-row"><span class="k">精确重复（同文件）</span><span class="v" id="dupState">正在检测…</span><button class="btn sm ghost hidden" id="dupStopBtn">取消检测</button></div>
+        <div id="dupBox" style="padding:0 18px 14px"><div class="muted">按体积分组 → 头/中/尾抽样 sha1 快筛 → 整文件 sha1 确认，后台进行，可随时取消…</div></div>
+      </div>
+      <div class="panel"><div class="panel-row"><span class="k">深度查重（视频内容指纹）</span><span class="v" id="nearState">…</span><button class="btn sm" id="nearBtn">开始深度查重</button><button class="btn sm ghost hidden" id="nearStopBtn">取消</button></div>
+        <div id="nearBox" style="padding:0 18px 14px"><div class="muted">每 2 秒抽 1 帧（最多 4 帧）算 dHash 指纹，找出「不同作品 ID、改码率/分辨率/加边角」的同内容视频。指纹缓存在库里，首次要遍历全库（较慢），取消后下次接着算。</div></div>
       </div>
     </div>`;
   $$('[data-reveal]').forEach((b) => b.onclick = () => window.idy.reveal(b.dataset.reveal));
 
   const box = $('#dupBox');
+  const markKeep = (items) => items.map((it, i) => `<div class="panel-row" style="padding:5px 0"><span class="k" style="flex:1;overflow:hidden;text-overflow:ellipsis">${i === 0 ? '<b style="color:var(--gold)">推荐保留</b> · ' : ''}${esc(it.author_name)} · ${esc(it.title || '')}</span><button class="btn sm ghost" data-work="${it.id}">播放</button><button class="btn sm ghost" data-reveal="${esc(it.abs_path)}">定位</button></div>`).join('');
   window.idy.onDedup((p) => { if ($('#dupState')) $('#dupState').textContent = `检测中 ${p.percent || 0}% · 已比对 ${p.done}/${p.total}`; });
   $('#dupStopBtn').classList.remove('hidden');
   $('#dupStopBtn').onclick = () => window.idy.dedupCancel();
@@ -336,9 +340,42 @@ async function renderStorage() {
   $('#dupBytes').textContent = fmtBytes(dupBytes);
   $('#dupState').textContent = dups.length ? `${dups.length} 组，可释放 ${fmtBytes(dupBytes)}` : '未发现重复';
   box.innerHTML = dups.length
-    ? dups.slice(0, 10).map((g) => `<div style="padding:6px 0"><div class="muted" style="font-size:12px">${fmtBytes(g.size)} · ${g.items.length} 份</div>${g.items.map((it) => `<div class="panel-row" style="padding:5px 0"><span class="k" style="flex:1;overflow:hidden;text-overflow:ellipsis">${esc(it.author_name)} · ${esc(it.title || '')}</span><button class="btn sm ghost" data-work="${it.id}">播放</button><button class="btn sm ghost" data-reveal="${esc(it.abs_path)}">定位</button></div>`).join('')}</div>`).join('')
-    : '<div class="muted">没有发现同一尺寸且头部内容一致的重复文件</div>';
+    ? dups.slice(0, 30).map((g) => `<div style="padding:6px 0"><div class="muted" style="font-size:12px">${fmtBytes(g.size)} · ${g.items.length} 份</div>${markKeep(g.items)}</div>`).join('')
+    : '<div class="muted">没有发现整文件完全一致的重复文件</div>';
   $$('[data-reveal]', box).forEach((b) => b.onclick = () => window.idy.reveal(b.dataset.reveal));
+
+  // —— 深度查重（视频指纹）——
+  const nearBox = $('#nearBox');
+  let nearRun = false;   // 进度事件和 invoke 返回有竞态：任务结束后忽略迟到的进度
+  const nearStateTxt = (p) => p.phase === 'fp' ? `算指纹 ${p.percent || 0}% · ${p.done}/${p.total}` : (p.phase === 'near' ? `比对中 ${p.percent || 0}%` : '完成');
+  window.idy.onNearDup((p) => { if (nearRun && $('#nearState')) $('#nearState').textContent = nearStateTxt(p); });
+  const paintNear = (groups) => {
+    if (!$('#nearBox')) return;
+    if (!groups.length) { nearBox.innerHTML = '<div class="muted">没有发现内容指纹相近的视频</div>'; return; }
+    nearBox.innerHTML = groups.slice(0, 30).map((g) => `<div style="padding:6px 0"><div class="muted" style="font-size:12px">疑似同内容 · ${g.items.length} 份 · 录像时长≥${Math.max(1, Math.round((g.frames || 1) * 2))}秒</div>${markKeep(g.items)}</div>`).join('');
+    $$('[data-reveal]', nearBox).forEach((b) => b.onclick = () => window.idy.reveal(b.dataset.reveal));
+  };
+  const st = await window.idy.nearDupStats().catch(() => null);
+  if (st && $('#nearState')) $('#nearState').textContent = `已有指纹 ${st.cached} / ${st.total} 条视频`;
+  $('#nearBtn').onclick = async () => {
+    const btn = $('#nearBtn');
+    btn.disabled = true; btn.classList.add('hidden');
+    $('#nearStopBtn').classList.remove('hidden');
+    nearRun = true;
+    const r = await window.idy.nearDup().catch((e) => ({ ok: false, error: e.message, groups: [] }));
+    nearRun = false;
+    if (!$('#nearBox')) return;
+    btn.disabled = false; btn.classList.remove('hidden');
+    $('#nearStopBtn').classList.add('hidden');
+    if (!r || r.ok === false) {
+      if (r && r.stopped) { $('#nearState').textContent = '已取消（已算的指纹已保存）'; nearBox.innerHTML = '<div class="muted">已取消。下次点击「开始深度查重」会从已保存的指纹接着算。</div>'; return; }
+      $('#nearState').textContent = '失败：' + ((r && r.error) || '未知错误');
+      return;
+    }
+    $('#nearState').textContent = r.groups.length ? `${r.groups.length} 组疑似重复 · 已扫 ${r.scanned} 条` : `未发现疑似重复 · 已扫 ${r.scanned} 条`;
+    paintNear(r.groups);
+  };
+  $('#nearStopBtn').onclick = () => window.idy.nearDupCancel();
 }
 
 /* ---------- 数据体检 ---------- */

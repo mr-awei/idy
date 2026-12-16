@@ -35,6 +35,7 @@ let autoScanTimer = 0;
 let autoBackupTimer = 0;
 let syncStop = false;
 let dupStop = false;
+let nearDupStop = false;
 let musicStop = false;
 let thumbStop = false;
 let pinsRunning = false;
@@ -713,6 +714,29 @@ app.whenReady().then(async () => {
     }
   });
   rpc('storage:dupCancel', () => { dupStop = true; return true; });
+  // 深度查重：视频内容指纹（增量缓存 work_fp，可停可续）
+  rpc('storage:nearDupStats', () => lib.fpStats());
+  rpc('storage:nearDup', async (e) => {
+    const task = taskStart('nearDup', '深度查重（视频指纹）', { cancelable: true });
+    nearDupStop = false;
+    const send = (p) => {
+      const percent = Math.max(0, Math.min(100, Math.round(p.percent || 0)));
+      const note = p.phase === 'fp' ? `计算视频指纹 ${p.done}/${p.total}` : (p.phase === 'near' ? `比对相似视频 ${p.done}/${p.total}` : '');
+      taskUpdate(task, { percent, note });
+      try { if (!e.sender.isDestroyed()) e.sender.send('nearDup:progress', { ...p, percent }); } catch { }
+    };
+    try {
+      const r = await lib.nearDuplicateGroups({ onProgress: send, shouldStop: () => nearDupStop });
+      const n = r && r.groups ? r.groups.length : 0;
+      taskFinish(task, nearDupStop ? 'cancelled' : 'done', nearDupStop ? '已取消（已算的指纹保留，下次接着算）' : `${n} 组疑似重复 · 指纹 ${(r && r.scanned) || 0} 条`);
+      return r;
+    } catch (err) {
+      logError('nearDup', err);
+      taskFinish(task, 'error', err.message);
+      return { ok: false, error: err.message, groups: [] };
+    }
+  });
+  rpc('storage:nearDupCancel', () => { nearDupStop = true; return true; });
 
   // ---------- 文案导出 ----------
   rpc('export:desc', async (_e, scope) => {

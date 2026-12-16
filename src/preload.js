@@ -58,6 +58,9 @@ contextBridge.exposeInMainWorld('idy', {
   openVideo: (id) => ipcRenderer.invoke('pins:openVideo', id),
   storageStats: () => ipcRenderer.invoke('storage:stats'),
   storageDuplicates: () => ipcRenderer.invoke('storage:duplicates'),
+  nearDupStats: () => ipcRenderer.invoke('storage:nearDupStats'),
+  nearDup: () => ipcRenderer.invoke('storage:nearDup'),
+  nearDupCancel: () => ipcRenderer.invoke('storage:nearDupCancel'),
   exportDesc: (scope) => ipcRenderer.invoke('export:desc', scope),
   backupCreate: () => ipcRenderer.invoke('backup:create'),
   backupList: () => ipcRenderer.invoke('backup:list'),
@@ -129,6 +132,7 @@ contextBridge.exposeInMainWorld('idy', {
   // 重复文件检测：进度与取消
   onDedup: sub('dedup:progress'),
   dedupCancel: () => ipcRenderer.invoke('storage:dupCancel'),
+  onNearDup: sub('nearDup:progress'),
   // 备份策略
   backupPolicy: (next) => ipcRenderer.invoke('backup:policy', next),
   onBackupProgress: sub('backup:progress'),
