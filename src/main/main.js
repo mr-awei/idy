@@ -1604,6 +1604,56 @@ app.whenReady().then(async () => {
   rpc('collect:recent', () => collectRecent.slice(0, 400));
   rpc('collect:recentClear', () => { collectRecent = []; recentDirty = true; recentSave(); return true; });
 
+  // 失败下载记录重试：按作品 ID 重新拉详情并落回原目录；最多一次 100 条，避免误点后长时间占满请求
+  rpc('collect:retryRecent', async (_e, opt = {}) => {
+    if (collectState.running) return { ok: false, error: '采集任务运行中，请停止后再重试失败项' };
+    const ridSet = new Set((Array.isArray(opt.rids) ? opt.rids : []).map(String).filter(Boolean));
+    let rows = collectRecent.filter((r) => r && r.awemeId
+      && (ridSet.size ? ridSet.has(String(r.rid)) : r.status === 'fail'));
+    if (ridSet.size) rows = rows.filter((r) => r.status === 'fail' || opt.includeDone);
+    const failedAvailable = collectRecent.filter((r) => r && r.awemeId && r.status === 'fail').length;
+    rows = rows.slice(0, 100);
+    if (!rows.length) return { ok: false, error: '没有可重试的失败下载记录' };
+
+    const st = collectSettings();
+    let success = 0, failed = 0;
+    for (const entry of rows) {
+      recentUpdate(entry, { status: 'downloading', reason: '', retryAt: Date.now() });
+      try {
+        const item = await dy.detail(entry.awemeId);
+        if (!item) throw new Error('拿不到作品详情（可能需要登录、触发风控或作品已删除）');
+        let dirRel = String(entry.dir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        let expectedSecUid = '';
+        if (!dirRel || entry.author) {
+          const a = entry.author
+            ? lib.db.prepare('SELECT dir_rel,sec_uid FROM author WHERE name=? OR alias=? ORDER BY CASE WHEN dir_rel=? THEN 0 ELSE 1 END LIMIT 1')
+              .get(entry.author, entry.author, dirRel.split('/')[0] || '')
+            : null;
+          if (a) {
+            if (!dirRel && a.dir_rel) dirRel = a.dir_rel;
+            expectedSecUid = a.sec_uid || '';
+          }
+        }
+        if (!dirRel) dirRel = Library.safeName(item.nickname || entry.author || '抖音下载') || '抖音下载';
+        const res = await lib.downloadAweme(item, () => { }, {
+          group: '', dirRel, tpl: st.tpl, descLen: st.descLen, strip: st.strip,
+          setFileTime: st.setFileTime, cover: st.cover, music: st.music,
+          expectedSecUid: item.secUid && expectedSecUid ? expectedSecUid : '',
+        });
+        recentUpdate(entry, { status: 'done', file: (res && res.file) || entry.file || '', reason: '' });
+        success++;
+      } catch (err) {
+        const msg = (err && err.message) || '重试失败';
+        recentUpdate(entry, { status: 'fail', reason: msg });
+        failed++;
+      }
+      recentSave();
+      await new Promise((r) => setTimeout(r, 650));
+    }
+    if (success) broadcast('library:reloaded', { at: Date.now(), reason: 'collect-retry' });
+    return { ok: true, success, failed, total: rows.length, truncated: !ridSet.size && failedAvailable > rows.length };
+  });
+
   // 采集列表（作者）状态：每位作者上次采集结果，落 data/collect-authors.json，断点续采靠它
   const AUTH_STATE_FILE = path.join(DATA_DIR, 'collect-authors.json');
   let authorStateMap = {};
@@ -2183,7 +2233,7 @@ app.whenReady().then(async () => {
     const prof = await Promise.race([dy.profile(s).catch(() => null), new Promise((r) => setTimeout(() => r(null), 15000))]);
     if (!prof || !prof.nickname || (prof.secUid && prof.secUid !== s)) return { ok: false, error: '拉取抖音主页失败或返回异常，未保存（检查登录/风控后重试）' };
     let actualSec = '', actualNick = '';
-    const cands = lib.db.prepare("SELECT douyin_id FROM work WHERE author_id=? AND douyin_id<>'' AND kind='video' ORDER BY mtime DESC LIMIT 4").all(a.id);
+    const cands = lib.db.prepare("SELECT douyin_id FROM work WHERE author_id=? AND douyin_id<>'' ORDER BY mtime DESC LIMIT 6").all(a.id);
     for (const c of cands) {
       const d = await Promise.race([dy.detail(c.douyin_id).catch(() => null), new Promise((r) => setTimeout(() => r(null), 15000))]);
       if (d && d.secUid) { actualSec = d.secUid; actualNick = d.nickname || ''; break; }
@@ -2196,12 +2246,14 @@ app.whenReady().then(async () => {
       return { ok: false, error: msg };
     };
     if (actualSec && actualSec !== s) return reject(`拒绝绑定：该链接指向「${prof.nickname}」，但本地作品实际属于「${actualNick || '其他作者'}」`);
-    if (!actualSec && !match) return reject(`拒绝绑定：该链接指向「${prof.nickname}」，与本地作者「${a.name}」不符，且本地作品无法反查确认`);
-    const r = lib.setAuthorSec(a.id, s, { source, detail: `抖音昵称「${prof.nickname}」` });
+    const warning = (!match && !actualSec)
+      ? `抖音昵称「${prof.nickname}」与本地名称不同，且作品详情暂时无法反查；已按你明确提供的 SEC_UID 绑定，采集时会继续用作品数据校验。`
+      : '';
+    const r = lib.setAuthorSec(a.id, s, { source, detail: `抖音昵称「${prof.nickname}」${warning ? '；昵称不一致但人工确认绑定' : ''}` });
     if (!r.ok) return r;
     lib.applyAuthorProfile(a.id, prof, source);
     lib.ensureAvatar(a.id).catch(() => null);
-    return { ok: true, secUid: s, nickname: prof.nickname, changed: r.changed };
+    return { ok: true, secUid: s, nickname: prof.nickname, changed: r.changed, warning };
   }
 
   async function runCollect(targets, opt = {}) {

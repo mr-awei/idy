@@ -289,8 +289,13 @@ function closeCtx() {
 }
 function showCtx(x, y, items) {
   closeCtx();
+  // 播放器关闭流程异常时可能残留 mpv-ov；此时没有活动播放任务，必须回到普通 DOM 菜单，否则菜单会被送到不可见的 mpv 浮层
+  if (document.body.classList.contains('mpv-ov') && !(typeof playerWork !== 'undefined' && playerWork)) {
+    document.body.classList.remove('mpv-ov');
+    try { if (typeof mpvOverlayMode === 'function') mpvOverlayMode(false); } catch { }
+  }
   // 播放器开着时，菜单必须画在浮层窗口（原生画面会盖住主窗口的 DOM）
-  if (document.body.classList.contains('mpv-ov')) {
+  if (document.body.classList.contains('mpv-ov') && playerWork) {
     // 坐标要换算成浮层窗口的基准（浮层窗口 = 画面区矩形）
     const st = (typeof mpvOvBox !== 'undefined' && mpvOvBox) ? mpvOvBox
       : ((typeof mpvStageRect === 'function') ? mpvStageRect() : null);

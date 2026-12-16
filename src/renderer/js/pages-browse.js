@@ -26,13 +26,21 @@ async function renderCollect() {
       <div class="cl-grid">
         <div class="panel cl-panel">
           <div class="cl-body" id="caList">
-            <div class="cl-head"><span class="pi">选</span><span class="nm">作者</span><span class="stt">采集状态</span></div>
+            <div class="cl-head"><span class="idx">#</span><span class="pi">选</span><span class="nm">作者</span><span class="stt">采集状态</span></div>
             <div id="caRows"><div class="muted cl-empty">加载中…</div></div>
           </div>
         </div>
         <div class="panel cl-panel">
+          <div class="cl-tools">
+            <label><input id="dlAllChk" type="checkbox"> 全选失败</label>
+            <span class="muted" id="dlPickSum">选中 0</span>
+            <span style="flex:1"></span>
+            <span class="muted" id="dlCount">共 0 条</span>
+            <button class="btn sm ghost" id="dlRetrySel" disabled>重试选中</button>
+            <button class="btn sm" id="dlRetryFail">重试全部失败</button>
+          </div>
           <div class="cl-body" id="collectList">
-            <div class="cl-head"><span class="nm2">作者</span><span class="ds">作品文案</span><span class="du">时长</span><span class="stt2">下载状态</span></div>
+            <div class="cl-head"><span class="idx">#</span><span class="pi">选</span><span class="nm2">作者</span><span class="ds">作品文案</span><span class="du">时长</span><span class="stt2">下载状态</span></div>
             <div id="clRows"><div class="muted cl-empty">还没有下载记录</div></div>
           </div>
         </div>
@@ -80,7 +88,12 @@ async function renderCollect() {
     const blockedN = live.filter((a) => a.blocked).length;
     const deletedN = caItems.length - live.length;
     const sum = $('#caSum');
-    if (sum) sum.textContent = `共 ${live.length} 位 · 可采 ${avail.length} · 屏蔽 ${blockedN}${deletedN ? ` · 已移除 ${deletedN}` : ''} · 完成 ${avail.filter((a) => a.status === 'done').length} · 失败 ${avail.filter((a) => a.status === 'fail').length}`;
+    if (sum) {
+      const visible = caItems.filter((a) => !a.hidden);
+      const runPos = visible.findIndex((a) => a.status === 'running');
+      const runText = runPos >= 0 ? ` · 当前第 ${runPos + 1}/${visible.length} 位` : '';
+      sum.textContent = `共 ${live.length} 位 · 可采 ${avail.length} · 屏蔽 ${blockedN}${deletedN ? ` · 已移除 ${deletedN}` : ''} · 完成 ${avail.filter((a) => a.status === 'done').length} · 失败 ${avail.filter((a) => a.status === 'fail').length}${runText}`;
+    }
     const ps = $('#clPickSum');
     if (ps) ps.textContent = `选中 ${avail.filter((a) => picked.has(a.id)).length} / ${avail.length}`;
     const chk = $('#clAllChk');
@@ -90,12 +103,13 @@ async function renderCollect() {
     const top = box.scrollTop;
     rows.innerHTML = '';
     if (!view.length) { rows.innerHTML = `<div class="muted cl-empty">${caItems.length ? '没有匹配的作者' : '没有作者'}</div>`; return; }
-    for (const a of view) {
+    for (const [viewIdx, a] of view.entries()) {
       const [cls, txt] = caDetail(a);
       const usable = selectable(a);
       const row = document.createElement('div');
       row.className = 'cl-row' + (a.status === 'running' ? ' running' : '') + (usable ? '' : ' dim') + (a.hidden ? ' removed' : '') + (a.blocked ? ' blocked' : '');
       row.dataset.id = a.id;
+      const idx = document.createElement('span'); idx.className = 'idx'; idx.textContent = String(viewIdx + 1);
       const cb = document.createElement('input');
       cb.type = 'checkbox'; cb.className = 'pi'; cb.disabled = !usable; cb.checked = usable && picked.has(a.id);
       const nm = document.createElement('div'); nm.className = 'nm';
@@ -113,7 +127,7 @@ async function renderCollect() {
       const st = document.createElement('div');
       st.className = 'stt ' + (cls === 'ok' ? 'cl-st-ok' : cls === 'run' ? 'cl-st-run' : cls === 'bad' ? 'cl-st-bad' : 'cl-st-wait');
       st.textContent = txt; st.title = txt;
-      row.appendChild(cb); row.appendChild(nm); row.appendChild(st);
+      row.appendChild(idx); row.appendChild(cb); row.appendChild(nm); row.appendChild(st);
       rows.appendChild(row);
     }
     box.scrollTop = top;
@@ -210,7 +224,7 @@ async function renderCollect() {
         if (v === null) return;
         const r = await window.idy.collectAuthorEdit(a.id, { secUid: String(v).trim() }).catch((err) => ({ ok: false, error: err.message }));
         if (!r || !r.ok) return toast('修改失败：' + ((r && r.error) || ''));
-        toast('已保存 SEC_UID');
+        toast(r.warning || '已保存 SEC_UID');
         await refreshAuthors();
       } });
       items.push({ label: a.blocked ? '取消屏蔽（恢复参与采集）' : '暂时屏蔽（暂停采集，保留作品）', run: async () => {
@@ -246,14 +260,42 @@ async function renderCollect() {
 
   // —— 右：下载列表（逐条实时更新）——
   let recentRows = [];
+  const dlPicked = new Set();
+  let dlRunning = false;
+  const dlFailed = (r) => r && r.status === 'fail' && !!r.awemeId;
+  const updateDlTools = () => {
+    const failRows = recentRows.filter(dlFailed);
+    for (const rid of [...dlPicked]) if (!failRows.some((r) => r.rid === rid)) dlPicked.delete(rid);
+    const count = $('#dlCount');
+    if (count) count.textContent = `共 ${recentRows.length} 条 · 失败 ${failRows.length}`;
+    const sum = $('#dlPickSum');
+    if (sum) sum.textContent = `选中失败 ${dlPicked.size}`;
+    const all = $('#dlAllChk');
+    if (all) {
+      all.checked = failRows.length > 0 && failRows.every((r) => dlPicked.has(r.rid));
+      all.indeterminate = dlPicked.size > 0 && !all.checked;
+      all.disabled = !failRows.length || dlRunning;
+    }
+    const selBtn = $('#dlRetrySel');
+    if (selBtn) { selBtn.disabled = dlRunning || !dlPicked.size; selBtn.textContent = dlRunning ? '重试中…' : `重试选中${dlPicked.size ? `（${dlPicked.size}）` : ''}`; }
+    const allBtn = $('#dlRetryFail');
+    if (allBtn) { allBtn.disabled = dlRunning || !failRows.length; allBtn.textContent = dlRunning ? '重试中…' : `重试全部失败${failRows.length ? `（${failRows.length}）` : ''}`; }
+  };
   const paintRecent = () => {
     const box = $('#collectList'), rows = $('#clRows');
     if (!box || !rows) return;
-    if (!recentRows.length) { rows.innerHTML = '<div class="muted cl-empty">还没有下载记录</div>'; return; }
+    if (!recentRows.length) { rows.innerHTML = '<div class="muted cl-empty">还没有下载记录</div>'; updateDlTools(); return; }
     const top = box.scrollTop;
     rows.innerHTML = '';
-    for (const r of recentRows.slice(0, 200)) {
-      const row = document.createElement('div'); row.className = 'cl-row';
+    const shown = recentRows.slice(0, 200);
+    shown.forEach((r, offset) => {
+      const idxNo = recentRows.indexOf(r) + 1;
+      const row = document.createElement('div'); row.className = 'cl-row'; row.dataset.rid = r.rid || '';
+      const idx = document.createElement('span'); idx.className = 'idx'; idx.textContent = String(idxNo || offset + 1);
+      const cb = document.createElement('input');
+      cb.type = 'checkbox'; cb.className = 'pi dl-chk';
+      cb.disabled = !dlFailed(r) || dlRunning;
+      cb.checked = dlFailed(r) && dlPicked.has(r.rid);
       const nm = document.createElement('div'); nm.className = 'nm2'; nm.textContent = r.author || '';
       const ds = document.createElement('div'); ds.className = 'ds';
       ds.textContent = r.desc || `（${r.kind === 'album' ? '图集' : r.awemeId ? '视频' : '作品'} ${r.awemeId || ''}）`;
@@ -264,15 +306,57 @@ async function renderCollect() {
       if (r.status === 'done') { txt = '下载成功'; cls = 'cl-st-ok'; }
       else if (r.status === 'fail') { txt = r.reason ? `失败：${r.reason}` : '下载失败'; cls = 'cl-st-bad'; }
       st.className = 'stt2 ' + cls; st.textContent = txt; st.title = txt;
-      row.appendChild(nm); row.appendChild(ds); row.appendChild(du); row.appendChild(st);
+      row.appendChild(idx); row.appendChild(cb); row.appendChild(nm); row.appendChild(ds); row.appendChild(du); row.appendChild(st);
       rows.appendChild(row);
-    }
+    });
     box.scrollTop = top;
+    updateDlTools();
   };
   const refreshRecent = async () => {
     recentRows = (await window.idy.collectRecent().catch(() => [])) || [];
     if ($('#collectList')) paintRecent();
   };
+  const retryDownloads = async (rids) => {
+    if (dlRunning) return;
+    const hasRids = Array.isArray(rids) && rids.length;
+    if (hasRids) {
+      for (const rid of rids) {
+        const r = recentRows.find((x) => x.rid === rid);
+        if (r && dlFailed(r)) dlPicked.add(rid);
+      }
+    }
+    if (!hasRids && !recentRows.some(dlFailed)) return toast('没有失败的下载记录');
+    if (hasRids && !rids.some((rid) => dlPicked.has(rid))) return toast('请选择失败记录');
+    dlRunning = true; updateDlTools();
+    try {
+      const opt = hasRids ? { rids: rids.filter((rid) => dlPicked.has(rid)) } : {};
+      const res = await window.idy.collectRetryRecent(opt).catch((err) => ({ ok: false, error: err.message }));
+      if (!res || !res.ok) { toast((res && res.error) || '重试失败'); return; }
+      dlPicked.clear();
+      toast(`重试完成：成功 ${res.success} 条${res.failed ? `，仍失败 ${res.failed} 条` : ''}${res.truncated ? '；单次最多 100 条，可再次点击继续' : ''}`);
+      await refreshRecent();
+      if (res.success) await refreshAuthors();
+    } finally {
+      dlRunning = false;
+      updateDlTools();
+    }
+  };
+  $('#dlRetryFail').onclick = () => retryDownloads(null);
+  $('#dlRetrySel').onclick = () => retryDownloads([...dlPicked]);
+  $('#dlAllChk').onchange = (e) => {
+    dlPicked.clear();
+    if (e.target.checked) for (const r of recentRows.filter(dlFailed)) if (r.rid) dlPicked.add(r.rid);
+    paintRecent();
+  };
+  $('#clRows').addEventListener('click', (e) => {
+    const cb = e.target.closest('.dl-chk');
+    if (!cb) return;
+    const row = cb.closest('.cl-row');
+    const r = row && recentRows.find((x) => x.rid === row.dataset.rid);
+    if (!r || !dlFailed(r)) return;
+    if (cb.checked) dlPicked.add(r.rid); else dlPicked.delete(r.rid);
+    updateDlTools();
+  });
 
   // 下载列表右键菜单：播放 / 定位文件与作者 / 打开网页 / 复制
   const locateAuthor = (authorId) => {
@@ -284,14 +368,14 @@ async function renderCollect() {
   };
   $('#collectList').addEventListener('contextmenu', (e) => {
     const row = e.target.closest('.cl-row');
-    if (!row) return;
+    if (!row || !row.dataset.rid) return;
     e.preventDefault(); e.stopPropagation();
-    const idx = Array.prototype.indexOf.call(row.parentNode.children, row);
-    const r = recentRows[idx];
+    const r = recentRows.find((x) => x.rid === row.dataset.rid);
     if (!r) return;
-    const author = caItems.find((x) => x.name === r.author) || null;
+    const author = caItems.find((x) => x.name === r.author || x.alias === r.author) || null;
     const url = r.awemeId ? ('https://www.douyin.com/' + (r.kind === 'album' ? 'note/' : 'video/') + r.awemeId) : '';
     const items = [
+      ...(dlFailed(r) ? [{ label: '重新下载这条', run: () => retryDownloads([r.rid]) }, { sep: true }] : []),
       { label: '播放作品', run: async () => {
         if (!r.awemeId) return toast('没有作品 ID');
         const id = await window.idy.dyLocalWork(r.awemeId).catch(() => null);

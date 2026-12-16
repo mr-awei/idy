@@ -202,6 +202,7 @@ contextBridge.exposeInMainWorld('idy', {
   collectSettings: (next) => ipcRenderer.invoke('collect:settings', next),
   collectRecent: () => ipcRenderer.invoke('collect:recent'),
   collectRecentClear: () => ipcRenderer.invoke('collect:recentClear'),
+  collectRetryRecent: (opt) => ipcRenderer.invoke('collect:retryRecent', opt),
   collectList: () => ipcRenderer.invoke('collect:list'),
   collectAll: (opt) => ipcRenderer.invoke('collect:all', opt),
   collectStateReset: (id) => ipcRenderer.invoke('collect:stateReset', id),
