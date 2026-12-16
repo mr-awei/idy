@@ -266,7 +266,9 @@ html[data-theme="light"] .set-foot{background:rgba(0,0,0,.025)}
 .cl-bar label{font-size:12.5px;color:var(--txt2)}
 .cl-grid{gap:16px;margin-top:14px}
 .cl-panel{border-radius:var(--radius)}
-.cl-head{height:36px;background:var(--panel2);color:var(--txt3);font-size:11.5px;letter-spacing:.3px}
+.cl-head{height:36px;background:var(--panel2);color:var(--txt3);font-size:11.5px;letter-spacing:.3px;position:sticky;top:0;z-index:2}
+.cl-head .nm{flex:1;min-width:0}
+.cl-head .ds{flex:1;min-width:0}
 .cl-body{max-height:calc(100vh - 286px)}
 .cl-row{min-height:46px;border-bottom:1px solid var(--line)}
 .cl-row:hover{background:var(--hover)}

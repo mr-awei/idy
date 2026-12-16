@@ -1091,13 +1091,20 @@ class Library {
       return { ok: true, kind: 'album', workId, file: dir, images: images.length, music: !!musicSize, md: needMd };
     }
 
-    const url = item.videoUrl || (Array.isArray(item.videoUrls) ? item.videoUrls[0] : '');
-    if (!url) throw new Error('没有可用的视频地址（可能需要登录或接口已变更）');
+    const urls = [...new Set([item.videoUrl, ...(Array.isArray(item.videoUrls) ? item.videoUrls : [])].filter(Boolean))];
+    if (!urls.length) throw new Error('没有可用的视频地址（可能需要登录或接口已变更）');
     const fileName = base + '.mp4';
     const file = path.join(outDir, fileName);
     onProgress({ phase: 'download', percent: 0 });
-    const size = await get(url, file);
+    let size = 0, usedUrl = urls[0];
+    for (const u of urls.slice(0, 8)) {
+      try {
+        const n = await get(u, file);
+        if (n) { size = n; usedUrl = u; break; }
+      } catch { }
+    }
     if (!size) throw new Error('下载失败或文件为空');
+    const url = usedUrl;
     await fixTime(file);
     if (needMd) await fsp.writeFile(path.join(outDir, base + '.md'), mdText, 'utf8').catch(() => { });
     // 可选：原声 mp3 放视频旁边（.mp3 不会被扫描当成作品）

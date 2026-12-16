@@ -683,10 +683,45 @@ class Douyin {
   }
 }
 
+// 优先取最高清晰度：遍历所有码率档位（bit_rate）与 H.264/H.265 地址，按分辨率→码率→文件大小排序
+function pickVideoSources(video) {
+  const cands = [];
+  const addAddr = (addr, meta = {}) => {
+    if (!addr || !Array.isArray(addr.url_list)) return;
+    const urls = addr.url_list.filter((u) => typeof u === 'string' && /^https?:\/\//.test(u));
+    if (!urls.length) return;
+    const w = Number(addr.width || addr.width_size || 0);
+    const h = Number(addr.height || 0);
+    const bitrate = Number(meta.bitrate || addr.bit_rate || 0);
+    const size = Number(addr.data_size || 0);
+    const quality = Number(meta.quality || addr.quality_type || 0);
+    cands.push({ urls, w, h, area: w && h ? w * h : 0, bitrate, size, quality });
+  };
+  const list = Array.isArray(video.bit_rate) ? video.bit_rate : [];
+  for (const b of list) {
+    if (!b) continue;
+    const meta = { bitrate: Number(b.bit_rate) || 0, quality: Number(b.quality_type) || 0 };
+    addAddr(b.play_addr, meta);
+    addAddr(b.play_addr_h264, meta);
+    addAddr(b.play_addr_265, meta);
+    addAddr(b.play_addr_bytevc1, meta);
+  }
+  for (const k of ['play_addr_h264', 'play_addr_265', 'play_addr_bytevc1', 'play_addr']) {
+    const a = video[k];
+    if (a) addAddr(a, { bitrate: Number(a.bit_rate) || 0, quality: Number(a.quality_type) || 0 });
+  }
+  cands.sort((a, b) => (b.area - a.area) || (b.bitrate - a.bitrate) || (b.size - a.size) || (b.quality - a.quality));
+  const urls = [], seen = new Set();
+  for (const c of cands) for (const u of c.urls) { if (!seen.has(u)) { seen.add(u); urls.push(u); } }
+  const top = cands[0] || null;
+  return { urls: urls.slice(0, 12), url: urls[0] || '', width: top ? top.w : 0, height: top ? top.h : 0 };
+}
+
 function normalizeAweme(a) {
   const st = a.statistics || {};
   const video = a.video || {};
   const mu = a.music || {};
+  const bestVideo = pickVideoSources(video);
   const musicUrl = (mu.play_url && mu.play_url.url_list && mu.play_url.url_list[0]) || '';
   const cover = (video.cover && video.cover.url_list) || (a.cover && a.cover.url_list) || [];
   const dyn = (video.dynamic_cover && video.dynamic_cover.url_list) || [];
@@ -695,8 +730,8 @@ function normalizeAweme(a) {
     desc: a.desc || '',
     createTime: a.create_time ? a.create_time * 1000 : 0,
     durationMs: video.duration || 0,
-    width: Number(video.width || 0),
-    height: Number(video.height || 0),
+    width: Number(video.width || bestVideo.width || 0),
+    height: Number(video.height || bestVideo.height || 0),
     coverUrl: cover[0] || '',
     dynamicCoverUrl: dyn[0] || '',
     likes: st.digg_count || 0,
@@ -714,9 +749,9 @@ function normalizeAweme(a) {
     musicAuthor: mu.author || '',
     musicDurationMs: mu.duration || 0,
     imageCount: (a.images && a.images.length) || 0,
-    // 下载用：点赞/收藏列表的接口会带 play_addr，可以直接落盘
-    videoUrls: (video.play_addr && video.play_addr.url_list) || (video.play_addr_h264 && video.play_addr_h264.url_list) || [],
-    videoUrl: ((video.play_addr && video.play_addr.url_list) || [])[0] || ((video.play_addr_h264 && video.play_addr_h264.url_list) || [])[0] || '',
+    // 下载用：按清晰度从高到低排列的全部可用地址（首选最高清，失败时依次回退）
+    videoUrls: bestVideo.urls,
+    videoUrl: bestVideo.url,
     imageUrls: (a.images || []).map((im) => ((im.url_list && im.url_list[im.url_list.length - 1]) || '')).filter(Boolean),
     isTop: isTopOf(a)
   };

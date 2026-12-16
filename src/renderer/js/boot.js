@@ -38,6 +38,29 @@ function showScanBar(p) {
 $('#scanStopBtn').onclick = async () => { await window.idy.scanCancel(); toast('已请求取消，处理完当前作者即停'); };
 if (window.idy.onTrayNav) window.idy.onTrayNav((route) => { if (typeof route === 'string' && route.startsWith('#/')) location.hash = route; });
 
+// 采集结束汇总弹窗（完成或手动停止都弹，必须手动确认，不自动消失）
+function showCollectDone(s) {
+  const m = $('#collectDoneModal');
+  if (!m || !s) return;
+  const esc = (v) => String(v === undefined || v === null ? '' : v).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const a = s.authors || {};
+  const total = Number(a.total || 0), ok = Number(a.ok || 0), fail = Number(a.fail || 0), stopped = Number(a.stopped || 0);
+  $('#collectDoneTitle').textContent = s.stopped ? '采集已停止' : (s.error ? '采集异常结束' : '采集完成');
+  const parts = [];
+  parts.push(`<div style="font-weight:600;margin-bottom:4px">本次采集${s.stopped ? '（已手动停止）' : ''}</div>`);
+  parts.push(`<div>共采集 <b>${total}</b> 位作者：成功 <b style="color:var(--ok,#3ecf8e)">${ok}</b> 位，异常 <b style="color:var(--bad,#ef5b5b)">${fail}</b> 位${stopped ? `，未完成 <b>${stopped}</b> 位` : ''}</div>`);
+  parts.push(`<div>共采集作品 <b>${Number(s.works || 0)}</b> 条：成功下载 <b style="color:var(--ok,#3ecf8e)">${Number(s.downloaded || 0)}</b> 条，跳过 <b>${Number(s.skipped || 0)}</b> 条，下载失败 <b style="color:var(--bad,#ef5b5b)">${Number(s.downloadFailed || 0)}</b> 条</div>`);
+  if (s.error) parts.push(`<div style="margin-top:8px;color:var(--bad,#ef5b5b)">任务异常：${esc(s.error)}</div>`);
+  if (Array.isArray(s.errors) && s.errors.length) {
+    parts.push(`<div style="margin-top:10px;font-weight:600">异常明细（${s.errors.length}）</div>`);
+    parts.push(`<div style="max-height:180px;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:12px">${s.errors.slice(0, 200).map((e) => `<div style="padding:2px 0">• <b>${esc(e.author || '作者')}</b>：${esc(e.reason || '未知异常')}</div>`).join('')}</div>`);
+  }
+  $('#collectDoneBody').innerHTML = parts.join('');
+  m.classList.remove('hidden');
+  $('#collectDoneOk').onclick = () => m.classList.add('hidden');
+}
+if (window.idy.onCollectDone) window.idy.onCollectDone(showCollectDone);
+
 window.idy.onScan((p) => {
   showScanBar(p);
   if (p.phase === 'scan' || p.phase === 'skip') {

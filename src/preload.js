@@ -226,6 +226,7 @@ contextBridge.exposeInMainWorld('idy', {
   onCollectItem: sub('collect:item'),
   authorIds: (opt) => ipcRenderer.invoke('authors:ids', opt),
   onCollect: sub('collect:progress'),
+  onCollectDone: sub('collect:done'),
   dyCatchUp: () => ipcRenderer.invoke('dy:catchUp'),
   // 归档与导出
   archiveWorks: (ids) => ipcRenderer.invoke('work:archive', ids),

@@ -2147,9 +2147,39 @@ app.whenReady().then(async () => {
     if (dy.setPacing) dy.setPacing(650 * gapK);
     const task = taskStart('collect', `采集 ${targets.length} 个目标`, { total: targets.length, cancelable: true });
     const report = [];
-    let downloaded = 0, skipped = 0, failed = 0;
+    let downloaded = 0, skipped = 0, failed = 0, downloadFailed = 0, worksSeen = 0;
     const stopped = () => collectState.stop;
     const push = (o) => { report.push(o); broadcast('collect:progress', { ...o, downloaded, skipped, failed }); };
+    // 采集结束汇总（渲染层弹窗，不自动关闭）
+    const summary = {
+      stopped: false, error: '', authors: { total: 0, ok: 0, fail: 0, stopped: 0 },
+      works: 0, downloaded: 0, skipped: 0, downloadFailed: 0, errors: [], startedAt: Date.now(), finishedAt: 0,
+    };
+    const recordAuthor = (name, status, reason) => {
+      if (status === 'ok') summary.authors.ok++;
+      else if (status === 'stopped') summary.authors.stopped++;
+      else {
+        summary.authors.fail++;
+        if (summary.errors.length < 200) summary.errors.push({ author: name || '作者', reason: reason || '未知异常' });
+      }
+    };
+    const finalizeSummary = (errMsg) => {
+      summary.stopped = stopped();
+      if (errMsg) {
+        summary.error = String(errMsg);
+        summary.authors.fail++;
+        if (summary.errors.length < 200) summary.errors.push({ author: '采集任务', reason: String(errMsg) });
+      }
+      const accounted = summary.authors.ok + summary.authors.fail + summary.authors.stopped;
+      if (summary.authors.total > accounted) summary.authors.stopped += summary.authors.total - accounted;
+      summary.works = worksSeen;
+      summary.downloaded = downloaded;
+      summary.skipped = skipped;
+      summary.downloadFailed = downloadFailed;
+      summary.finishedAt = Date.now();
+      try { broadcast('collect:done', summary); } catch { }
+      return summary;
+    };
     // 「已下载」必须是索引正常且文件还在，否则（进回收站/文件被删）重新下回来
     const hasLocal = (awemeId) => {
       const row = lib.db.prepare('SELECT abs_path,status FROM work WHERE douyin_id=? LIMIT 1').get(String(awemeId));
@@ -2272,6 +2302,7 @@ app.whenReady().then(async () => {
     };
 
     async function runAuthorPool(authorList) {
+      summary.authors.total = authorList.length;
       let nextIdx = 0, active = 0;
       const acquire = async () => {
         while (!stopped() && active >= desired) await sleep(120);
@@ -2335,7 +2366,7 @@ app.whenReady().then(async () => {
           for (const it of p.items) {
             if (stopped()) break;
             if (limit && fresh >= limit) { stopAuthor = true; break; }
-            seen++;
+            seen++; worksSeen++;
             // 起始日期之前的作品：帖子按发布时间倒序，连续 3 条都早于起始日期就不再往前翻（置顶除外）
             const tms = Number(it.createTime) || 0;
             if (startMs && tms && tms < startMs && !it.isTop) {
@@ -2354,7 +2385,7 @@ app.whenReady().then(async () => {
               recentUpdate(entry, { status: 'done', file: res && res.file });
               push({ target: it.awemeId, ok: true, author: full.authorName, title: it.desc });
             } catch (err) {
-              failed++; fresh++; pageFresh++; authorFailed++; pageFailed++; lastErrMsg = err.message;
+              failed++; downloadFailed++; fresh++; pageFresh++; authorFailed++; pageFailed++; lastErrMsg = err.message;
               recentUpdate(entry, { status: 'fail', reason: err.message });
               push({ target: it.awemeId, ok: false, author: full.authorName, reason: err.message });
             }
@@ -2375,6 +2406,7 @@ app.whenReady().then(async () => {
           const reason = interrupted ? '已停止，下次继续' : (secFixed ? 'SEC_UID 修正后仍拉不到作品：可能需要登录抖音，或该作者作品不可见' : '没拉到作品：可能需要先登录抖音；或 SEC_UID 失效/触发风控（可在作者页用主页链接重绑）');
           if (t.id) authorStateSet(t.id, { status: interrupted ? 'wait' : 'fail', fresh, skipped: 0, failed: authorFailed, reason, dir: authorDirName });
           push({ target: t.raw || authorName, ok: false, author: authorName, reason });
+          recordAuthor(authorName, interrupted ? 'stopped' : 'fail', reason);
         } else {
           const okNew = fresh - authorFailed;
           if (t.id) authorStateSet(t.id, {
@@ -2382,6 +2414,9 @@ app.whenReady().then(async () => {
             fresh: okNew, skipped: seen - fresh, failed: authorFailed, reason: interrupted ? '已停止，下次继续' : lastErrMsg, dir: authorDirName,
           });
           push({ target: t.raw || authorName, ok: true, author: authorName, summary: `本次新采 ${fresh} 条 · 跳过 ${seen - fresh} 条` });
+          if (interrupted) recordAuthor(authorName, 'stopped', '手动停止，采集中断');
+          else if (authorFailed > 0) recordAuthor(authorName, 'fail', `${authorFailed} 条作品下载失败：${lastErrMsg || '未知原因'}`);
+          else recordAuthor(authorName, 'ok', '');
         }
       };
       const worker = async () => {
@@ -2397,6 +2432,7 @@ app.whenReady().then(async () => {
             failed++;
             if (t && t.id) authorStateSet(t.id, { status: 'fail', reason: err.message });
             push({ target: t && (t.raw || t.name) || '作者', ok: false, author: t && t.name || '', reason: err.message });
+            recordAuthor((t && t.name) || '作者', 'fail', err.message);
           } finally {
             release();
             finishTarget();
@@ -2442,6 +2478,7 @@ app.whenReady().then(async () => {
             }
           }
           if (!item) { push({ target: t.raw, ok: false, reason: '拿不到作品详情（可能需要登录或作品已删除）' }); failed++; continue; }
+          worksSeen++;
           if (skipExisting && hasLocal(item.awemeId)) { push({ target: t.raw, ok: true, skipped: true, title: item.desc }); skipped++; continue; }
           const singleDir = dirFor(existingAuthorDir(item.secUid, item.nickname) || Library.safeName(item.nickname || '抖音下载') || '抖音下载', item);
           const sEntry = recentPush({ awemeId: item.awemeId, author: item.nickname || '', desc: item.desc || '', durationMs: item.durationMs || 0, status: 'downloading', reason: '', kind: isAlbumItem(item) ? 'album' : 'video', dir: singleDir.dirRel });
@@ -2452,7 +2489,7 @@ app.whenReady().then(async () => {
             recentSave();
             push({ target: t.raw, ok: true, title: item.desc, author: item.nickname });
           } catch (err) {
-            failed++;
+            failed++; downloadFailed++;
             recentUpdate(sEntry, { status: 'fail', reason: err.message });
             recentSave();
             push({ target: t.raw, ok: false, reason: err.message });
@@ -2464,14 +2501,18 @@ app.whenReady().then(async () => {
 
         // 作者目标由下方并发池统一处理
       }
+      summary.authors.total = authorTargets.length;
       if (authorTargets.length && !stopped()) await runAuthorPool(authorTargets);
-      const note = `下载 ${downloaded} 条 · 跳过 ${skipped} 条 · 失败 ${failed} 条`;
-      taskFinish(task, stopped() ? 'cancelled' : (failed && !downloaded ? 'error' : 'done'), note);
+      const note = `下载 ${downloaded} 条 · 跳过 ${skipped} 条 · 下载失败 ${downloadFailed} 条`;
+      const stoppedNow = stopped();
+      taskFinish(task, stoppedNow ? 'cancelled' : (downloadFailed && !downloaded ? 'error' : 'done'), note);
       if (downloaded) broadcast('library:reloaded', { at: Date.now(), reason: 'collect' });
-      return { ok: true, downloaded, skipped, failed, report };
+      const doneSummary = finalizeSummary('');
+      return { ok: true, downloaded, skipped, failed, downloadFailed, report, summary: doneSummary };
     } catch (err) {
       taskFinish(task, 'error', err.message);
-      return { ok: false, error: err.message, downloaded, skipped, failed, report };
+      const doneSummary = finalizeSummary(err.message);
+      return { ok: false, error: err.message, downloaded, skipped, failed, downloadFailed, report, summary: doneSummary };
     } finally {
       recentSave();
       collectState.running = false;

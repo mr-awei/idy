@@ -25,12 +25,16 @@ async function renderCollect() {
       </div>
       <div class="cl-grid">
         <div class="panel cl-panel">
-          <div class="cl-head"><span class="pi">选</span><span class="nm">作者</span><span class="stt">采集状态</span></div>
-          <div class="cl-body" id="caList"><div class="muted cl-empty">加载中…</div></div>
+          <div class="cl-body" id="caList">
+            <div class="cl-head"><span class="pi">选</span><span class="nm">作者</span><span class="stt">采集状态</span></div>
+            <div id="caRows"><div class="muted cl-empty">加载中…</div></div>
+          </div>
         </div>
         <div class="panel cl-panel">
-          <div class="cl-head"><span class="nm2">作者</span><span class="ds">作品文案</span><span class="du">时长</span><span class="stt2">下载状态</span></div>
-          <div class="cl-body" id="collectList"><div class="muted cl-empty">还没有下载记录</div></div>
+          <div class="cl-body" id="collectList">
+            <div class="cl-head"><span class="nm2">作者</span><span class="ds">作品文案</span><span class="du">时长</span><span class="stt2">下载状态</span></div>
+            <div id="clRows"><div class="muted cl-empty">还没有下载记录</div></div>
+          </div>
         </div>
       </div>
       <details class="panel cl-more">
@@ -69,8 +73,8 @@ async function renderCollect() {
     return ['', '等待采集'];
   };
   const paintAuthors = () => {
-    const box = $('#caList');
-    if (!box) return;
+    const box = $('#caList'), rows = $('#caRows');
+    if (!box || !rows) return;
     const avail = caItems.filter(selectable);
     const live = caItems.filter((a) => !a.hidden);
     const blockedN = live.filter((a) => a.blocked).length;
@@ -84,8 +88,8 @@ async function renderCollect() {
     const kw = '';
     const view = caItems.filter((a) => !a.hidden);
     const top = box.scrollTop;
-    box.innerHTML = '';
-    if (!view.length) { box.innerHTML = `<div class="muted cl-empty">${caItems.length ? '没有匹配的作者' : '没有作者'}</div>`; return; }
+    rows.innerHTML = '';
+    if (!view.length) { rows.innerHTML = `<div class="muted cl-empty">${caItems.length ? '没有匹配的作者' : '没有作者'}</div>`; return; }
     for (const a of view) {
       const [cls, txt] = caDetail(a);
       const usable = selectable(a);
@@ -110,7 +114,7 @@ async function renderCollect() {
       st.className = 'stt ' + (cls === 'ok' ? 'cl-st-ok' : cls === 'run' ? 'cl-st-run' : cls === 'bad' ? 'cl-st-bad' : 'cl-st-wait');
       st.textContent = txt; st.title = txt;
       row.appendChild(cb); row.appendChild(nm); row.appendChild(st);
-      box.appendChild(row);
+      rows.appendChild(row);
     }
     box.scrollTop = top;
   };
@@ -242,11 +246,11 @@ async function renderCollect() {
   // —— 右：下载列表（逐条实时更新）——
   let recentRows = [];
   const paintRecent = () => {
-    const box = $('#collectList');
-    if (!box) return;
-    if (!recentRows.length) { box.innerHTML = '<div class="muted cl-empty">还没有下载记录</div>'; return; }
+    const box = $('#collectList'), rows = $('#clRows');
+    if (!box || !rows) return;
+    if (!recentRows.length) { rows.innerHTML = '<div class="muted cl-empty">还没有下载记录</div>'; return; }
     const top = box.scrollTop;
-    box.innerHTML = '';
+    rows.innerHTML = '';
     for (const r of recentRows.slice(0, 200)) {
       const row = document.createElement('div'); row.className = 'cl-row';
       const nm = document.createElement('div'); nm.className = 'nm2'; nm.textContent = r.author || '';
@@ -260,7 +264,7 @@ async function renderCollect() {
       else if (r.status === 'fail') { txt = r.reason ? `失败：${r.reason}` : '下载失败'; cls = 'cl-st-bad'; }
       st.className = 'stt2 ' + cls; st.textContent = txt; st.title = txt;
       row.appendChild(nm); row.appendChild(ds); row.appendChild(du); row.appendChild(st);
-      box.appendChild(row);
+      rows.appendChild(row);
     }
     box.scrollTop = top;
   };
