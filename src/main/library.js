@@ -728,6 +728,81 @@ class Library {
     return out;
   }
 
+  authorInfoPath(dirRel) {
+    return path.join(this.sourceRoot, String(dirRel || ''), '作者信息.txt');
+  }
+
+  formatAuthorInfo(a) {
+    const oneLine = (v) => String(v == null ? '' : v).replace(/\s*\r?\n+\s*/g, ' ').trim();
+    const num = (...vals) => {
+      for (const v of vals) {
+        const n = Number(v);
+        if (Number.isFinite(n) && n > 0) return Math.round(n);
+      }
+      return 0;
+    };
+    const signature = String(a.dy_signature || a.signature || '').trim();
+    return [
+      `作者昵称：${oneLine(a.dy_nickname || a.name)}`,
+      `作者SEC_UID：${oneLine(a.sec_uid)}`,
+      `作者UID：${oneLine(a.uid)}`,
+      `作者抖音号：${oneLine(a.douyin_id)}`,
+      `作品数：${num(a.dy_work_count, a.local_work_count)}`,
+      `获赞数：${num(a.dy_like_count, a.like_count)}`,
+      `粉丝数：${num(a.dy_follower_count, a.follower_count)}`,
+      `关注数：${num(a.dy_following_count, a.following_count)}`,
+      '喜欢作品数：0',
+      '音乐作品数：0',
+      '音乐作品被使用数：0',
+      `头像地址：${oneLine(a.avatar_url)}`,
+      `最后作品ID：${oneLine(a.last_aweme_id)}`,
+      `签名：${signature}`,
+      '',
+    ].join('\r\n');
+  }
+
+  // 只补不存在或 0 字节的 作者信息.txt，绝不覆盖下载器/用户已有文件。
+  writeMissingAuthorInfoFile(authorId) {
+    const a = this.db.prepare(`SELECT a.*,
+      (SELECT COUNT(*) FROM work w WHERE w.author_id=a.id AND w.status='ok') AS local_work_count
+      FROM author a WHERE a.id=?`).get(authorId);
+    if (!a) return { skipped: 'author-missing' };
+    if (/^(我的点赞|我的收藏)(?:\/|$)/.test(a.dir_rel || '')) return { skipped: 'virtual-group' };
+    const dir = path.join(this.sourceRoot, a.dir_rel || a.name);
+    if (!isInside(this.sourceRoot, dir)) return { skipped: 'bad-dir' };
+    if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return { skipped: 'dir-missing' };
+    const file = path.join(dir, '作者信息.txt');
+    if (fs.existsSync(file) && fs.statSync(file).size > 0) return { skipped: 'exists', file };
+    fs.writeFileSync(file, this.formatAuthorInfo(a), 'utf8');
+    if (fs.statSync(file).size <= 0) throw new Error('作者信息.txt 写入为空');
+    return { written: true, file };
+  }
+
+  backfillAuthorInfoFiles(opt = {}) {
+    const rows = this.db.prepare(`SELECT id,name,dir_rel FROM author
+      WHERE dir_rel NOT LIKE '我的点赞%' AND dir_rel NOT LIKE '我的收藏%'
+      ORDER BY name COLLATE NOCASE`).all();
+    const result = { total: rows.length, written: 0, skipped: 0, errors: [] };
+    for (const a of rows) {
+      try {
+        if (opt.dryRun) {
+          const file = this.authorInfoPath(a.dir_rel);
+          const dir = path.dirname(file);
+          const need = fs.existsSync(dir) && (!fs.existsSync(file) || fs.statSync(file).size === 0);
+          if (need) result.written++;
+          else result.skipped++;
+          continue;
+        }
+        const r = this.writeMissingAuthorInfoFile(a.id);
+        if (r.written) result.written++;
+        else result.skipped++;
+      } catch (e) {
+        result.errors.push({ name: a.name, error: e.message });
+      }
+    }
+    return result;
+  }
+
   // 把「目录指纹没变」的作者整体标记为保留：只记 ID，不读整行，
   // 扫描结束时这些行原样留在库里（原来会把它们再写一遍，增量扫描等于全量）
   carryAuthor(keep, dirRel) {
@@ -2323,6 +2398,7 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
         dy_synced_at=NULL, pin_synced_at=NULL, last_aweme_id='', dy_new_count=0 WHERE id=?`).run(s, a.id);
     }
     this.auditAuthor(a.id, changed ? 'rebind-sec' : 'bind-sec', { field: 'sec_uid', old: a.sec_uid || '', next: s, source: opt.source || 'manual', result: 'ok', detail: opt.detail || '' });
+    try { this.writeMissingAuthorInfoFile(a.id); } catch (e) { logError('writeAuthorInfoFile:sec', e); }
     return { ok: true, secUid: s, changed };
   }
 
@@ -2354,6 +2430,7 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
       .run(nick, prof.signature || '', prof.workCount || 0, prof.likeCount || 0, prof.followerCount || 0, prof.followingCount || 0,
         prof.avatar || '', prof.avatar || '', Date.now(), prof.douyinId || '', prof.douyinId || '', String(prof.uid || ''), String(prof.uid || ''), a.id);
     if (oldId !== newId) this.auditAuthor(a.id, 'profile-change', { field: 'nickname|douyin_id|uid', old: oldId, next: newId, source, result: 'ok' });
+    try { this.writeMissingAuthorInfoFile(a.id); } catch (e) { logError('writeAuthorInfoFile:profile', e); }
     return { ok: true };
   }
 

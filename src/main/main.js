@@ -2933,7 +2933,11 @@ app.whenReady().then(async () => {
   } else if (!st.works || !st.lastScan) {
     setTimeout(() => startScan(win.webContents, 'full'), 300);
   } else {
-    setTimeout(() => lib.backfillAuthors().catch((e) => { logError('backfillAuthors', e); return 0; }), 800);
+    setTimeout(() => {
+      lib.backfillAuthors()
+        .then(() => { try { lib.backfillAuthorInfoFiles(); } catch (e) { logError('backfillAuthorInfoFiles', e); } })
+        .catch((e) => logError('backfillAuthors', e));
+    }, 800);
   }
 
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
