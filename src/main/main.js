@@ -739,7 +739,11 @@ app.whenReady().then(async () => {
   // ---------- 账号修复中心 ----------
   rpc('repair:list', () => lib.repairList());
   rpc('author:candidates', (_e, name) => dy.searchUsers(name).catch((e) => { logError('searchUsers', e); return []; }));
-  rpc('author:setSecOnly', (_e, id, sec) => lib.setAuthorSec(id, sec));
+  rpc('author:setSecOnly', async (_e, id, sec) => {
+    const r = await bindAuthorSec(id, sec, 'repair-center');
+    if (r.ok) broadcast('library:reloaded', { at: Date.now(), reason: 'setSecOnly' });
+    return r;
+  });
   rpc('repair:fillAvatars', async () => {
     try { return await lib.fillAvatars(); } catch (e) { logError('fillAvatars', e); return { total: 0, ok: 0, error: e.message }; }
   });
@@ -1684,7 +1688,7 @@ app.whenReady().then(async () => {
     return { ok: true, added, existing, restored, failed: failed.length, results, errors: failed.map((f) => `${f.input || f.secUid || ''}：${f.error}`) };
   }
   rpc('collect:authorAdd', (_e, opt = {}) => authorAddByText(opt.text));
-  rpc('collect:authorEdit', (_e, id, patch = {}) => {
+  rpc('collect:authorEdit', async (_e, id, patch = {}) => {
     const a = lib.db.prepare('SELECT id,name,alias,sec_uid FROM author WHERE id=?').get(String(id || ''));
     if (!a) return { ok: false, error: '作者不存在' };
     const alias = patch.alias !== undefined ? String(patch.alias || '').trim().slice(0, 40) : (a.alias || '');
@@ -1692,13 +1696,16 @@ app.whenReady().then(async () => {
     if (patch.secUid !== undefined) {
       const input = String(patch.secUid || '').trim();
       if (input) {
-        if (!isSecUid(input)) return { ok: false, error: 'SEC_UID 格式不对（应以 MS4w 开头）' };
-        const dup = lib.db.prepare('SELECT id,name FROM author WHERE sec_uid=? AND id<>? LIMIT 1').get(input, a.id);
-        if (dup) return { ok: false, error: `该 SEC_UID 已被作者「${dup.name}」使用` };
+        // 改绑 SEC_UID 必须通过联网核验 + 本地作品反查，防止把别的作者挂到这个目录
+        const r = await bindAuthorSec(a.id, input, 'author-edit');
+        if (!r.ok) return r;
         sec = input;
-      } else sec = '';
+      } else {
+        lib.clearAuthorSec(a.id, { source: 'author-edit' });
+        sec = '';
+      }
     }
-    lib.db.prepare('UPDATE author SET alias=?, sec_uid=? WHERE id=?').run(alias || null, sec || null, a.id);
+    lib.db.prepare('UPDATE author SET alias=? WHERE id=?').run(alias || null, a.id);
     broadcast('library:reloaded', { at: Date.now(), reason: 'authorEdit' });
     return { ok: true, alias, secUid: sec };
   });
@@ -1888,8 +1895,8 @@ app.whenReady().then(async () => {
       const prof = chk.profile;
       if (!prof || !prof.nickname) { errors.push(`${a.name}：拉取资料失败（可能需登录或触发风控）`); continue; }
       try {
-        lib.db.prepare(`UPDATE author SET dy_nickname=?, dy_signature=?, dy_follower_count=?, dy_following_count=?, dy_work_count=?, dy_like_count=?, avatar_url=?, uid=?, douyin_id=?, dy_synced_at=? WHERE id=?`)
-          .run(prof.nickname, prof.signature || '', prof.followerCount || 0, prof.followingCount || 0, prof.workCount || 0, prof.likeCount || 0, prof.avatar || '', prof.uid || '', prof.douyinId || '', Date.now(), a.id);
+        const wr = lib.applyAuthorProfile(a.id, prof, 'refreshOriginal');
+        if (!wr.ok) { errors.push(`${a.name}：${wr.error}`); continue; }
         lib.ensureAvatar(a.id).catch(() => null);
         updated++;
       } catch (e) { errors.push(`${a.name}：写入失败 ${e.message}`); }
@@ -2133,40 +2140,41 @@ app.whenReady().then(async () => {
   const PACE = { pageMin: 900, pageSpan: 1200, itemMin: 320, itemSpan: 680, authorMin: 2200, authorSpan: 3600 };
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const jitter = (min, span) => min + Math.round(Math.random() * span);
-  // 采集前身份核验：SEC_UID 指向的当前账号必须与本地作者一致；昵称变了（改名）用本地作品详情确认同一作者
-  const normAuthorName = (s) => String(s || '').replace(/[\s_\-·.．（）()\u{1F300}-\u{1FAFF}]/gu, '').toLowerCase();
-  const updateAuthorIdentity = (a, prof) => {
-    try {
-      lib.db.prepare(`UPDATE author SET dy_nickname=?, douyin_id=CASE WHEN length(?)>0 THEN ? ELSE douyin_id END,
-        uid=CASE WHEN length(?)>0 THEN ? ELSE uid END WHERE id=?`)
-        .run(prof.nickname || '', prof.douyinId || '', prof.douyinId || '', String(prof.uid || ''), String(prof.uid || ''), a.id);
-    } catch { }
-  };
+  // 采集/同步前身份核验：实现收在 Library.verifyAuthorIdentity（资料校验 + 改名用本地作品详情确认 + 审计）
   async function verifyAuthorBinding(a) {
-    if (!a || !a.sec_uid) return { ok: true };
-    const prof = await Promise.race([dy.profile(a.sec_uid).catch(() => null), new Promise((r) => setTimeout(() => r(null), 15000))]);
-    if (!prof || !prof.nickname || (prof.secUid && prof.secUid !== a.sec_uid)) return { ok: true, profile: prof };
-    const names = [a.name, a.alias, a.dy_nickname].filter(Boolean).map(normAuthorName);
-    const pn = normAuthorName(prof.nickname);
-    const match = pn && names.some((n) => n && (n === pn || (n.length >= 2 && (pn.includes(n) || n.includes(pn)))));
-    if (match) {
-      if (prof.nickname !== a.dy_nickname || (prof.douyinId || '') !== (a.douyin_id || '') || String(prof.uid || '') !== String(a.uid || '')) updateAuthorIdentity(a, prof);
-      return { ok: true, profile: prof };
-    }
-    // 昵称对不上：取最近的本地作品详情反查真实作者，能确认只是改名才放行
-    let confirmed = false, actualNick = '';
+    return lib.verifyAuthorIdentity(a, dy);
+  }
+  const normKey = (s) => String(s || '').replace(/[\s_\-·.．（）()\u{1F300}-\u{1FAFF}]/gu, '').toLowerCase();
+  // 人工改绑 SEC_UID 的唯一入口：先联网核验主页 + 本地作品反查，确认是同一作者才允许写入
+  async function bindAuthorSec(authorId, sec, source = 'manual') {
+    const a = lib.db.prepare('SELECT id,name,alias,dy_nickname,sec_uid,douyin_id,uid FROM author WHERE id=?').get(String(authorId || ''));
+    if (!a) return { ok: false, error: '作者不存在' };
+    const s = String(sec || '').trim();
+    if (!isSecUid(s)) return { ok: false, error: 'SEC_UID 格式不对（应以 MS4w 开头）' };
+    const dup = lib.db.prepare('SELECT id,name FROM author WHERE sec_uid=? AND id<>? LIMIT 1').get(s, a.id);
+    if (dup) return { ok: false, error: `该 SEC_UID 已绑定给作者「${dup.name}」，拒绝重复绑定` };
+    const prof = await Promise.race([dy.profile(s).catch(() => null), new Promise((r) => setTimeout(() => r(null), 15000))]);
+    if (!prof || !prof.nickname || (prof.secUid && prof.secUid !== s)) return { ok: false, error: '拉取抖音主页失败或返回异常，未保存（检查登录/风控后重试）' };
+    let actualSec = '', actualNick = '';
     const cands = lib.db.prepare("SELECT douyin_id FROM work WHERE author_id=? AND douyin_id<>'' AND kind='video' ORDER BY mtime DESC LIMIT 4").all(a.id);
     for (const c of cands) {
       const d = await Promise.race([dy.detail(c.douyin_id).catch(() => null), new Promise((r) => setTimeout(() => r(null), 15000))]);
-      if (d && d.secUid) { actualNick = d.nickname || ''; confirmed = d.secUid === a.sec_uid; break; }
-      await sleep(500);
+      if (d && d.secUid) { actualSec = d.secUid; actualNick = d.nickname || ''; break; }
+      await sleep(400);
     }
-    if (confirmed) {
-      updateAuthorIdentity(a, prof);
-      return { ok: true, renamed: true, profile: prof };
-    }
-    const reason = `作者身份不一致：SEC_UID 当前指向「${prof.nickname}」，与本地作者「${a.name}」不匹配${actualNick ? `（本地作品实际属于「${actualNick}」）` : ''}，已停止采集该作者；请到作者管理页用正确的主页链接重新绑定`;
-    return { ok: false, reason, profile: prof };
+    const pn = normKey(prof.nickname);
+    const match = pn && [a.name, a.alias, a.dy_nickname].filter(Boolean).map(normKey).some((n) => n && (n === pn || (n.length >= 2 && (pn.includes(n) || n.includes(pn)))));
+    const reject = (msg) => {
+      lib.auditAuthor(a.id, 'bind-sec', { field: 'sec_uid', old: a.sec_uid || '', next: s, source, result: 'rejected', detail: msg });
+      return { ok: false, error: msg };
+    };
+    if (actualSec && actualSec !== s) return reject(`拒绝绑定：该链接指向「${prof.nickname}」，但本地作品实际属于「${actualNick || '其他作者'}」`);
+    if (!actualSec && !match) return reject(`拒绝绑定：该链接指向「${prof.nickname}」，与本地作者「${a.name}」不符，且本地作品无法反查确认`);
+    const r = lib.setAuthorSec(a.id, s, { source, detail: `抖音昵称「${prof.nickname}」` });
+    if (!r.ok) return r;
+    lib.applyAuthorProfile(a.id, prof, source);
+    lib.ensureAvatar(a.id).catch(() => null);
+    return { ok: true, secUid: s, nickname: prof.nickname, changed: r.changed };
   }
 
   async function runCollect(targets, opt = {}) {
@@ -2372,6 +2380,23 @@ app.whenReady().then(async () => {
               return;
             }
           }
+        } else if (dirHint && t.secUid) {
+          // 链接采集落到已有作者目录时，也必须确认链接账号就是这个目录的作者
+          const da = lib.db.prepare('SELECT id,name,alias,dy_nickname,sec_uid,douyin_id,uid FROM author WHERE dir_rel=? OR name=? LIMIT 1').get(dirHint, dirHint);
+          if (da) {
+            const chk = await verifyAuthorBinding(da);
+            const prof = chk.profile || await dy.profile(t.secUid).catch(() => null);
+            const nk = normKey(prof && prof.nickname);
+            const localKeys = [da.name, da.alias].filter(Boolean).map(normKey);
+            const dirMatch = nk && localKeys.some((k) => k && (k === nk || (k.length >= 3 && nk.includes(k))));
+            if (!chk.ok || (da.sec_uid && da.sec_uid !== t.secUid) || (prof && prof.nickname && !dirMatch)) {
+              const reason = !chk.ok ? chk.reason : `主页「${(prof && prof.nickname) || ''}」与目标作者目录「${da.name}」不一致，已停止采集`;
+              lib.auditAuthor(da.id, 'collect-blocked', { field: 'sec_uid', old: da.sec_uid || '', next: t.secUid, source: 'collect:link', result: 'blocked', detail: reason });
+              push({ target: t.raw || authorName, ok: false, author: authorName, reason });
+              recordAuthor(authorName, 'fail', reason);
+              return;
+            }
+          }
         }
         if (t.id) authorStateSet(t.id, { status: 'running', reason: '' });
         // 旧 SEC_UID 可能截断/过期（例：长度 53 的正常应是 55）→ 列表空返回时自动修：
@@ -2382,17 +2407,32 @@ app.whenReady().then(async () => {
             for (const c of cands) {
               const d = await Promise.race([dy.detail(c.douyin_id).catch(() => null), new Promise((r) => setTimeout(() => r(null), 15000))]);
               if (d && d.secUid && d.secUid !== cur && /^MS4w[A-Za-z0-9_-]{30,}$/.test(d.secUid)) {
-                if (t.id) lib.setAuthorSec(t.id, d.secUid);
+                if (t.id) {
+                  const r = lib.setAuthorSec(t.id, d.secUid, { source: 'collect-repair:detail', detail: `本地作品 ${c.douyin_id} 反查` });
+                  if (!r.ok) continue;
+                  const prof = await dy.profile(d.secUid).catch(() => null);
+                  if (prof && prof.nickname) { lib.applyAuthorProfile(t.id, prof, 'collect-repair'); await lib.ensureAvatar(t.id).catch(() => null); }
+                }
                 return d.secUid;
               }
               await sleep(1200);
             }
+            if (!t.id) return '';
+            const arow = lib.db.prepare('SELECT name,alias,dy_nickname FROM author WHERE id=?').get(t.id);
+            const keys = [authorName, arow && arow.name, arow && arow.alias, arow && arow.dy_nickname].filter(Boolean).map(normKey);
             const byName = await Promise.race([dy.secByName(authorName), new Promise((r) => setTimeout(() => r(null), 30000))]);
-            if (byName && byName.sec && byName.sec !== cur && /^MS4w[A-Za-z0-9_-]{30,}$/.test(byName.sec)) {
-              if (t.id) lib.setAuthorSec(t.id, byName.sec);
+            const nk = byName && byName.nickname ? normKey(byName.nickname) : '';
+            // 只有昵称严格对上（或包含本地名）才允许自动绑定，绝不按模糊候选乱绑
+            const nameOk = nk && keys.some((k) => k && (k === nk || (k.length >= 3 && nk.includes(k))));
+            if (byName && byName.sec && byName.sec !== cur && nameOk && /^MS4w[A-Za-z0-9_-]{30,}$/.test(byName.sec)) {
+              const r = lib.setAuthorSec(t.id, byName.sec, { source: 'collect-repair:search', detail: `昵称搜索「${byName.nickname}」严格匹配` });
+              if (!r.ok) return '';
+              const prof = await dy.profile(byName.sec).catch(() => null);
+              if (prof && prof.nickname) { lib.applyAuthorProfile(t.id, prof, 'collect-repair'); await lib.ensureAvatar(t.id).catch(() => null); }
               await dy.home().catch(() => { });
               return byName.sec;
             }
+            await dy.home().catch(() => { });
           } catch { }
           return '';
         };

@@ -42,6 +42,9 @@ function isInside(root, file) {
 function idOf(text) {
   return crypto.createHash('sha1').update(text).digest('hex').slice(0, 16);
 }
+function normAuthorKey(s) {
+  return String(s || '').replace(/[\s_\-·.．（）()\u{1F300}-\u{1FAFF}]/gu, '').toLowerCase();
+}
 
 // 目录指纹：递归收集所有子目录的 mtime（只 readdir + stat 目录，不碰文件内容）。
 // 只比作者根目录 mtime 的话，往「合集 / 年份」子目录里加文件是看不出来的。
@@ -228,6 +231,12 @@ class Library {
         collection_id TEXT NOT NULL, work_id TEXT NOT NULL, added_at INTEGER,
         PRIMARY KEY(collection_id, work_id)
       );
+      -- 作者身份变更审计：SEC_UID / 抖音号 / 昵称的每次写入留痕，出事可回溯
+      CREATE TABLE IF NOT EXISTS author_audit(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, author_id TEXT, author_name TEXT,
+        action TEXT, field TEXT, old_value TEXT, new_value TEXT, source TEXT, result TEXT, detail TEXT
+      );
+      CREATE INDEX IF NOT EXISTS ix_author_audit ON author_audit(author_id, at DESC);
     `);
 
     this.ensureColumns('author', [
@@ -1583,15 +1592,7 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
         dy_likes=?, dy_comments=?, dy_collects=?, dy_shares=?, dy_plays=?, dy_cover_url=?, dy_duration_ms=?, dy_synced_at=?
         WHERE douyin_id=?`)
         .run(d.desc, d.desc, d.likes, d.comments, d.collects, d.shares, d.plays, d.coverUrl || '', d.durationMs || 0, Date.now(), awemeId);
-      // 只给「还没有 SEC_UID」的作者补绑，绝不覆盖已有绑定：详情来自哪条作品无法保证，覆盖会把作者身份改错
-      if (d.secUid) {
-        const w = this.db.prepare('SELECT author_id FROM work WHERE douyin_id=? LIMIT 1').get(awemeId);
-        const a = w && this.db.prepare('SELECT id,sec_uid FROM author WHERE id=?').get(w.author_id);
-        if (a && !a.sec_uid) {
-          this.db.prepare("UPDATE author SET sec_uid=?, dy_nickname=CASE WHEN length(?)>0 THEN ? ELSE dy_nickname END WHERE id=?")
-            .run(d.secUid, d.nickname || '', d.nickname || '', a.id);
-        }
-      }
+      // 详情接口只回写作品字段，不再改作者身份：按作品反查 author 可能因重复作品/错位数据把作者 SEC_UID 改错
       try {
         const { BrowserWindow } = require('electron');
         for (const w of BrowserWindow.getAllWindows()) {
@@ -1811,7 +1812,7 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
 
   // 拉一位作者的抖音资料 + 最近若干页作品，并回填到本地同名作品上
   async syncAuthor(authorId, dy, pages = 2) {
-    const a = this.db.prepare('SELECT id,name,sec_uid,avatar_url FROM author WHERE id=?').get(authorId);
+    const a = this.db.prepare('SELECT id,name,alias,sec_uid,dy_nickname,douyin_id,uid,avatar_url FROM author WHERE id=?').get(authorId);
     if (!a) return { skipped: 'no-author' };
     const out = { author: 0, works: 0 };
     let sec = a.sec_uid;
@@ -1821,28 +1822,23 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
       for (const lw of cands) {
         const d = await dy.detail(lw.douyin_id).catch(() => null);
         if (d && d.secUid) {
+          const r = this.setAuthorSec(a.id, d.secUid, { source: 'syncAuthor:detail', keepProfile: true });
+          if (!r.ok) continue;
           sec = d.secUid;
-          this.db.prepare(`UPDATE author SET sec_uid=?,
-            dy_nickname=CASE WHEN length(?)>0 THEN ? ELSE dy_nickname END,
-            avatar_url=CASE WHEN length(?)>0 THEN ? ELSE avatar_url END WHERE id=?`)
-            .run(d.secUid, d.nickname || '', d.nickname || '', d.avatar || '', d.avatar || '', a.id);
+          this.db.prepare("UPDATE author SET dy_nickname=CASE WHEN length(?)>0 THEN ? ELSE dy_nickname END, avatar_url=CASE WHEN length(?)>0 THEN ? ELSE avatar_url END WHERE id=?")
+            .run(d.nickname || '', d.nickname || '', d.avatar || '', d.avatar || '', a.id);
           out.author++;
           break;
         }
       }
       if (!sec) return { skipped: 'detail-miss' };
     }
-    const p = await dy.profile(sec).catch(() => null);
-    if (p) {
-      this.db.prepare(`UPDATE author SET dy_nickname=?, dy_signature=?, dy_work_count=?, dy_like_count=?,
-        dy_follower_count=?, dy_following_count=?,
-        avatar_url=CASE WHEN length(?)>0 THEN ? ELSE avatar_url END, dy_synced_at=?,
-        douyin_id=CASE WHEN length(douyin_id)>0 THEN douyin_id ELSE ? END,
-        uid=CASE WHEN length(uid)>0 THEN uid ELSE ? END
-        WHERE id=?`)
-        .run(p.nickname || '', p.signature || '', p.workCount || 0, p.likeCount || 0,
-          p.followerCount || 0, p.followingCount || 0, p.avatar || '', p.avatar || '', Date.now(),
-          p.douyinId || '', String(p.uid || ''), a.id);
+    // 同步前先核验绑定，SEC_UID 挂错账号时宁可不改资料
+    const chk = await this.verifyAuthorIdentity({ ...a, sec_uid: sec }, dy);
+    if (!chk.ok) return { skipped: 'identity-mismatch', error: chk.reason };
+    const p = chk.profile || await dy.profile(sec).catch(() => null);
+    if (p && p.nickname && (!p.secUid || p.secUid === sec)) {
+      this.applyAuthorProfile(a.id, p, 'syncAuthor');
       out.author++;
       await this.ensureAvatar(a.id).catch(() => null);
     }
@@ -1854,6 +1850,7 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
         dy_shares=?, dy_plays=?, dy_cover_url=?, dy_duration_ms=?, dy_synced_at=?, dy_top=?, dy_create_time=?
         WHERE author_id=? AND douyin_id=?`);
       for (const w of page.items) {
+        if (w.secUid && sec && String(w.secUid) !== String(sec)) continue;
         const r = upd.run(w.desc, w.likes, w.comments, w.collects, w.shares, w.plays,
           w.coverUrl || '', w.durationMs || 0, Date.now(), w.isTop ? 1 : 0, w.createTime || 0, a.id, w.awemeId);
         if (r.changes) out.works += r.changes;
@@ -1868,28 +1865,56 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
   async setSecBulk(dy, raw) {
     const secs = [...new Set((String(raw || '').match(/MS4w[A-Za-z0-9_-]{20,}/g) || []))];
     if (!secs.length) return { ok: false, error: '没识别到 SEC_UID 链接' };
-    const all = this.db.prepare("SELECT id,name,dy_nickname FROM author").all();
+    const all = this.db.prepare("SELECT id,name,alias,dy_nickname,sec_uid FROM author").all();
     const matched = [], unmatched = [];
     for (const sec of secs) {
       const p = await dy.profile(sec).catch(() => null);
-      if (!p) { unmatched.push({ sec: sec.slice(0, 20) + '…', nick: '资料读取失败' }); continue; }
+      if (!p || !p.nickname || (p.secUid && p.secUid !== sec)) { unmatched.push({ sec: sec.slice(0, 20) + '…', nick: '资料读取失败' }); continue; }
       const n = String(p.nickname || '').trim();
-      const a = all.find((x) => x.name === n) || all.find((x) => (x.dy_nickname || '') === n)
-        || all.find((x) => x.dy_nickname && n && (x.dy_nickname.includes(n) || n.includes(x.dy_nickname)));
-      if (!a) { unmatched.push({ sec: sec.slice(0, 20) + '…', nick: n }); continue; }
-      this.db.prepare('UPDATE author SET sec_uid=?, pin_synced_at=NULL WHERE id=?').run(sec, a.id);
+      const k = normAuthorKey(n);
+      const exact = all.filter((x) => normAuthorKey(x.name) === k || normAuthorKey(x.dy_nickname) === k);
+      let a = exact.length === 1 ? exact[0] : null;
+      if (!a && !exact.length) {
+        // 昵称模糊包含只在唯一命中时采用，避免把相似昵称绑到错误作者
+        const near = all.filter((x) => { const dk = normAuthorKey(x.dy_nickname); return dk && k && (dk.includes(k) || k.includes(dk)); });
+        if (near.length === 1) a = near[0];
+      }
+      if (!a) { unmatched.push({ sec: sec.slice(0, 20) + '…', nick: n || '未唯一匹配' }); continue; }
+      const r = this.setAuthorSec(a.id, sec, { source: 'bulk-sec', detail: `抖音昵称「${n}」` });
+      if (!r.ok) { unmatched.push({ sec: sec.slice(0, 20) + '…', nick: r.error }); continue; }
+      this.applyAuthorProfile(a.id, p, 'bulk-sec');
       matched.push(a.name);
       await new Promise((r) => setTimeout(r, 1500));
     }
     return { ok: true, matched, unmatched };
   }
 
-  // 手动补 SEC_UID：接受主页链接或纯 SEC_UID，写入后立即只补这一位的置顶
+  // 手动补 SEC_UID：接受主页链接或纯 SEC_UID，先核验身份，写入后立即只补这一位的置顶
   async setSecAndSync(dy, authorId, raw) {
     const text = String(raw || '').trim();
     const sec = (text.match(/MS4w[A-Za-z0-9_-]{20,}/) || [])[0] || '';
     if (!sec) return { ok: false, error: '没识别到 SEC_UID（主页链接里应有 /user/MS4w... 这段）' };
-    this.db.prepare('UPDATE author SET sec_uid=?, pin_synced_at=NULL WHERE id=?').run(sec, authorId);
+    const a = this.db.prepare('SELECT id,name,alias,dy_nickname,sec_uid FROM author WHERE id=?').get(authorId);
+    if (!a) return { ok: false, error: '作者不存在' };
+    const p = await dy.profile(sec).catch(() => null);
+    if (!p || !p.nickname || (p.secUid && p.secUid !== sec)) return { ok: false, error: '拉取主页资料失败或返回异常，未保存绑定（检查登录/风控后重试）' };
+    const names = [a.name, a.alias, a.dy_nickname].filter(Boolean).map(normAuthorKey);
+    const pk = normAuthorKey(p.nickname);
+    let confirmed = pk && names.some((n) => n && (n === pk || (n.length >= 2 && (pk.includes(n) || n.includes(pk)))));
+    if (!confirmed) {
+      const c = this.db.prepare("SELECT douyin_id FROM work WHERE author_id=? AND douyin_id<>'' AND kind='video' ORDER BY mtime DESC LIMIT 1").get(a.id);
+      const d = c ? await dy.detail(c.douyin_id).catch(() => null) : null;
+      confirmed = !!(d && d.secUid === sec);
+    }
+    if (!confirmed) {
+      const msg = `拒绝绑定：该链接指向「${p.nickname}」，与本地作者「${a.name}」不符`;
+      this.auditAuthor(a.id, 'bind-sec', { field: 'sec_uid', old: a.sec_uid || '', next: sec, source: 'manual-sync', result: 'rejected', detail: msg });
+      return { ok: false, error: msg };
+    }
+    const r = this.setAuthorSec(a.id, sec, { source: 'manual-sync', detail: `抖音昵称「${p.nickname}」` });
+    if (!r.ok) return r;
+    this.applyAuthorProfile(a.id, p, 'manual-sync');
+    await this.ensureAvatar(a.id).catch(() => null);
     return this.syncPins(dy, { delay: 1200, force: true, onlyId: authorId });
   }
 
@@ -1897,8 +1922,8 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
   // 慢速补齐所有作者置顶：每位作者单独记录失败原因，支持中断续跑
   async syncPins(dy, { delay = 4000, onProgress = () => { }, shouldStop = () => false, force = false, onlyId = null } = {}) {
     const authors = onlyId
-      ? this.db.prepare("SELECT id,name,sec_uid,pin_synced_at FROM author WHERE id=?").all(onlyId)
-      : this.db.prepare("SELECT id,name,sec_uid,pin_synced_at FROM author ORDER BY (length(coalesce(sec_uid,''))>0) DESC, pin_synced_at IS NOT NULL, name").all();
+      ? this.db.prepare("SELECT id,name,alias,dy_nickname,sec_uid,pin_synced_at FROM author WHERE id=?").all(onlyId)
+      : this.db.prepare("SELECT id,name,alias,dy_nickname,sec_uid,pin_synced_at FROM author ORDER BY (length(coalesce(sec_uid,''))>0) DESC, pin_synced_at IS NOT NULL, name").all();
     const failures = [];
     let done = 0, ok = 0, tops = 0, failed = 0, skipped = 0, blockedStreak = 0, detailBlocked = false, avatars = 0, unmatched = 0, riskPaused = 0;
     const missedAll = [];
@@ -1925,18 +1950,25 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
             if (!d) { blank++; if (blank >= 2) { detailBlocked = true; break; } }
             await sleep(2000);
           }
-          if (sec) this.db.prepare('UPDATE author SET sec_uid=? WHERE id=?').run(sec, a.id);
+          if (sec) {
+            const bound = this.setAuthorSec(a.id, sec, { source: 'syncPins:detail', keepProfile: true });
+            if (!bound.ok) { sec = ''; reason = bound.error || 'SEC_UID 绑定被拒绝'; }
+          }
         }
         if (!sec) {
-          // 详情拿不到就走系统浏览器（抖音窗口）按昵称搜作者主页，昵称对不上的一律不采用
+          // 详情拿不到就走系统浏览器（抖音窗口）按昵称搜作者主页，昵称对不上一律不采用
           const byName = await withT(dy.secByName(a.name), 30000);
-          if (byName && byName.sec) {
-            sec = byName.sec;
-            this.db.prepare('UPDATE author SET sec_uid=? WHERE id=?').run(sec, a.id);
-            onProgress({ done, total: authors.length, ok, failed, tops, name: a.name, reason: '按昵称定位到账号 ' + (byName.nickname || '') });
-            await dy.home();   // 搜索页里接口会返回 HTML，先回普通页
-          } else if (byName && byName.candidate) {
-            reason = '搜到的是「' + byName.candidate + '」，昵称对不上，未采用';
+          const nameOk = byName && byName.sec && (!byName.nickname || normAuthorKey(byName.nickname) === normAuthorKey(a.name) || (a.dy_nickname && normAuthorKey(byName.nickname) === normAuthorKey(a.dy_nickname)));
+          if (nameOk) {
+            const bound = this.setAuthorSec(a.id, byName.sec, { source: 'syncPins:search', keepProfile: true, detail: `抖音昵称「${byName.nickname || ''}」` });
+            if (!bound.ok) { reason = bound.error || 'SEC_UID 绑定被拒绝'; }
+            else {
+              sec = byName.sec;
+              onProgress({ done, total: authors.length, ok, failed, tops, name: a.name, reason: '按昵称定位到账号 ' + (byName.nickname || '') });
+              await dy.home();   // 搜索页里接口会返回 HTML，先回普通页
+            }
+          } else if (byName && (byName.candidate || byName.nickname)) {
+            reason = '搜到的是「' + (byName.candidate || byName.nickname) + '」，昵称对不上，未采用';
           } else reason = reason || '作品详情和昵称搜索都没定位到账号';
         }
         await sleep(delay);
@@ -1986,8 +2018,10 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
           }
         }
         if (pages.length) {
-          items = pages.flatMap((p) => p.items);
-          reason = '';
+          const allItems = pages.flatMap((p) => p.items);
+          const mine = allItems.filter((w) => !w.secUid || !sec || w.secUid === sec);
+          if (mine.length) { items = mine; reason = ''; }
+          else { items = null; reason = '接口返回了其他作者的作品，已全部丢弃'; }
         }
       }
       if (items) {
@@ -2247,12 +2281,22 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
   }
 
   repairList() {
-    const authors = this.db.prepare(`SELECT id,name,sec_uid,avatar_path,avatar_url,pin_synced_at,dy_nickname
+    const authors = this.db.prepare(`SELECT id,name,sec_uid,avatar_path,avatar_url,pin_synced_at,dy_nickname,douyin_id,uid
       FROM author ORDER BY name`).all();
+    const secCnt = new Map(), douCnt = new Map();
+    for (const a of authors) {
+      if (a.sec_uid) secCnt.set(a.sec_uid, (secCnt.get(a.sec_uid) || 0) + 1);
+      const d = String(a.douyin_id || '').trim();
+      if (d && d !== '0') douCnt.set(d, (douCnt.get(d) || 0) + 1);
+    }
     const out = [];
     for (const a of authors) {
       const issues = [];
       if (!a.sec_uid) issues.push('缺 SEC_UID');
+      else if (!/^MS4w[A-Za-z0-9_-]{30,}$/.test(a.sec_uid)) issues.push('SEC_UID 异常');
+      if (a.sec_uid && (secCnt.get(a.sec_uid) || 0) > 1) issues.push('SEC_UID 与其他作者重复');
+      const d = String(a.douyin_id || '').trim();
+      if (d && d !== '0' && (douCnt.get(d) || 0) > 1) issues.push('抖音号与其他作者重复');
       if (!a.avatar_path || !fs.existsSync(a.avatar_path)) issues.push('缺头像');
       if (!a.pin_synced_at) issues.push('置顶未同步');
       if (issues.length) out.push({ id: a.id, name: a.name, dyName: a.dy_nickname || '', secUid: a.sec_uid || '', issues });
@@ -2260,11 +2304,89 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
     return { authors: out, missingPinned: this.missingPinned() };
   }
 
-  setAuthorSec(authorId, sec) {
+  auditAuthor(authorId, action, o = {}) {
+    try {
+      const a = this.db.prepare('SELECT name FROM author WHERE id=?').get(authorId);
+      this.db.prepare(`INSERT INTO author_audit(at,author_id,author_name,action,field,old_value,new_value,source,result,detail)
+        VALUES(?,?,?,?,?,?,?,?,?,?)`).run(Date.now(), authorId || '', (a && a.name) || o.name || '', action || '',
+        o.field || '', String(o.old === undefined ? '' : o.old).slice(0, 300), String(o.next === undefined ? '' : o.next).slice(0, 300),
+        o.source || '', o.result || 'ok', String(o.detail || '').slice(0, 600));
+    } catch { }
+  }
+
+  // 唯一写 SEC_UID 的入口：格式校验 + 禁止重复绑定 + 身份资料先清空（等核验后回填）+ 审计留痕
+  setAuthorSec(authorId, sec, opt = {}) {
     const s = String(sec || '').trim();
     if (!/^MS4w[A-Za-z0-9_-]{10,}$/.test(s)) return { ok: false, error: 'SEC_UID 格式不正确（应以 MS4w 开头）' };
-    this.db.prepare('UPDATE author SET sec_uid=?, pin_synced_at=NULL WHERE id=?').run(s, authorId);
-    return { ok: true, secUid: s };
+    const a = this.db.prepare('SELECT id,name,sec_uid FROM author WHERE id=?').get(authorId);
+    if (!a) return { ok: false, error: '作者不存在' };
+    const dup = this.db.prepare('SELECT id,name FROM author WHERE sec_uid=? AND id<>? LIMIT 1').get(s, a.id);
+    if (dup) {
+      this.auditAuthor(a.id, 'bind-sec', { field: 'sec_uid', old: a.sec_uid || '', next: s, source: opt.source || 'manual', result: 'rejected', detail: `该 SEC_UID 已被「${dup.name}」占用` });
+      return { ok: false, error: `该 SEC_UID 已绑定给作者「${dup.name}」，拒绝重复绑定` };
+    }
+    const changed = (a.sec_uid || '') !== s;
+    if (changed) {
+      if (opt.keepProfile) this.db.prepare("UPDATE author SET sec_uid=?, pin_synced_at=NULL, last_aweme_id='', dy_new_count=0 WHERE id=?").run(s, a.id);
+      else this.db.prepare(`UPDATE author SET sec_uid=?, dy_nickname=NULL, dy_signature='', douyin_id='', uid='',
+        dy_work_count=0, dy_like_count=0, dy_follower_count=0, dy_following_count=0, avatar_url='', avatar_path=NULL,
+        dy_synced_at=NULL, pin_synced_at=NULL, last_aweme_id='', dy_new_count=0 WHERE id=?`).run(s, a.id);
+    }
+    this.auditAuthor(a.id, changed ? 'rebind-sec' : 'bind-sec', { field: 'sec_uid', old: a.sec_uid || '', next: s, source: opt.source || 'manual', result: 'ok', detail: opt.detail || '' });
+    return { ok: true, secUid: s, changed };
+  }
+
+  clearAuthorSec(authorId, opt = {}) {
+    const a = this.db.prepare('SELECT id,name,sec_uid FROM author WHERE id=?').get(authorId);
+    if (!a) return { ok: false, error: '作者不存在' };
+    this.db.prepare("UPDATE author SET sec_uid=NULL, pin_synced_at=NULL, dy_synced_at=NULL, last_aweme_id='', dy_new_count=0 WHERE id=?").run(a.id);
+    this.auditAuthor(a.id, 'clear-sec', { field: 'sec_uid', old: a.sec_uid || '', next: '', source: opt.source || 'manual', result: 'ok' });
+    return { ok: true };
+  }
+
+  // 写抖音资料前强制校验：资料必须完整且 secUid 属于当前作者绑定；身份字段变化写审计
+  applyAuthorProfile(authorId, prof, source = 'profile') {
+    const nick = String((prof && prof.nickname) || '').trim();
+    if (!nick) return { ok: false, error: '资料为空（昵称为空），拒绝写入' };
+    const a = this.db.prepare('SELECT id,name,sec_uid,dy_nickname,douyin_id,uid FROM author WHERE id=?').get(authorId);
+    if (!a) return { ok: false, error: '作者不存在' };
+    if (prof.secUid && a.sec_uid && String(prof.secUid) !== String(a.sec_uid)) {
+      this.auditAuthor(a.id, 'reject-profile', { field: 'sec_uid', old: a.sec_uid, next: prof.secUid, source, result: 'rejected', detail: `资料指向「${nick}」，与当前绑定不一致` });
+      return { ok: false, error: `资料指向「${nick}」与当前绑定不一致，拒绝写入` };
+    }
+    const oldId = `${a.dy_nickname || ''}|${a.douyin_id || ''}|${a.uid || ''}`;
+    const newId = `${nick}|${prof.douyinId || ''}|${String(prof.uid || '')}`;
+    this.db.prepare(`UPDATE author SET dy_nickname=?, dy_signature=?, dy_work_count=?, dy_like_count=?,
+      dy_follower_count=?, dy_following_count=?,
+      avatar_url=CASE WHEN length(?)>0 THEN ? ELSE avatar_url END, dy_synced_at=?,
+      douyin_id=CASE WHEN length(?)>0 THEN ? ELSE douyin_id END,
+      uid=CASE WHEN length(?)>0 THEN ? ELSE uid END WHERE id=?`)
+      .run(nick, prof.signature || '', prof.workCount || 0, prof.likeCount || 0, prof.followerCount || 0, prof.followingCount || 0,
+        prof.avatar || '', prof.avatar || '', Date.now(), prof.douyinId || '', prof.douyinId || '', String(prof.uid || ''), String(prof.uid || ''), a.id);
+    if (oldId !== newId) this.auditAuthor(a.id, 'profile-change', { field: 'nickname|douyin_id|uid', old: oldId, next: newId, source, result: 'ok' });
+    return { ok: true };
+  }
+
+  // 采集/同步前的身份核验：当前 SEC_UID 指向的账号必须与本地作者一致；改名则用本地作品详情确认同一人
+  async verifyAuthorIdentity(a, dy) {
+    if (!a || !a.sec_uid) return { ok: true };
+    const prof = await Promise.race([dy.profile(a.sec_uid).catch(() => null), new Promise((r) => setTimeout(() => r(null), 15000))]);
+    if (!prof || !prof.nickname || (prof.secUid && prof.secUid !== a.sec_uid)) return { ok: true, profile: prof };
+    const names = [a.name, a.alias, a.dy_nickname].filter(Boolean).map(normAuthorKey);
+    const pn = normAuthorKey(prof.nickname);
+    const match = pn && names.some((n) => n && (n === pn || (n.length >= 2 && (pn.includes(n) || n.includes(pn)))));
+    if (match) { this.applyAuthorProfile(a.id, prof, 'verify'); return { ok: true, profile: prof }; }
+    let confirmed = false, actualNick = '';
+    const cands = this.db.prepare("SELECT douyin_id FROM work WHERE author_id=? AND douyin_id<>'' AND kind='video' ORDER BY mtime DESC LIMIT 4").all(a.id);
+    for (const c of cands) {
+      const d = await Promise.race([dy.detail(c.douyin_id).catch(() => null), new Promise((r) => setTimeout(() => r(null), 15000))]);
+      if (d && d.secUid) { actualNick = d.nickname || ''; confirmed = d.secUid === a.sec_uid; break; }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    if (confirmed) { this.applyAuthorProfile(a.id, prof, 'verify-rename'); return { ok: true, renamed: true, profile: prof }; }
+    const reason = `作者身份不一致：SEC_UID 当前指向「${prof.nickname}」，与本地作者「${a.name}」不匹配${actualNick ? `（本地作品实际属于「${actualNick}」）` : ''}，已停止操作；请到作者管理页用正确的主页链接重新绑定`;
+    this.auditAuthor(a.id, 'identity-mismatch', { field: 'sec_uid', old: a.sec_uid, next: prof.secUid || a.sec_uid, source: 'verify', result: 'blocked', detail: reason });
+    return { ok: false, reason, profile: prof };
   }
 
   // ---------- 存储分析 ----------
