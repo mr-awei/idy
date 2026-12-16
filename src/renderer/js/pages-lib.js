@@ -166,10 +166,10 @@ async function renderSettings() {
         <div class="set-group-t">节奏与去重</div>
         <div class="panel">
           <div class="panel-row"><span class="k">请求间隔<small>越大越慢越稳，建议 ≥1200 毫秒</small></span><span class="v"><input id="csGap" type="number" min="300" max="8000" step="100" value="${Number(cs.gap) || 1200}" style="width:90px"><span class="muted">毫秒</span></span></div>
-          <div class="panel-row"><span class="k">每位作者最多翻页<small>0 = 翻到底；限制后更省请求也不易风控</small></span><span class="v"><input id="csMaxPages" type="number" min="0" max="300" step="1" value="${Number(cs.maxPages) || 0}" style="width:90px"><span class="muted">页（约 18 条/页）</span></span></div>
+          <div class="panel-row"><span class="k">每位作者最多翻页<small>0 = 不限制；日常增量通常追到已下载页即停</small></span><span class="v"><input id="csMaxPages" type="number" min="0" max="100000" step="1" value="${Number(cs.maxPages) || 0}" style="width:90px"><span class="muted">页（约 18 条/页）</span></span></div>
           <div class="panel-row"><span class="k">下载失败重试<small>网络抖动时单条重试次数</small></span><span class="v"><input id="csRetries" type="number" min="1" max="8" step="1" value="${Number(cs.retries) || 3}" style="width:70px"><span class="muted">次</span></span></div>
             <div class="panel-row"><span class="k">同时采集作者数<small>默认 3 个作者并行采集；遇到风控/连续失败自动降并发，稳定后自动回升</small></span><span class="v"><input id="csConcurrency" type="number" min="1" max="8" step="1" value="${Number(cs.concurrency) || 3}" style="width:70px"><span class="muted">个（动态调整范围 1～max(设定,5)）</span></span></div>
-          <div class="panel-row"><span class="k">去重与翻页</span><span class="v"><label><input id="csSkip" type="checkbox" ${ck('skipExisting')}> 已下载跳过</label><label><input id="csForce" type="checkbox" ${ck('forceAll')}> 强制翻完所有作品</label></span></div>
+          <div class="panel-row"><span class="k">去重与翻页</span><span class="v"><label><input id="csSkip" type="checkbox" ${ck('skipExisting')}> 已下载跳过</label><label><input id="csForce" type="checkbox" ${ck('forceAll')}> 日常也全量翻页（慢、风控风险高）</label></span></div>
           <div class="set-foot">模板标签：%ID %Desc %Author %Date %Year %Month %Day %Time %Ratio %Digg %Comment %Collect %Share · 分年/季目录与旧工具一致：作者/2026年/第4季度/ID_文案.mp4；图集为 ID_文案/0001.jpg + 原声.mp3 · 改动即保存，采集页生效</div>
         </div>`)}
       ${sec('dy', '抖音与作者', '账号登录、作者资料、置顶补齐与接口自检', `

@@ -45,9 +45,14 @@ function showCollectDone(s) {
   const esc = (v) => String(v === undefined || v === null ? '' : v).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const a = s.authors || {};
   const total = Number(a.total || 0), ok = Number(a.ok || 0), fail = Number(a.fail || 0), stopped = Number(a.stopped || 0);
-  $('#collectDoneTitle').textContent = s.stopped ? '采集已停止' : (s.error ? '采集异常结束' : '采集完成');
+  $('#collectDoneTitle').textContent = s.riskAbort ? '已触发风控保护并停止' : (s.stopped ? '采集已停止' : (s.error ? '采集异常结束' : '采集完成'));
   const parts = [];
-  parts.push(`<div style="font-weight:600;margin-bottom:4px">本次采集${s.stopped ? '（已手动停止）' : ''}</div>`);
+  if (s.riskAbort) {
+    parts.push(`<div style="margin-bottom:8px;color:var(--bad,#ef5b5b);font-weight:600">连续多位作者被抖音限流或要求验证，已自动熔断，避免继续消耗当前登录态。</div>`);
+    if (s.riskReason) parts.push(`<div style="margin-bottom:8px;color:var(--bad,#ef5b5b)">${esc(s.riskReason)}</div>`);
+    parts.push(`<div class="muted" style="margin-bottom:8px">建议等待 10～30 分钟、降低并发/增大请求间隔，或重新登录后再用「续采未完成」；不要立刻反复全量重试。</div>`);
+  }
+  parts.push(`<div style="font-weight:600;margin-bottom:4px">本次采集${s.riskAbort ? '因风控保护中止' : (s.stopped ? '（已手动停止）' : '')}${s.mode === 'full' ? ' · 全量补漏' : ' · 增量采集'}</div>`);
   parts.push(`<div>共采集 <b>${total}</b> 位作者：成功 <b style="color:var(--ok,#3ecf8e)">${ok}</b> 位，异常 <b style="color:var(--bad,#ef5b5b)">${fail}</b> 位${stopped ? `，未完成 <b>${stopped}</b> 位` : ''}</div>`);
   parts.push(`<div>共采集作品 <b>${Number(s.works || 0)}</b> 条：成功下载 <b style="color:var(--ok,#3ecf8e)">${Number(s.downloaded || 0)}</b> 条，跳过 <b>${Number(s.skipped || 0)}</b> 条，下载失败 <b style="color:var(--bad,#ef5b5b)">${Number(s.downloadFailed || 0)}</b> 条</div>`);
   if (s.error) parts.push(`<div style="margin-top:8px;color:var(--bad,#ef5b5b)">任务异常：${esc(s.error)}</div>`);

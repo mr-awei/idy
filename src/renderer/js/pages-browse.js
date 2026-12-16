@@ -5,7 +5,7 @@
 /* ---------- 批量采集：作者主页 / 单个作品 ---------- */
 async function renderCollect() {
   const page = $('#page');
-  page.innerHTML = pageShell('采集列表', '全量采集作者作品 · 本地已有自动跳过 · 新作品按年/季存入各自现有目录', `<span class="muted" id="colState">空闲</span>
+  page.innerHTML = pageShell('采集列表', '日常增量追新 · 手动全量补漏 · 本地已有自动跳过', `<span class="muted" id="colState">空闲</span>
     <button class="btn sm" id="colProjectsBtn">作者管理</button>
     <button class="btn sm ghost" id="colExtraBtn">附加功能</button>
     <button class="btn sm ghost" id="colSettingsBtn">采集设置</button>`) +
@@ -14,7 +14,8 @@ async function renderCollect() {
         <label><input id="clAllChk" type="checkbox" checked> 全选</label>
         <span class="muted" id="clPickSum">选中 0 / 0</span>
         <button class="btn sm" id="caPick">采集选中</button>
-        <button class="btn sm ghost" id="caAll">全部采集</button>
+        <button class="btn sm ghost" id="caAll">增量采集全部</button>
+        <button class="btn sm ghost" id="caFull">全量补漏</button>
         <button class="btn sm ghost" id="caPending">续采未完成</button>
         <button class="btn sm ghost" id="caStop" disabled>停止</button>
         <button class="btn sm ghost" id="caReset">重置状态</button>
@@ -143,6 +144,7 @@ async function renderCollect() {
     const ids = new Set(caItems.filter(selectable).map((a) => a.id));
     for (const id of [...picked]) if (!ids.has(id)) picked.delete(id);
     $('#caAll').disabled = caRunning;
+    $('#caFull').disabled = caRunning;
     $('#caPending').disabled = caRunning;
     $('#caPick').disabled = caRunning;
     $('#caStop').disabled = !caRunning;
@@ -445,16 +447,25 @@ async function renderCollect() {
   $('#caAll').onclick = async () => {
     const total = caItems.filter(selectable).length;
     if (!total) return toast('采集列表里没有可采集的作者（需有 SEC_UID 且未被屏蔽）');
-    if (!confirm(`采集列表里全部 ${total} 位作者的所有作品？\n\n· 已下载的自动跳过（按作品 ID / 现有文件去重）\n· 新作品按「采集设置」分年/季存入各自现有目录\n· 按设置的请求间隔慢速翻页，可随时停止；下次点「续采未完成」接着采`)) return;
-    startCollect({ onlyPending: false }, (r) => `已开始采集 ${r.started} 位作者`);
+    if (!confirm(`增量扫描全部 ${total} 位作者？\n\n· 从最新作品开始，连续 2 页都已下载就停止翻页\n· 已下载作品按作品 ID / 数据库 / 磁盘文件去重，不会重复下载\n· 更早历史或怀疑漏采时，可手动点「全量补漏」\n· 触发风控会自动熔断，避免继续消耗登录态`)) return;
+    startCollect({ onlyPending: false }, (r) => `已开始增量采集 ${r.started} 位作者`);
+  };
+  $('#caFull').onclick = async () => {
+    const allIds = caItems.filter(selectable).map((a) => a.id);
+    const selectedIds = allIds.filter((id) => picked.has(id));
+    const ids = selectedIds.length ? selectedIds : allIds;
+    if (!ids.length) return toast('采集列表里没有可采集的作者（需有 SEC_UID 且未被屏蔽）');
+    const scope = selectedIds.length ? `选中的 ${ids.length} 位` : `全部 ${ids.length} 位`;
+    if (!confirm(`对${scope}执行全量补漏？\n\n· 会从头翻到末页，请求量和耗时明显高于日常增量\n· 已存在作品仍会跳过，不会重复下载\n· 建议只在怀疑漏作品、失败修复后或网络稳定时使用\n· 连续触发风控会自动停止，请冷却后再试`)) return;
+    startCollect({ onlyPending: false, authorIds: selectedIds.length ? ids : undefined, fullScan: true }, (r) => `已开始全量补漏 ${r.started} 位作者`);
   };
   $('#caPick').onclick = async () => {
     const ids = caItems.filter((a) => selectable(a) && picked.has(a.id)).map((a) => a.id);
     if (!ids.length) return toast('先勾选作者');
-    if (!confirm(`采集选中的 ${ids.length} 位作者的所有作品？\n\n· 已下载的自动跳过 · 新作品分年/季存入各自现有目录 · 可随时停止`)) return;
-    startCollect({ onlyPending: false, authorIds: ids }, (r) => `已开始采集 ${r.started} 位作者`);
+    if (!confirm(`增量采集选中的 ${ids.length} 位作者？\n\n· 追到连续已下载页即停 · 不会重复下载 · 更早历史可用「全量补漏」`)) return;
+    startCollect({ onlyPending: false, authorIds: ids }, (r) => `已开始增量采集 ${r.started} 位作者`);
   };
-  $('#caPending').onclick = () => startCollect({ onlyPending: true }, (r) => `继续采集 ${r.started} 位未完成作者`);
+  $('#caPending').onclick = () => startCollect({ onlyPending: true, fullScan: true }, (r) => `继续全量校验 ${r.started} 位未完成作者`);
   $('#caStop').onclick = async () => { await window.idy.dyCollectStop(); toast('已请求停止，当前这条下完就收手'); };
   $('#caReset').onclick = async () => {
     if (!confirm('重置所有作者的采集状态？（不会删除已下载作品）')) return;
@@ -640,7 +651,7 @@ async function renderAuthors() {
     authorPickOn = on;
     paintPick();
     mountList();
-    if (on) toast('勾选作者后点「开始采集」，会采集这些作者的全部作品');
+    if (on) toast('勾选作者后点「开始采集」，会增量扫描这些作者的最新作品，需要补历史可在采集页全量补漏');
   };
   const pickLog = (txt, cls) => {
     const box = $('#pickLog');
@@ -667,7 +678,7 @@ async function renderAuthors() {
     if (authorCollecting || !authorPick.size) return;
     const ids = [...authorPick];
     const limit = Math.max(0, Number($('#pickLimit').value) || 0);
-    if (!confirm(`采集选中的 ${ids.length} 位作者的全部作品？\n\n· 已下载过的作品会自动跳过\n· 采集会放慢请求节奏，避免触发抖音风控\n· 可随时点「停止」`)) return;
+    if (!confirm(`增量采集选中的 ${ids.length} 位作者？\n\n· 追到连续已下载页即停，已下载作品自动跳过\n· 采集会放慢请求节奏，连续风控会自动熔断\n· 可随时点「停止」；历史漏采请用采集页「全量补漏」`)) return;
     authorCollecting = true;
     collectStopped = false;
     paintPick();
@@ -694,6 +705,10 @@ async function renderAuthors() {
         err = (r && r.error) || '未知原因';
         if (/风控|已有采集任务/.test(err)) break;      // 风控/重入就别继续下一批了
         continue;
+      }
+      if (r.summary && r.summary.riskAbort) {
+        err = r.summary.riskReason || '连续触发风控，已停止后续批次';
+        break;
       }
       sum.downloaded += r.downloaded || 0;
       sum.skipped += r.skipped || 0;

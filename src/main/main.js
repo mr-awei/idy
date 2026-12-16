@@ -1520,14 +1520,15 @@ app.whenReady().then(async () => {
 
   // ---------- 批量采集：作者主页链接 / 单作品链接 ----------
   // 一行一个链接，支持分享文案里夹带的 URL、v.douyin.com 短链、纯 SEC_UID / 纯作品 ID
-  const collectState = { running: false, stop: false };
+  const collectState = { running: false, stop: false, riskAbort: false, riskReason: '' };
   // 采集设置（对标旧采集工具的 [采集] 设置页）：落 data/config.json，采集/下载共用
   const COLLECT_DEF = {
     maxNew: 0,          // 每位作者最多采集的新作品数（0 不限）
     startDate: '',      // 起始日期 YYYY-MM-DD
     endDate: '',        // 结束日期 YYYY-MM-DD
     skipExisting: true, // 已下载的跳过
-    forceAll: false,    // 强制翻完作者全部作品（不因整页都是已存在而提前停）
+    forceAll: false,    // 日常也强制翻完作者全部作品（慢，风控风险更高）
+    incrementalPages: 2, // 增量模式连续多少页全部已存在后追到历史位置
     albums: true,       // 下载图集作品
     maxDur: 0,          // 视频最大时长（秒，0 不限）
     videoKind: 0,       // 0 横竖均采 / 1 仅横屏 / 2 仅竖屏 / 3 只采图集
@@ -1553,6 +1554,7 @@ app.whenReady().then(async () => {
     for (const k of Object.keys(COLLECT_DEF)) if (saved[k] !== undefined && saved[k] !== null) o[k] = saved[k];
     o.maxNew = Math.max(0, Math.min(100000, Math.round(Number(o.maxNew) || 0)));
     o.maxPages = Math.max(0, Math.min(100000, Math.round(Number(o.maxPages) || 0)));
+    o.incrementalPages = Math.max(1, Math.min(10, Math.round(Number(o.incrementalPages) || 2)));
     o.minLikes = Math.max(0, Math.round(Number(o.minLikes) || 0));
     o.retries = Math.max(1, Math.min(8, Math.round(Number(o.retries) || 3)));
   o.concurrency = Math.max(1, Math.min(8, Math.round(Number(o.concurrency) || 3)));
@@ -2166,9 +2168,17 @@ app.whenReady().then(async () => {
     if (!picked.length) return { ok: false, error: onlyPending ? '没有未完成的作者（可点「全部重采」）' : '采集列表里没有带 SEC_UID 的作者' };
     for (const a of picked) authorStateSet(a.id, { status: 'wait', fresh: 0, skipped: 0, failed: 0, reason: '', page: 0 });
     const targets = picked.map((a) => ({ type: 'author', id: a.id, secUid: a.secUid, name: a.name, dirHint: a.dirRel, raw: a.name }));
-    // 默认按「每位作者最多新采」限量（0 = 全部作品）；forceAll 默认开，翻完所有页
-    const lim = opt.limit !== undefined && opt.limit !== null ? Math.max(0, Number(opt.limit) || 0) : collectSettings().maxNew;
-    runCollect(targets, { limit: lim, forceAll: opt.forceAll !== undefined ? !!opt.forceAll : true, skipExisting: true }).catch(() => { });
+    // 日常默认增量追到连续已采集页；手动「全量补漏」或设置里的强制全量才深翻全部历史。
+    const settingsNow = collectSettings();
+    const fullScan = opt.fullScan === true || opt.forceAll === true
+      || (opt.incremental !== true && !!settingsNow.forceAll);
+    const lim = opt.limit !== undefined && opt.limit !== null ? Math.max(0, Number(opt.limit) || 0) : settingsNow.maxNew;
+    runCollect(targets, {
+      limit: lim,
+      fullScan,
+      incremental: !fullScan,
+      skipExisting: true,
+    }).catch(() => { });
     return { ok: true, total: list.length, started: targets.length };
   });
   function extractUrl(line) {
@@ -2263,11 +2273,17 @@ app.whenReady().then(async () => {
     if (opt.limit !== undefined && opt.limit !== null && opt.limit !== '') st.maxNew = Math.max(0, Number(opt.limit) || 0);
     if (opt.skipExisting !== undefined) st.skipExisting = !!opt.skipExisting;
     if (opt.forceAll !== undefined) st.forceAll = !!opt.forceAll;
+    if (opt.fullScan !== undefined) st.fullScan = !!opt.fullScan;
+    if (opt.incremental !== undefined) st.incremental = !!opt.incremental;
+    const fullScan = st.fullScan === true || (st.incremental !== true && !!st.forceAll);
+    const incremental = !fullScan;
     const limit = st.maxNew;        // 0 = 该作者全部
     const skipExisting = st.skipExisting;
     const group = ['我的点赞', '我的收藏'].includes(opt.group) ? opt.group : '';
     collectState.running = true;
     collectState.stop = false;
+    collectState.riskAbort = false;
+    collectState.riskReason = '';
     // 采集节奏系数：设置里的「请求间隔」越大越慢（1200ms = 原来的默认节奏）
     const gapK = Math.max(0.35, Math.min(6, st.gap / 1200));
     const pace = { pageMin: PACE.pageMin * gapK, pageSpan: PACE.pageSpan * gapK, itemMin: PACE.itemMin * gapK, itemSpan: PACE.itemSpan * gapK, authorMin: PACE.authorMin * gapK, authorSpan: PACE.authorSpan * gapK };
@@ -2280,7 +2296,8 @@ app.whenReady().then(async () => {
     const push = (o) => { report.push(o); broadcast('collect:progress', { ...o, downloaded, skipped, failed }); };
     // 采集结束汇总（渲染层弹窗，不自动关闭）
     const summary = {
-      stopped: false, error: '', authors: { total: 0, ok: 0, fail: 0, stopped: 0 },
+      stopped: false, riskAbort: false, riskReason: '', mode: fullScan ? 'full' : 'incremental',
+      error: '', authors: { total: 0, ok: 0, fail: 0, stopped: 0 },
       works: 0, downloaded: 0, skipped: 0, downloadFailed: 0, errors: [], startedAt: Date.now(), finishedAt: 0,
     };
     const recordAuthor = (name, status, reason) => {
@@ -2293,6 +2310,8 @@ app.whenReady().then(async () => {
     };
     const finalizeSummary = (errMsg) => {
       summary.stopped = stopped();
+      summary.riskAbort = !!collectState.riskAbort;
+      summary.riskReason = collectState.riskReason || '';
       if (errMsg) {
         summary.error = String(errMsg);
         summary.authors.fail++;
@@ -2445,6 +2464,18 @@ app.whenReady().then(async () => {
       healthy = 0; lastAdjust = Date.now();
       if (desired > 1) { desired--; noteConc(); }
     };
+    // 连续多位作者都命中作品接口风控时全局熔断，避免把同一登录态继续往验证页里送。
+    let riskStreak = 0;
+    const RISK_ABORT_STREAK = 3;
+    const tripRiskBreaker = (reason) => {
+      riskStreak++;
+      if (riskStreak < RISK_ABORT_STREAK || collectState.stop) return;
+      collectState.riskAbort = true;
+      collectState.riskReason = String(reason || '抖音作品接口连续拒绝返回数据');
+      collectState.stop = true;
+      try { logError('collect.circuit', new Error(collectState.riskReason)); } catch { }
+    };
+    const clearRiskStreak = () => { riskStreak = 0; };
 
     async function runAuthorPool(authorList) {
       summary.authors.total = authorList.length;
@@ -2535,7 +2566,8 @@ app.whenReady().then(async () => {
           return '';
         };
         let cursor = 0, seen = 0, fresh = 0, page = 0, stopAuthor = false, oldStreak = 0, authorFailed = 0, lastErrMsg = '', secFixed = '';
-        let lastPage = null, listIncomplete = false, incompleteReason = '';
+        let lastPage = null, listIncomplete = false, incompleteReason = '', incrementalCaughtUp = false;
+        let knownStreakPages = 0;
         const postDiag = {};
         while (!stopAuthor && !stopped() && (!st.maxPages || page < st.maxPages)) {
           page++;
@@ -2556,12 +2588,13 @@ app.whenReady().then(async () => {
               : (secFixed ? 'SEC_UID 修正后作品列表仍拉取失败' : '作品列表拉取失败，可能触发风控或需要登录');
             lastErrMsg = incompleteReason;
             logError('collect.posts', postDiag.error || new Error(incompleteReason));
+            if (blocked) tripRiskBreaker(incompleteReason);
             slowDown();
             break;
           }
           lastPage = p;
           if (t.id) authorStateSet(t.id, { status: 'running', page, fresh, skipped: Math.max(0, seen - fresh), failed: authorFailed, dir: authorDirName, reason: '' });
-          let pageFresh = 0, pageFailed = 0;
+          let pageFresh = 0, pageFailed = 0, pageExisting = 0;
           for (const it of p.items) {
             if (stopped()) break;
             if (it.secUid && t.secUid && String(it.secUid) !== String(t.secUid)) {
@@ -2578,7 +2611,9 @@ app.whenReady().then(async () => {
             } else oldStreak = 0;
             const why = filterReason(it);
             if (why) { skipped++; continue; }
-            if (skipExisting && (hasLocal(it.awemeId) || (diskIds && diskIds.has(String(it.awemeId))))) { skipped++; continue; }
+            if (skipExisting && (hasLocal(it.awemeId) || (diskIds && diskIds.has(String(it.awemeId))))) {
+              skipped++; pageExisting++; continue;
+            }
             const full = { ...it, nickname: it.nickname || authorName, authorName: it.nickname || authorName };
             const dir = dirFor(authorDirName, it);
             const entry = recentPush({ awemeId: it.awemeId, author: authorName, desc: it.desc || '', durationMs: it.durationMs || 0, status: 'downloading', reason: '', kind: isAlbumItem(it) ? 'album' : 'video', dir: dir.dirRel });
@@ -2598,8 +2633,18 @@ app.whenReady().then(async () => {
             await sleep(jitter(pace.itemMin, pace.itemSpan));
           }
           if (!p.items.length || pageFailed > pageFresh) slowDown(); else speedUp();
-          // 全量扫描：即使整页都已存在也继续翻页，避免中间夹着历史失败/漏采作品时提前结束。
-          // 去重由数据库作品 ID、磁盘文件名 ID 和本次运行 ID 集合共同保证。
+          // 日常增量：作品按时间倒序，连续 N 页全部已在本地，就认为已追到上次采集位置。
+          // 这不能证明更老的历史页无遗漏；需要补漏时由手动「全量补漏」深翻。
+          if (incremental && skipExisting && !stopAuthor && !pageFailed
+            && p.items.length > 0 && pageExisting === p.items.length) {
+            knownStreakPages++;
+            if (knownStreakPages >= st.incrementalPages) {
+              incrementalCaughtUp = true;
+              stopAuthor = true;
+            }
+          } else {
+            knownStreakPages = 0;
+          }
           if (!p.hasMore || p.cursor === cursor) break;   // cursor 不前进就别再翻，防止原地打转
           cursor = p.cursor;
           if (!stopAuthor) await sleep(jitter(pace.pageMin, pace.pageSpan));
@@ -2615,6 +2660,7 @@ app.whenReady().then(async () => {
           if (!listIncomplete && page === 1 && seen === 0 && profileWorkCount > 0) {
             listIncomplete = true;
             incompleteReason = `账号资料显示约 ${profileWorkCount} 个作品，但作品列表返回 0 条；通常是登录态被降级或触发风控，请重新登录抖音或稍后再试。`;
+            tripRiskBreaker(incompleteReason);
           }
         }
         const interrupted = stopped() && !stopAuthor;
@@ -2629,9 +2675,13 @@ app.whenReady().then(async () => {
         } else {
           const okNew = fresh - authorFailed;
           const finalFail = authorFailed > 0 || listIncomplete;
+          const caughtReason = incrementalCaughtUp
+            ? `增量扫描完成：连续 ${st.incrementalPages} 页均已下载；更早历史可用「全量补漏」校验`
+            : '';
           const finalReason = interrupted
             ? '已停止，下次继续'
-            : (authorFailed > 0 ? lastErrMsg : (listIncomplete ? incompleteReason : ''));
+            : (authorFailed > 0 ? lastErrMsg : (listIncomplete ? incompleteReason : caughtReason));
+          if (!interrupted && !listIncomplete) clearRiskStreak();
           if (t.id) authorStateSet(t.id, {
             status: interrupted ? 'wait' : (finalFail ? 'fail' : 'done'),
             fresh: okNew, skipped: seen - fresh, failed: authorFailed, reason: finalReason, dir: authorDirName,
@@ -2765,8 +2815,9 @@ app.whenReady().then(async () => {
       type: 'author', id: r.id, secUid: r.sec_uid, name: r.name, dirHint: r.dir_rel || '', raw: r.name,
     }));
     if (!targets.length) return { ok: false, error: '选中的作者都缺 SEC_UID，先在作者页同步一次抖音资料' };
-    // 作者批量采集始终翻完分页；已存在作品在下载前按 ID/磁盘文件跳过。
-    const r = await runCollect(targets, { ...opt, forceAll: true });
+    // 默认增量追新；手动全量补漏时显式传 fullScan/forceAll。去重仍由作品 ID、数据库和磁盘文件名保证。
+    const fullScan = opt.fullScan === true || opt.forceAll === true;
+    const r = await runCollect(targets, { ...opt, fullScan, incremental: !fullScan, forceAll: fullScan });
     return { ...r, missingSecUid: noSec };
   });
 
