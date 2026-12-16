@@ -1,6 +1,6 @@
 {
   "name": "idy",
-  "version": "0.1.0-dev",
+  "version": "0.1.0",
   "description": "抖音 PC 风格的本地素材播放器，素材目录只读，不污染。",
   "main": "src/main/main.js",
   "private": true,
