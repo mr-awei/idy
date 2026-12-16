@@ -1511,6 +1511,7 @@ app.whenReady().then(async () => {
     excludeWords: '',   // 文案排除关键词（逗号/空格分隔）
     skipTop: false,     // 跳过置顶作品
     retries: 3,         // 单条下载失败重试次数
+  concurrency: 3,     // 同时采集的作者数（运行中按风控/成功率动态调整）
   };
   function collectSettings() {
     const saved = config.get('collectSettings', {}) || {};
@@ -1520,6 +1521,7 @@ app.whenReady().then(async () => {
     o.maxPages = Math.max(0, Math.min(300, Math.round(Number(o.maxPages) || 0)));
     o.minLikes = Math.max(0, Math.round(Number(o.minLikes) || 0));
     o.retries = Math.max(1, Math.min(8, Math.round(Number(o.retries) || 3)));
+  o.concurrency = Math.max(1, Math.min(8, Math.round(Number(o.concurrency) || 3)));
     o.excludeWords = String(o.excludeWords || '').slice(0, 300);
     o.maxDur = Math.max(0, Math.min(36000, Number(o.maxDur) || 0));
     o.videoKind = [0, 1, 2, 3].includes(Number(o.videoKind)) ? Number(o.videoKind) : 0;
@@ -2145,7 +2147,7 @@ app.whenReady().then(async () => {
     if (dy.setPacing) dy.setPacing(650 * gapK);
     const task = taskStart('collect', `采集 ${targets.length} 个目标`, { total: targets.length, cancelable: true });
     const report = [];
-    let downloaded = 0, skipped = 0, failed = 0, streakFail = 0;
+    let downloaded = 0, skipped = 0, failed = 0;
     const stopped = () => collectState.stop;
     const push = (o) => { report.push(o); broadcast('collect:progress', { ...o, downloaded, skipped, failed }); };
     // 「已下载」必须是索引正常且文件还在，否则（进回收站/文件被删）重新下回来
@@ -2217,9 +2219,13 @@ app.whenReady().then(async () => {
       for (let attempt = 0; attempt < 3; attempt++) {
         if (stopped()) return null;
         const p = await dy.posts(secUid, cursor, 18).catch(() => null);
-        if (p && Array.isArray(p.items) && (p.items.length || !p.hasMore)) return p;
+        if (p && Array.isArray(p.items) && (p.items.length || !p.hasMore)) {
+          if (attempt > 0) slowDown(); // 重试后才成功：说明接口在抖，别继续加压
+          return p;
+        }
         await sleep(jitter(pace.pageMin * 2, pace.pageSpan * 2) * (attempt + 1));
       }
+      slowDown();
       return null;
     };
 
@@ -2242,7 +2248,168 @@ app.whenReady().then(async () => {
       throw lastErr || new Error('下载失败');
     };
 
+    // —— 动态并发控制：默认按设置并行（默认 3 位作者），稳定自动回升、风控/失败自动降速 ——
+    const baseConc = Math.max(1, Math.min(8, Number(st.concurrency) || 3));
+    const maxConc = Math.min(8, Math.max(baseConc, 5));
+    let desired = baseConc, healthy = 0, lastAdjust = 0;
+    let completedTargets = 0;
+    const totalTargets = Math.max(1, targets.length);
+    const finishTarget = () => {
+      completedTargets++;
+      taskUpdate(task, { percent: (completedTargets / totalTargets) * 100 });
+    };
+    const noteConc = () => taskUpdate(task, { note: `并行 ${desired} 位作者 · 下载 ${downloaded} · 失败 ${failed}` });
+    const speedUp = () => {
+      healthy++;
+      const now = Date.now();
+      if (desired < maxConc && healthy >= 6 && now - lastAdjust > 4000) {
+        desired++; healthy = 0; lastAdjust = now; noteConc();
+      }
+    };
+    const slowDown = () => {
+      healthy = 0; lastAdjust = Date.now();
+      if (desired > 1) { desired--; noteConc(); }
+    };
+
+    async function runAuthorPool(authorList) {
+      let nextIdx = 0, active = 0;
+      const acquire = async () => {
+        while (!stopped() && active >= desired) await sleep(120);
+        active++;
+      };
+      const release = () => { active = Math.max(0, active - 1); };
+      const collectOneAuthor = async (t) => {
+        let authorName = t.name || '';
+        if (!authorName) {
+          const prof = await dy.profile(t.secUid).catch(() => null);
+          authorName = (prof && prof.nickname) || '';
+        }
+        const dirHint = (t.dirHint && !/[\\/]/.test(t.dirHint)) ? t.dirHint : existingAuthorDir(t.secUid, authorName);
+        const authorDirName = dirHint || Library.safeName(authorName || '抖音下载') || '抖音下载';
+        const diskIds = skipExisting ? diskIdsFor(authorDirName) : null;
+        if (t.id) authorStateSet(t.id, { status: 'running', reason: '' });
+        // 旧 SEC_UID 可能截断/过期（例：长度 53 的正常应是 55）→ 列表空返回时自动修：
+        // 先用本地作品详情反查，再退回按昵称搜索（昵称不严格命中宁可不改）
+        const repairSec = async (cur) => {
+          try {
+            const cands = t.id ? lib.db.prepare("SELECT douyin_id FROM work WHERE author_id=? AND douyin_id<>'' ORDER BY mtime DESC LIMIT 3").all(t.id) : [];
+            for (const c of cands) {
+              const d = await Promise.race([dy.detail(c.douyin_id).catch(() => null), new Promise((r) => setTimeout(() => r(null), 15000))]);
+              if (d && d.secUid && d.secUid !== cur && /^MS4w[A-Za-z0-9_-]{30,}$/.test(d.secUid)) {
+                if (t.id) lib.setAuthorSec(t.id, d.secUid);
+                return d.secUid;
+              }
+              await sleep(1200);
+            }
+            const byName = await Promise.race([dy.secByName(authorName), new Promise((r) => setTimeout(() => r(null), 30000))]);
+            if (byName && byName.sec && byName.sec !== cur && /^MS4w[A-Za-z0-9_-]{30,}$/.test(byName.sec)) {
+              if (t.id) lib.setAuthorSec(t.id, byName.sec);
+              await dy.home().catch(() => { });
+              return byName.sec;
+            }
+          } catch { }
+          return '';
+        };
+        let cursor = 0, seen = 0, fresh = 0, page = 0, stopAuthor = false, oldStreak = 0, authorFailed = 0, lastErrMsg = '', secFixed = '';
+        let authorStreakFail = 0;
+        while (!stopAuthor && !stopped() && page < 300 && (!st.maxPages || page < st.maxPages)) {
+          page++;
+          let p = await fetchPosts(t.secUid, cursor);
+          if (!p && page === 1 && t.id) {
+            const fixed = await repairSec(t.secUid);
+            if (fixed) {
+              secFixed = fixed; t.secUid = fixed;
+              push({ target: authorName, ok: true, author: authorName, summary: '原 SEC_UID 失效，已自动修正' });
+              p = await fetchPosts(t.secUid, 0);
+            }
+          }
+          if (!p) {
+            authorStreakFail++;
+            slowDown();
+            if (authorStreakFail >= 3) break;
+            break;
+          }
+          authorStreakFail = 0;
+          if (t.id) authorStateSet(t.id, { status: 'running', page, fresh, skipped: Math.max(0, seen - fresh), failed: authorFailed, dir: authorDirName, reason: '' });
+          let pageFresh = 0, pageFailed = 0;
+          for (const it of p.items) {
+            if (stopped()) break;
+            if (limit && fresh >= limit) { stopAuthor = true; break; }
+            seen++;
+            // 起始日期之前的作品：帖子按发布时间倒序，连续 3 条都早于起始日期就不再往前翻（置顶除外）
+            const tms = Number(it.createTime) || 0;
+            if (startMs && tms && tms < startMs && !it.isTop) {
+              if (++oldStreak >= 3) { stopAuthor = true; break; }
+            } else oldStreak = 0;
+            const why = filterReason(it);
+            if (why) { skipped++; continue; }
+            if (skipExisting && (hasLocal(it.awemeId) || (diskIds && diskIds.has(String(it.awemeId))))) { skipped++; continue; }
+            const full = { ...it, nickname: it.nickname || authorName, authorName: it.nickname || authorName };
+            const dir = dirFor(authorDirName, it);
+            const entry = recentPush({ awemeId: it.awemeId, author: authorName, desc: it.desc || '', durationMs: it.durationMs || 0, status: 'downloading', reason: '', kind: isAlbumItem(it) ? 'album' : 'video', dir: dir.dirRel });
+            try {
+              const res = await downloadOne(full, dir);
+              downloaded++; fresh++; pageFresh++;
+              if (diskIds) diskIds.add(String(it.awemeId));
+              recentUpdate(entry, { status: 'done', file: res && res.file });
+              push({ target: it.awemeId, ok: true, author: full.authorName, title: it.desc });
+            } catch (err) {
+              failed++; fresh++; pageFresh++; authorFailed++; pageFailed++; lastErrMsg = err.message;
+              recentUpdate(entry, { status: 'fail', reason: err.message });
+              push({ target: it.awemeId, ok: false, author: full.authorName, reason: err.message });
+            }
+            recentSave();
+            taskUpdate(task, { note: `${full.authorName || t.secUid} · 本次新采 ${fresh}${limit ? '/' + limit : ''} · 累计下载 ${downloaded} · 并行 ${desired} 位作者` });
+            await sleep(jitter(pace.itemMin, pace.itemSpan));
+          }
+          if (!p.items.length || pageFailed > pageFresh) slowDown(); else speedUp();
+          // 整页都是已存在 / 被过滤，且没开「强制获取全部」：更早的作品基本也采过了，提前收手省请求
+          if (!pageFresh && !st.forceAll && skipExisting && !stopAuthor) stopAuthor = true;
+          if (!p.hasMore || p.cursor === cursor) break;   // cursor 不前进就别再翻，防止原地打转
+          cursor = p.cursor;
+          if (!stopAuthor) await sleep(jitter(pace.pageMin, pace.pageSpan));
+        }
+        const interrupted = stopped() && !stopAuthor;
+        if (!seen) {
+          failed++;
+          const reason = interrupted ? '已停止，下次继续' : (secFixed ? 'SEC_UID 修正后仍拉不到作品：可能需要登录抖音，或该作者作品不可见' : '没拉到作品：可能需要先登录抖音；或 SEC_UID 失效/触发风控（可在作者页用主页链接重绑）');
+          if (t.id) authorStateSet(t.id, { status: interrupted ? 'wait' : 'fail', fresh, skipped: 0, failed: authorFailed, reason, dir: authorDirName });
+          push({ target: t.raw || authorName, ok: false, author: authorName, reason });
+        } else {
+          const okNew = fresh - authorFailed;
+          if (t.id) authorStateSet(t.id, {
+            status: interrupted ? 'wait' : (okNew > 0 || fresh === 0 ? 'done' : 'fail'),
+            fresh: okNew, skipped: seen - fresh, failed: authorFailed, reason: interrupted ? '已停止，下次继续' : lastErrMsg, dir: authorDirName,
+          });
+          push({ target: t.raw || authorName, ok: true, author: authorName, summary: `本次新采 ${fresh} 条 · 跳过 ${seen - fresh} 条` });
+        }
+      };
+      const worker = async () => {
+        while (!stopped()) {
+          const idx = nextIdx++;
+          if (idx >= authorList.length) return;
+          await acquire();
+          if (stopped()) { release(); return; }
+          try {
+            await collectOneAuthor(authorList[idx]);
+          } catch (err) {
+            const t = authorList[idx];
+            failed++;
+            if (t && t.id) authorStateSet(t.id, { status: 'fail', reason: err.message });
+            push({ target: t && (t.raw || t.name) || '作者', ok: false, author: t && t.name || '', reason: err.message });
+          } finally {
+            release();
+            finishTarget();
+          }
+        }
+      };
+      noteConc();
+      await Promise.all(Array.from({ length: maxConc }, () => worker()));
+    }
+
     try {
+      // 第一遍：处理短链/单作品/未知类型；作者目标收集起来交给并发池
+      const authorTargets = [];
       for (let ti = 0; ti < targets.length; ti++) {
         if (stopped()) break;
         let t = targets[ti];
@@ -2253,6 +2420,7 @@ app.whenReady().then(async () => {
           t = again;
         }
         if (t.type === 'unknown') { push({ target: t.raw, ok: false, reason: '无法识别为作者或作品链接' }); failed++; continue; }
+        if (t.type === 'author') { authorTargets.push(t); continue; }
 
         // 单作品：详情接口拿不到就退回「作者作品列表里翻这一条」
         if (t.type === 'video') {
@@ -2289,116 +2457,14 @@ app.whenReady().then(async () => {
             recentSave();
             push({ target: t.raw, ok: false, reason: err.message });
           }
-          taskUpdate(task, { percent: ((ti + 1) / targets.length) * 100 });
+          finishTarget();
           await sleep(jitter(pace.itemMin, pace.itemSpan));
           continue;
         }
 
-        // 作者：昵称优先用库里已有的，省一次 profile 请求（少一次请求就少一分风控风险）
-        let authorName = t.name || '';
-        if (!authorName) {
-          const prof = await dy.profile(t.secUid).catch(() => null);
-          authorName = (prof && prof.nickname) || '';
-        }
-        const dirHint = (t.dirHint && !/[\\/]/.test(t.dirHint)) ? t.dirHint : existingAuthorDir(t.secUid, authorName);
-        const authorDirName = dirHint || Library.safeName(authorName || '抖音下载') || '抖音下载';
-        const diskIds = skipExisting ? diskIdsFor(authorDirName) : null;
-        if (t.id) authorStateSet(t.id, { status: 'running', reason: '' });
-        // 旧 SEC_UID 可能截断/过期（例：长度 53 的正常应是 55）→ 列表空返回时自动修：
-        // 先用本地作品详情反查，再退回按昵称搜索（昵称不严格命中宁可不改）
-        const repairSec = async (cur) => {
-          try {
-            const cands = t.id ? lib.db.prepare("SELECT douyin_id FROM work WHERE author_id=? AND douyin_id<>'' ORDER BY mtime DESC LIMIT 3").all(t.id) : [];
-            for (const c of cands) {
-              const d = await Promise.race([dy.detail(c.douyin_id).catch(() => null), new Promise((r) => setTimeout(() => r(null), 15000))]);
-              if (d && d.secUid && d.secUid !== cur && /^MS4w[A-Za-z0-9_-]{30,}$/.test(d.secUid)) {
-                if (t.id) lib.setAuthorSec(t.id, d.secUid);
-                return d.secUid;
-              }
-              await sleep(1200);
-            }
-            const byName = await Promise.race([dy.secByName(authorName), new Promise((r) => setTimeout(() => r(null), 30000))]);
-            if (byName && byName.sec && byName.sec !== cur && /^MS4w[A-Za-z0-9_-]{30,}$/.test(byName.sec)) {
-              if (t.id) lib.setAuthorSec(t.id, byName.sec);
-              await dy.home().catch(() => { });
-              return byName.sec;
-            }
-          } catch { }
-          return '';
-        };
-        let cursor = 0, seen = 0, fresh = 0, page = 0, stopAuthor = false, oldStreak = 0, authorFailed = 0, lastErrMsg = '', secFixed = '';
-        while (!stopAuthor && !stopped() && page < 300 && (!st.maxPages || page < st.maxPages)) {
-          page++;
-          let p = await fetchPosts(t.secUid, cursor);
-          if (!p && page === 1 && t.id) {
-            const fixed = await repairSec(t.secUid);
-            if (fixed) {
-              secFixed = fixed; t.secUid = fixed;
-              push({ target: authorName, ok: true, author: authorName, summary: '原 SEC_UID 失效，已自动修正' });
-              p = await fetchPosts(t.secUid, 0);
-            }
-          }
-          if (!p) {
-            streakFail++;
-            if (streakFail >= 3) throw new Error('连续 3 次拿不到数据，疑似触发抖音风控，采集已暂停（稍后重试或先登录）');
-            break;
-          }
-          streakFail = 0;
-          if (t.id) authorStateSet(t.id, { status: 'running', page, fresh, skipped: Math.max(0, seen - fresh), failed: authorFailed, dir: authorDirName, reason: '' });
-          let pageFresh = 0;
-          for (const it of p.items) {
-            if (stopped()) break;
-            if (limit && fresh >= limit) { stopAuthor = true; break; }
-            seen++;
-            // 起始日期之前的作品：帖子按发布时间倒序，连续 3 条都早于起始日期就不再往前翻（置顶除外）
-            const tms = Number(it.createTime) || 0;
-            if (startMs && tms && tms < startMs && !it.isTop) {
-              if (++oldStreak >= 3) { stopAuthor = true; break; }
-            } else oldStreak = 0;
-            const why = filterReason(it);
-            if (why) { skipped++; continue; }
-            if (skipExisting && (hasLocal(it.awemeId) || (diskIds && diskIds.has(String(it.awemeId))))) { skipped++; continue; }
-            const full = { ...it, nickname: it.nickname || authorName, authorName: it.nickname || authorName };
-            const dir = dirFor(authorDirName, it);
-            const entry = recentPush({ awemeId: it.awemeId, author: authorName, desc: it.desc || '', durationMs: it.durationMs || 0, status: 'downloading', reason: '', kind: isAlbumItem(it) ? 'album' : 'video', dir: dir.dirRel });
-            try {
-              const res = await downloadOne(full, dir);
-              downloaded++; fresh++; pageFresh++;
-              if (diskIds) diskIds.add(String(it.awemeId));
-              recentUpdate(entry, { status: 'done', file: res && res.file });
-              push({ target: it.awemeId, ok: true, author: full.authorName, title: it.desc });
-            } catch (err) {
-              failed++; fresh++; pageFresh++; authorFailed++; lastErrMsg = err.message;
-              recentUpdate(entry, { status: 'fail', reason: err.message });
-              push({ target: it.awemeId, ok: false, author: full.authorName, reason: err.message });
-            }
-            recentSave();
-            taskUpdate(task, { note: `${full.authorName || t.secUid} · 本次新采 ${fresh}${limit ? '/' + limit : ''} · 累计下载 ${downloaded}` });
-            await sleep(jitter(pace.itemMin, pace.itemSpan));
-          }
-          // 整页都是已存在 / 被过滤，且没开「强制获取全部」：更早的作品基本也采过了，提前收手省请求
-          if (!pageFresh && !st.forceAll && skipExisting && !stopAuthor) stopAuthor = true;
-          if (!p.hasMore || p.cursor === cursor) break;   // cursor 不前进就别再翻，防止原地打转
-          cursor = p.cursor;
-          if (!stopAuthor) await sleep(jitter(pace.pageMin, pace.pageSpan));
-        }
-        const interrupted = stopped() && !stopAuthor;
-        if (!seen) {
-          failed++;
-          const reason = interrupted ? '已停止，下次继续' : (secFixed ? 'SEC_UID 修正后仍拉不到作品：可能需要登录抖音，或该作者作品不可见' : '没拉到作品：可能需要先登录抖音；或 SEC_UID 失效（可在作者页用主页链接重绑）');
-          if (t.id) authorStateSet(t.id, { status: interrupted ? 'wait' : 'fail', fresh, skipped: 0, failed: authorFailed, reason, dir: authorDirName });
-          push({ target: t.raw || authorName, ok: false, author: authorName, reason });
-        } else {
-          const okNew = fresh - authorFailed;
-          if (t.id) authorStateSet(t.id, {
-            status: interrupted ? 'wait' : (okNew > 0 || fresh === 0 ? 'done' : 'fail'),
-            fresh: okNew, skipped: seen - fresh, failed: authorFailed, reason: interrupted ? '已停止，下次继续' : lastErrMsg, dir: authorDirName,
-          });
-          push({ target: t.raw || authorName, ok: true, author: authorName, summary: `本次新采 ${fresh} 条 · 跳过 ${seen - fresh} 条` });
-        }
-        taskUpdate(task, { percent: ((ti + 1) / targets.length) * 100 });
-        if (ti + 1 < targets.length && !stopped()) await sleep(jitter(pace.authorMin, pace.authorSpan));
+        // 作者目标由下方并发池统一处理
       }
+      if (authorTargets.length && !stopped()) await runAuthorPool(authorTargets);
       const note = `下载 ${downloaded} 条 · 跳过 ${skipped} 条 · 失败 ${failed} 条`;
       taskFinish(task, stopped() ? 'cancelled' : (failed && !downloaded ? 'error' : 'done'), note);
       if (downloaded) broadcast('library:reloaded', { at: Date.now(), reason: 'collect' });

@@ -333,7 +333,7 @@ html[data-theme="light"] .set-foot{background:rgba(0,0,0,.025)}
 .pj-cats label.off{opacity:.45;cursor:not-allowed}
 .pj-links{width:100%;font:inherit}
 .pj-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.pj-ops{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:2px 0;font-size:12px}
+.pj-ops{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:2px 0;margin:14px 0 12px;font-size:12px}
 .pj-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px}
 .pj-bar .ipt{height:28px;font-size:12px;width:auto;min-width:160px}
 .pj-bar label{display:flex;align-items:center;gap:4px;cursor:pointer}

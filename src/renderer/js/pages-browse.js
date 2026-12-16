@@ -1300,8 +1300,6 @@ async function renderProjects() {
         <button class="btn sm" id="pjAddBtn">新增项目</button>
         <button class="btn sm ghost" id="pjBackBtn">返回主界面</button>
         <button class="btn sm ghost" id="pjImportDbBtn">导入其他数据库</button>
-        <button class="btn sm ghost" id="pjImportOldBtn">导入旧版本采集项目</button>
-        <button class="btn sm ghost" id="pjImportLiveBtn">导入旧版本录制主播</button>
         <span class="muted" id="pjAddSum"></span>
       </div>
     </div>
@@ -1530,21 +1528,7 @@ async function renderProjects() {
     toast(`导入数据库完成：新增 ${r.added} · 已存在 ${r.existing} · 恢复 ${r.restored} · 失败 ${r.failed}${r.errors && r.errors.length ? '｜' + r.errors[0] : ''}`);
     await refreshProjects();
   };
-  $('#pjImportOldBtn').onclick = async () => {
-    const btn = $('#pjImportOldBtn');
-    const old = btn.textContent; btn.disabled = true; btn.textContent = '导入中…';
-    const r = await window.idy.collectImportList({ title: '导入旧版本采集项目（JSON / CSV / TXT）' }).catch((e) => ({ ok: false, error: e.message }));
-    btn.disabled = false; btn.textContent = old;
-    if (!r || !r.ok) { if (r && r.canceled) return; toast('导入失败：' + ((r && r.error) || '未知错误')); return; }
-    toast(`导入旧项目完成：新增 ${r.added} · 已存在 ${r.existing} · 恢复 ${r.restored} · 失败 ${r.failed}${r.errors && r.errors.length ? '｜' + r.errors[0] : ''}`);
-    await refreshProjects();
-  };
-  $('#pjImportLiveBtn').onclick = async () => {
-    const r = await window.idy.projectsImportLegacy({ kind: 'live' }).catch((e) => ({ ok: false, error: e.message }));
-    if (r && r.canceled) return;
-    toast((r && r.error) || '未导入');
-  };
-
+  
   // —— 列表操作 ——
   $$('[data-pjop]').forEach((btn) => btn.onclick = () => runOp(btn, async () => {
     const op = btn.dataset.pjop;
