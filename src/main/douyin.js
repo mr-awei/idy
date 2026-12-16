@@ -242,7 +242,19 @@ class Douyin {
 
   posts(secUid, cursor = 0, count = 18) {
     return this.enqueue(() => this.api('/aweme/v1/web/aweme/post/', { sec_user_id: secUid, max_cursor: cursor, count }))
-      .then((r) => (r ? { items: (r.aweme_list || []).map(normalizeAweme), hasMore: !!r.has_more, cursor: r.max_cursor || 0 } : null));
+      .then((r) => {
+        if (!r) return null;
+        // HTTP 200 空 body / 非 0 状态码是风控或登录态降级，不能当成“作者 0 作品”。
+        if (r._bad || (r.status_code !== undefined && Number(r.status_code) !== 0)) {
+          const code = r._bad || r.status_code;
+          const msg = r.status_msg || r.message || (r._bad ? '作品接口返回空响应' : '作品接口返回错误');
+          const e = new Error(`${msg}（${code}）`);
+          e.dyBlocked = true;
+          e.dyCode = code;
+          throw e;
+        }
+        return { items: (r.aweme_list || []).map(normalizeAweme), hasMore: !!r.has_more, cursor: r.max_cursor || 0 };
+      });
   }
 
   // 登录态接口，供后续"我的点赞/收藏/关注"使用；未登录时返回 null
@@ -373,6 +385,7 @@ class Douyin {
 
   async _postsRaw(secUid, cursor, count) {
     let empty = null;
+    let blocked = null;
     for (const ver of this.versions()) {
       try {
         const out = await this.evaluate(`(async () => {
@@ -382,7 +395,7 @@ class Douyin {
             '&max_cursor=' + ${Number(cursor)} + '&count=' + ${Number(count)};
           const r = await fetch(u, { credentials: 'include', headers: { referer: 'https://www.douyin.com/' } });
           const t = await r.text();
-          if (!t || t[0] !== '{') return { items: [], hasMore: false, bad: r.status };
+          if (!t || t[0] !== '{') return { items: [], hasMore: false, bad: r.status, bodyLen: t.length, head: t.slice(0, 80) };
           const j = JSON.parse(t);
           const items = (j.aweme_list || []).map((a) => ({
             awemeId: a.aweme_id, desc: a.desc || '', isTop: __isTop(a),
@@ -399,13 +412,21 @@ class Douyin {
             secUid: a.author && a.author.sec_uid || '',
             musicUrl: a.music && a.music.play_url && a.music.play_url.url_list && a.music.play_url.url_list[0] || ''
           }));
-          return { items, hasMore: !!j.has_more, cursor: j.max_cursor || 0 };
+          return { items, hasMore: !!j.has_more, cursor: j.max_cursor || 0, statusCode: j.status_code, statusMsg: j.status_msg || '' };
         })()`);
+        if (out && (out.bad || (out.statusCode !== undefined && Number(out.statusCode) !== 0))) {
+          const code = out.bad || out.statusCode;
+          blocked = new Error(out.statusMsg || (out.bad ? '作品接口返回空响应' : '作品接口返回错误') + `（${code}）`);
+          blocked.dyBlocked = true;
+          blocked.dyCode = code;
+          continue;
+        }
         if (out && !out.bad && out.items && out.items.length) { this.version = GOOD_VERSION = ver; return { items: out.items, hasMore: out.hasMore, cursor: out.cursor }; }
         // 合法 JSON 但空列表：可能是该版本返回的裁剪结果，继续试下一个版本，同时留作兜底
         if (out && !out.bad && out.items && !empty) { empty = { items: [], hasMore: !!out.hasMore, cursor: out.cursor || 0 }; this.version = GOOD_VERSION = ver; }
       } catch { }
     }
+    if (blocked) throw blocked;
     return empty;
   }
 

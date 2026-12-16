@@ -2372,17 +2372,33 @@ app.whenReady().then(async () => {
       push({ target: '登录状态', ok: true, summary: '未登录抖音：作品列表大概率拉不全，建议先登录再采集' });
     }
 
-    // 翻页：空返回先当作被风控，退避后重试，3 次都空才算真失败
-    const fetchPosts = async (secUid, cursor) => {
+    // 翻页：网络抖动重试；抖音明确空 body/风控时不反复撞接口，换无签名通道试一次后交给上层提示重新登录。
+    const fetchPosts = async (secUid, cursor, diag = {}) => {
+      let postsError = null;
       for (let attempt = 0; attempt < 3; attempt++) {
         if (stopped()) return null;
-        const p = await dy.posts(secUid, cursor, 18).catch(() => null);
+        let p = null;
+        try {
+          p = await dy.posts(secUid, cursor, 18);
+        } catch (e) {
+          postsError = e;
+          if (e && e.dyBlocked) break;
+        }
         if (p && Array.isArray(p.items) && (p.items.length || !p.hasMore)) {
-          if (attempt > 0) slowDown(); // 重试后才成功：说明接口在抖，别继续加压
+          if (attempt > 0) slowDown();
           return p;
         }
         await sleep(jitter(pace.pageMin * 2, pace.pageSpan * 2) * (attempt + 1));
       }
+      if (postsError && postsError.dyBlocked) {
+        try {
+          const raw = await dy.postsRaw(secUid, cursor, 18);
+          if (raw && Array.isArray(raw.items) && (raw.items.length || !raw.hasMore)) return raw;
+        } catch (e) {
+          postsError = e;
+        }
+      }
+      diag.error = postsError;
       slowDown();
       return null;
     };
@@ -2447,11 +2463,13 @@ app.whenReady().then(async () => {
         const dirHint = (t.dirHint && !/[\\/]/.test(t.dirHint)) ? t.dirHint : existingAuthorDir(t.secUid, authorName);
         const authorDirName = dirHint || Library.safeName(authorName || '抖音下载') || '抖音下载';
         const diskIds = skipExisting ? diskIdsFor(authorDirName) : null;
+        let profileWorkCount = null;
         // 先核验作者绑定，SEC_UID 挂错人就直接停，绝不把别人的作品下进这个作者目录
         if (t.id && t.secUid) {
           const a = lib.db.prepare('SELECT id,name,alias,dy_nickname,sec_uid,douyin_id,uid FROM author WHERE id=?').get(t.id);
           if (a) {
             const chk = await verifyAuthorBinding(a);
+            profileWorkCount = chk.profile && Number(chk.profile.workCount) || null;
             if (!chk.ok) {
               if (t.id) authorStateSet(t.id, { status: 'fail', fresh: 0, skipped: 0, failed: 0, reason: chk.reason, dir: authorDirName });
               push({ target: t.raw || authorName, ok: false, author: authorName, reason: chk.reason });
@@ -2465,6 +2483,7 @@ app.whenReady().then(async () => {
           if (da) {
             const chk = await verifyAuthorBinding(da);
             const prof = chk.profile || await dy.profile(t.secUid).catch(() => null);
+            profileWorkCount = prof && Number(prof.workCount) || null;
             const nk = normKey(prof && prof.nickname);
             const localKeys = [da.name, da.alias].filter(Boolean).map(normKey);
             const dirMatch = nk && localKeys.some((k) => k && (k === nk || (k.length >= 3 && nk.includes(k))));
@@ -2517,21 +2536,26 @@ app.whenReady().then(async () => {
         };
         let cursor = 0, seen = 0, fresh = 0, page = 0, stopAuthor = false, oldStreak = 0, authorFailed = 0, lastErrMsg = '', secFixed = '';
         let lastPage = null, listIncomplete = false, incompleteReason = '';
+        const postDiag = {};
         while (!stopAuthor && !stopped() && (!st.maxPages || page < st.maxPages)) {
           page++;
-          let p = await fetchPosts(t.secUid, cursor);
-          if (!p && page === 1 && t.id) {
+          let p = await fetchPosts(t.secUid, cursor, postDiag);
+          const blocked = !!(postDiag.error && postDiag.error.dyBlocked);
+          if (!p && page === 1 && t.id && !blocked) {
             const fixed = await repairSec(t.secUid);
             if (fixed) {
               secFixed = fixed; t.secUid = fixed;
               push({ target: authorName, ok: true, author: authorName, summary: '原 SEC_UID 失效，已自动修正' });
-              p = await fetchPosts(t.secUid, 0);
+              p = await fetchPosts(t.secUid, 0, postDiag);
             }
           }
           if (!p) {
             listIncomplete = true;
-            incompleteReason = secFixed ? 'SEC_UID 修正后作品列表仍拉取失败' : '作品列表拉取失败，可能触发风控或需要登录';
-            lastErrMsg = lastErrMsg || incompleteReason;
+            incompleteReason = blocked
+              ? `抖音作品接口拒绝返回列表（${postDiag.error.message || '空响应/风控'}）；账号资料接口仍可访问，通常是登录态被降级或请求被风控。请在设置中重新登录抖音、降低采集频率或稍后再试。`
+              : (secFixed ? 'SEC_UID 修正后作品列表仍拉取失败' : '作品列表拉取失败，可能触发风控或需要登录');
+            lastErrMsg = incompleteReason;
+            logError('collect.posts', postDiag.error || new Error(incompleteReason));
             slowDown();
             break;
           }
@@ -2588,11 +2612,17 @@ app.whenReady().then(async () => {
             listIncomplete = true;
             incompleteReason = '分页游标未继续前进，作品列表可能未扫完';
           }
+          if (!listIncomplete && page === 1 && seen === 0 && profileWorkCount > 0) {
+            listIncomplete = true;
+            incompleteReason = `账号资料显示约 ${profileWorkCount} 个作品，但作品列表返回 0 条；通常是登录态被降级或触发风控，请重新登录抖音或稍后再试。`;
+          }
         }
         const interrupted = stopped() && !stopAuthor;
         if (!seen) {
           failed++;
-          const reason = interrupted ? '已停止，下次继续' : (secFixed ? 'SEC_UID 修正后仍拉不到作品：可能需要登录抖音，或该作者作品不可见' : '没拉到作品：可能需要先登录抖音；或 SEC_UID 失效/触发风控（可在作者页用主页链接重绑）');
+          const reason = interrupted
+            ? '已停止，下次继续'
+            : (incompleteReason || (secFixed ? 'SEC_UID 修正后仍拉不到作品：可能需要登录抖音，或该作者作品不可见' : '没拉到作品：可能需要先登录抖音；或 SEC_UID 失效/触发风控（可在作者页用主页链接重绑）'));
           if (t.id) authorStateSet(t.id, { status: interrupted ? 'wait' : 'fail', fresh, skipped: 0, failed: authorFailed, reason, dir: authorDirName });
           push({ target: t.raw || authorName, ok: false, author: authorName, reason });
           recordAuthor(authorName, interrupted ? 'stopped' : 'fail', reason);
