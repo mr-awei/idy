@@ -1445,7 +1445,7 @@ app.whenReady().then(async () => {
 
   // 关注作者自动追更：拉到新作品后按需下载
   rpc('dy:catchUp', async () => {
-    const authors = lib.db.prepare(`SELECT id,name,sec_uid,auto_download FROM author
+    const authors = lib.db.prepare(`SELECT * FROM author
       WHERE subscribed=1 AND COALESCE(hidden,0)=0 AND sec_uid<>''`).all();
     if (!authors.length) return { ok: true, authors: 0, found: 0, downloaded: 0 };
     const auto = config.get('autoDownload', false);
@@ -1457,11 +1457,14 @@ app.whenReady().then(async () => {
         if (catchUpStop) break;
         const a = authors[i];
         taskUpdate(task, { percent: (i / authors.length) * 100, note: a.name });
+        const chk = await verifyAuthorBinding(a);
+        if (!chk.ok) { failed++; continue; }
         let posts = null;
         try { posts = await dy.posts(a.sec_uid, 0, 12); } catch { continue; }
         if (!posts || !posts.items) continue;
         const fresh = posts.items.filter((w) => {
           if (!w.awemeId) return false;
+          if (w.secUid && a.sec_uid && w.secUid !== a.sec_uid) return false;
           const had = lib.db.prepare('SELECT 1 FROM work WHERE douyin_id=?').get(w.awemeId);
           return !had;
         });
@@ -1471,7 +1474,7 @@ app.whenReady().then(async () => {
           for (const w of fresh.slice(0, 5)) {
             if (catchUpStop) break;
             const full = { ...w, nickname: a.name, authorName: a.name };
-            try { await lib.downloadAweme(full); downloaded++; } catch { failed++; }
+            try { await lib.downloadAweme(full, () => { }, { expectedSecUid: a.sec_uid }); downloaded++; } catch { failed++; }
           }
         }
       }
@@ -1876,10 +1879,13 @@ app.whenReady().then(async () => {
     if (!list.length) return { ok: false, error: '先勾选项目' };
     let updated = 0; const errors = [];
     for (const id of list) {
-      const a = lib.db.prepare('SELECT id,name,sec_uid FROM author WHERE id=?').get(String(id));
+      const a = lib.db.prepare('SELECT id,name,alias,sec_uid,dy_nickname,douyin_id,uid FROM author WHERE id=?').get(String(id));
       if (!a) { errors.push('项目不存在'); continue; }
       if (!a.sec_uid) { errors.push(`${a.name}：缺 SEC_UID`); continue; }
-      const prof = await Promise.race([dy.profile(a.sec_uid).catch(() => null), new Promise((r) => setTimeout(() => r(null), 18000))]);
+      // 刷新前先核验绑定，SEC_UID 挂错账号时拒绝把错资料写回作者
+      const chk = await verifyAuthorBinding(a);
+      if (!chk.ok) { errors.push(`${a.name}：${chk.reason}`); continue; }
+      const prof = chk.profile;
       if (!prof || !prof.nickname) { errors.push(`${a.name}：拉取资料失败（可能需登录或触发风控）`); continue; }
       try {
         lib.db.prepare(`UPDATE author SET dy_nickname=?, dy_signature=?, dy_follower_count=?, dy_following_count=?, dy_work_count=?, dy_like_count=?, avatar_url=?, uid=?, douyin_id=?, dy_synced_at=? WHERE id=?`)
@@ -2127,6 +2133,41 @@ app.whenReady().then(async () => {
   const PACE = { pageMin: 900, pageSpan: 1200, itemMin: 320, itemSpan: 680, authorMin: 2200, authorSpan: 3600 };
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const jitter = (min, span) => min + Math.round(Math.random() * span);
+  // 采集前身份核验：SEC_UID 指向的当前账号必须与本地作者一致；昵称变了（改名）用本地作品详情确认同一作者
+  const normAuthorName = (s) => String(s || '').replace(/[\s_\-·.．（）()\u{1F300}-\u{1FAFF}]/gu, '').toLowerCase();
+  const updateAuthorIdentity = (a, prof) => {
+    try {
+      lib.db.prepare(`UPDATE author SET dy_nickname=?, douyin_id=CASE WHEN length(?)>0 THEN ? ELSE douyin_id END,
+        uid=CASE WHEN length(?)>0 THEN ? ELSE uid END WHERE id=?`)
+        .run(prof.nickname || '', prof.douyinId || '', prof.douyinId || '', String(prof.uid || ''), String(prof.uid || ''), a.id);
+    } catch { }
+  };
+  async function verifyAuthorBinding(a) {
+    if (!a || !a.sec_uid) return { ok: true };
+    const prof = await Promise.race([dy.profile(a.sec_uid).catch(() => null), new Promise((r) => setTimeout(() => r(null), 15000))]);
+    if (!prof || !prof.nickname || (prof.secUid && prof.secUid !== a.sec_uid)) return { ok: true, profile: prof };
+    const names = [a.name, a.alias, a.dy_nickname].filter(Boolean).map(normAuthorName);
+    const pn = normAuthorName(prof.nickname);
+    const match = pn && names.some((n) => n && (n === pn || (n.length >= 2 && (pn.includes(n) || n.includes(pn)))));
+    if (match) {
+      if (prof.nickname !== a.dy_nickname || (prof.douyinId || '') !== (a.douyin_id || '') || String(prof.uid || '') !== String(a.uid || '')) updateAuthorIdentity(a, prof);
+      return { ok: true, profile: prof };
+    }
+    // 昵称对不上：取最近的本地作品详情反查真实作者，能确认只是改名才放行
+    let confirmed = false, actualNick = '';
+    const cands = lib.db.prepare("SELECT douyin_id FROM work WHERE author_id=? AND douyin_id<>'' AND kind='video' ORDER BY mtime DESC LIMIT 4").all(a.id);
+    for (const c of cands) {
+      const d = await Promise.race([dy.detail(c.douyin_id).catch(() => null), new Promise((r) => setTimeout(() => r(null), 15000))]);
+      if (d && d.secUid) { actualNick = d.nickname || ''; confirmed = d.secUid === a.sec_uid; break; }
+      await sleep(500);
+    }
+    if (confirmed) {
+      updateAuthorIdentity(a, prof);
+      return { ok: true, renamed: true, profile: prof };
+    }
+    const reason = `作者身份不一致：SEC_UID 当前指向「${prof.nickname}」，与本地作者「${a.name}」不匹配${actualNick ? `（本地作品实际属于「${actualNick}」）` : ''}，已停止采集该作者；请到作者管理页用正确的主页链接重新绑定`;
+    return { ok: false, reason, profile: prof };
+  }
 
   async function runCollect(targets, opt = {}) {
     if (collectState.running) return { ok: false, error: '已有采集任务在进行中' };
@@ -2260,13 +2301,14 @@ app.whenReady().then(async () => {
     };
 
     // 单条下载：网络抖动重试 N 次；「没有可用地址」这类是作品本身的问题，不重试
-    const downloadOne = async (item, dir) => {
+    const downloadOne = async (item, dir, expectedSecUid = '') => {
       let lastErr = null;
       for (let attempt = 0; attempt < st.retries; attempt++) {
         try {
           return await lib.downloadAweme(item, () => { }, {
             group, dirRel: dir.dirRel, tpl: st.tpl, descLen: st.descLen, strip: st.strip,
             setFileTime: st.setFileTime, cover: st.cover, music: st.music, year: dir.year, quarter: dir.quarter,
+            expectedSecUid,
           });
         } catch (e) {
           lastErr = e;
@@ -2318,6 +2360,19 @@ app.whenReady().then(async () => {
         const dirHint = (t.dirHint && !/[\\/]/.test(t.dirHint)) ? t.dirHint : existingAuthorDir(t.secUid, authorName);
         const authorDirName = dirHint || Library.safeName(authorName || '抖音下载') || '抖音下载';
         const diskIds = skipExisting ? diskIdsFor(authorDirName) : null;
+        // 先核验作者绑定，SEC_UID 挂错人就直接停，绝不把别人的作品下进这个作者目录
+        if (t.id && t.secUid) {
+          const a = lib.db.prepare('SELECT id,name,alias,dy_nickname,sec_uid,douyin_id,uid FROM author WHERE id=?').get(t.id);
+          if (a) {
+            const chk = await verifyAuthorBinding(a);
+            if (!chk.ok) {
+              if (t.id) authorStateSet(t.id, { status: 'fail', fresh: 0, skipped: 0, failed: 0, reason: chk.reason, dir: authorDirName });
+              push({ target: t.raw || authorName, ok: false, author: authorName, reason: chk.reason });
+              recordAuthor(authorName, 'fail', chk.reason);
+              return;
+            }
+          }
+        }
         if (t.id) authorStateSet(t.id, { status: 'running', reason: '' });
         // 旧 SEC_UID 可能截断/过期（例：长度 53 的正常应是 55）→ 列表空返回时自动修：
         // 先用本地作品详情反查，再退回按昵称搜索（昵称不严格命中宁可不改）
@@ -2365,6 +2420,11 @@ app.whenReady().then(async () => {
           let pageFresh = 0, pageFailed = 0;
           for (const it of p.items) {
             if (stopped()) break;
+            if (it.secUid && t.secUid && String(it.secUid) !== String(t.secUid)) {
+              failed++; downloadFailed++; authorFailed++; lastErrMsg = '接口返回了其他作者的作品，已丢弃';
+              push({ target: it.awemeId, ok: false, author: authorName, reason: lastErrMsg });
+              continue;
+            }
             if (limit && fresh >= limit) { stopAuthor = true; break; }
             seen++; worksSeen++;
             // 起始日期之前的作品：帖子按发布时间倒序，连续 3 条都早于起始日期就不再往前翻（置顶除外）
@@ -2379,7 +2439,7 @@ app.whenReady().then(async () => {
             const dir = dirFor(authorDirName, it);
             const entry = recentPush({ awemeId: it.awemeId, author: authorName, desc: it.desc || '', durationMs: it.durationMs || 0, status: 'downloading', reason: '', kind: isAlbumItem(it) ? 'album' : 'video', dir: dir.dirRel });
             try {
-              const res = await downloadOne(full, dir);
+              const res = await downloadOne(full, dir, t.secUid);
               downloaded++; fresh++; pageFresh++;
               if (diskIds) diskIds.add(String(it.awemeId));
               recentUpdate(entry, { status: 'done', file: res && res.file });

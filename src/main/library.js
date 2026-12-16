@@ -986,6 +986,9 @@ class Library {
     if (!this.sourceRoot) throw new Error('尚未设置素材根目录');
     const awemeId = String(item.awemeId || item.dyId || '').replace(/\D/g, '');
     if (!awemeId) throw new Error('缺少作品 ID');
+    // 采集防串作者：接口回来的作品必须属于当前目标作者，否则在落盘前直接拒绝
+    const expectSec = String(opts.expectedSecUid || '').trim();
+    if (expectSec && item.secUid && String(item.secUid) !== expectSec) throw new Error('作者身份不一致，已拒绝下载');
     const group = ['我的点赞', '我的收藏'].includes(opts.group) ? opts.group : '';
     const relPrefix = '';
     const dirRel = String(opts.dirRel || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
@@ -1114,7 +1117,8 @@ class Library {
     const relPath = relSub ? path.join(relSub, fileName) : relPrefix + fileName;
     this.db.prepare(`INSERT INTO work(id,author_id,author_name,douyin_id,kind,title,filename,rel_path,abs_path,size,mtime,cover_path,created_at,status,video_url,duration_ms,dy_create_time,year,quarter)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'ok',?,?,?,?,?)
-      ON CONFLICT(id) DO UPDATE SET abs_path=excluded.abs_path, size=excluded.size, mtime=excluded.mtime, status='ok'`)
+      ON CONFLICT(id) DO UPDATE SET abs_path=excluded.abs_path, size=excluded.size, mtime=excluded.mtime, status='ok',
+        video_url=CASE WHEN excluded.video_url<>'' THEN excluded.video_url ELSE video_url END`)
       .run(workId, authorId, authorName, awemeId, 'video', title, fileName, relPath,
         file, size, Date.now(), coverPath, ct, url, Number(item.durationMs) || 0, ct, yq[0], yq[1]);
     this.refreshCounts();
@@ -1579,9 +1583,14 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
         dy_likes=?, dy_comments=?, dy_collects=?, dy_shares=?, dy_plays=?, dy_cover_url=?, dy_duration_ms=?, dy_synced_at=?
         WHERE douyin_id=?`)
         .run(d.desc, d.desc, d.likes, d.comments, d.collects, d.shares, d.plays, d.coverUrl || '', d.durationMs || 0, Date.now(), awemeId);
+      // 只给「还没有 SEC_UID」的作者补绑，绝不覆盖已有绑定：详情来自哪条作品无法保证，覆盖会把作者身份改错
       if (d.secUid) {
-        this.db.prepare("UPDATE author SET sec_uid=?, dy_nickname=CASE WHEN length(?)>0 THEN ? ELSE dy_nickname END WHERE id=(SELECT author_id FROM work WHERE douyin_id=? LIMIT 1)")
-          .run(d.secUid, d.nickname, d.nickname, awemeId);
+        const w = this.db.prepare('SELECT author_id FROM work WHERE douyin_id=? LIMIT 1').get(awemeId);
+        const a = w && this.db.prepare('SELECT id,sec_uid FROM author WHERE id=?').get(w.author_id);
+        if (a && !a.sec_uid) {
+          this.db.prepare("UPDATE author SET sec_uid=?, dy_nickname=CASE WHEN length(?)>0 THEN ? ELSE dy_nickname END WHERE id=?")
+            .run(d.secUid, d.nickname || '', d.nickname || '', a.id);
+        }
       }
       try {
         const { BrowserWindow } = require('electron');
