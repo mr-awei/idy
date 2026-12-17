@@ -610,14 +610,16 @@ class Library {
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET name=excluded.name, dir_rel=excluded.dir_rel,
           avatar_path=COALESCE(excluded.avatar_path, author.avatar_path),
-          uid=CASE WHEN excluded.uid<>'' THEN excluded.uid ELSE author.uid END,
-          douyin_id=CASE WHEN excluded.douyin_id<>'' THEN excluded.douyin_id ELSE author.douyin_id END,
-          signature=CASE WHEN excluded.signature<>'' THEN excluded.signature ELSE author.signature END,
-          sec_uid=CASE WHEN excluded.sec_uid<>'' THEN excluded.sec_uid ELSE author.sec_uid END,
-          avatar_url=CASE WHEN excluded.avatar_url<>'' THEN excluded.avatar_url ELSE author.avatar_url END,
+          uid=COALESCE(NULLIF(author.uid,''), excluded.uid),
+          douyin_id=COALESCE(NULLIF(author.douyin_id,''), excluded.douyin_id),
+          signature=CASE WHEN length(author.signature)>0 THEN author.signature ELSE excluded.signature END,
+          sec_uid=COALESCE(NULLIF(author.sec_uid,''), excluded.sec_uid),
+          avatar_url=COALESCE(NULLIF(author.avatar_url,''), excluded.avatar_url),
           work_count=excluded.work_count, like_count=excluded.like_count,
           follower_count=excluded.follower_count, following_count=excluded.following_count,
-          dy_work_count=excluded.dy_work_count, last_aweme_id=excluded.last_aweme_id, last_at=excluded.last_at`);
+          dy_work_count=CASE WHEN author.dy_synced_at IS NOT NULL THEN author.dy_work_count ELSE excluded.dy_work_count END,
+          last_aweme_id=CASE WHEN author.dy_synced_at IS NOT NULL THEN author.last_aweme_id ELSE excluded.last_aweme_id END,
+          last_at=excluded.last_at`);
       for (const a of authors) {
         const o = oldAuthors.get(a.id) || {};
         const avatarPath = a.avatar_path || (o.avatar_path && fs.existsSync(o.avatar_path) ? o.avatar_path : null);
@@ -2524,7 +2526,7 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
     // 抖音号/UID 已冲突时不必再刷作品详情；昵称命中且 ID 不冲突也直接通过，减少接口请求。
     if (!idConflict && !idMatch && !nameMatch) {
       const cands = this.db.prepare(`SELECT douyin_id FROM work
-        WHERE author_id=? AND douyin_id<>'' ORDER BY mtime DESC LIMIT 6`).all(row.id);
+        WHERE author_id=? AND douyin_id<>'' ORDER BY mtime DESC LIMIT 3`).all(row.id);
       for (const c of cands) {
         const d = await Promise.race([dy.detail(c.douyin_id).catch(() => null), new Promise((r) => setTimeout(() => r(null), 12000))]);
         if (d && d.secUid) {

@@ -2653,44 +2653,10 @@ app.whenReady().then(async () => {
           }
         }
         if (t.id) authorStateSet(t.id, { status: 'running', reason: '' });
-        // 旧 SEC_UID 可能截断/过期（例：长度 53 的正常应是 55）→ 列表空返回时自动修：
-        // 先用本地作品详情反查，再退回按昵称搜索（昵称不严格命中宁可不改）
-        const repairSec = async (cur) => {
-          try {
-            const cands = t.id ? lib.db.prepare("SELECT douyin_id FROM work WHERE author_id=? AND douyin_id<>'' ORDER BY mtime DESC LIMIT 3").all(t.id) : [];
-            for (const c of cands) {
-              const d = await Promise.race([dy.detail(c.douyin_id).catch(() => null), new Promise((r) => setTimeout(() => r(null), 15000))]);
-              if (d && d.secUid && d.secUid !== cur && /^MS4w[A-Za-z0-9_-]{30,}$/.test(d.secUid)) {
-                if (t.id) {
-                  const r = lib.setAuthorSec(t.id, d.secUid, { source: 'collect-repair:detail', detail: `本地作品 ${c.douyin_id} 反查` });
-                  if (!r.ok) continue;
-                  const prof = await dy.profile(d.secUid).catch(() => null);
-                  if (prof && prof.nickname) { lib.applyAuthorProfile(t.id, prof, 'collect-repair'); await lib.ensureAvatar(t.id).catch(() => null); }
-                }
-                return d.secUid;
-              }
-              await sleep(1200);
-            }
-            if (!t.id) return '';
-            const arow = lib.db.prepare('SELECT name,alias,dy_nickname FROM author WHERE id=?').get(t.id);
-            const keys = [authorName, arow && arow.name, arow && arow.alias, arow && arow.dy_nickname].filter(Boolean).map(normKey);
-            const byName = await Promise.race([dy.secByName(authorName), new Promise((r) => setTimeout(() => r(null), 30000))]);
-            const nk = byName && byName.nickname ? normKey(byName.nickname) : '';
-            // 只有昵称严格对上（或包含本地名）才允许自动绑定，绝不按模糊候选乱绑
-            const nameOk = nk && keys.some((k) => k && (k === nk || (k.length >= 3 && nk.includes(k))));
-            if (byName && byName.sec && byName.sec !== cur && nameOk && /^MS4w[A-Za-z0-9_-]{30,}$/.test(byName.sec)) {
-              const r = lib.setAuthorSec(t.id, byName.sec, { source: 'collect-repair:search', detail: `昵称搜索「${byName.nickname}」严格匹配` });
-              if (!r.ok) return '';
-              const prof = await dy.profile(byName.sec).catch(() => null);
-              if (prof && prof.nickname) { lib.applyAuthorProfile(t.id, prof, 'collect-repair'); await lib.ensureAvatar(t.id).catch(() => null); }
-              await dy.home().catch(() => { });
-              return byName.sec;
-            }
-            await dy.home().catch(() => { });
-          } catch { }
-          return '';
-        };
-        let cursor = 0, seen = 0, fresh = 0, page = 0, stopAuthor = false, oldStreak = 0, authorFailed = 0, lastErrMsg = '', secFixed = '';
+        // 风控空响应、作者清空作品和 SEC 失效无法靠单次详情/搜索可靠区分。
+        // 采集期禁止自动改绑 SEC，避免把同名或推荐账号的作品写进当前作者目录；
+        // 明确挂错时由作者页/Excel 链接人工重绑，修复中心仍保留人工核对入口。
+        let cursor = 0, seen = 0, fresh = 0, page = 0, stopAuthor = false, oldStreak = 0, authorFailed = 0, lastErrMsg = '';
         let lastPage = null, listIncomplete = false, incompleteReason = '', incrementalCaughtUp = false;
         let knownStreakPages = 0;
         const postDiag = {};
@@ -2699,18 +2665,16 @@ app.whenReady().then(async () => {
           let p = await fetchPosts(t.secUid, cursor, postDiag);
           const blocked = !!(postDiag.error && postDiag.error.dyBlocked);
           if (!p && page === 1 && t.id && !blocked) {
-            const fixed = await repairSec(t.secUid);
-            if (fixed) {
-              secFixed = fixed; t.secUid = fixed;
-              push({ target: authorName, ok: true, author: authorName, summary: '原 SEC_UID 失效，已自动修正' });
-              p = await fetchPosts(t.secUid, 0, postDiag);
-            }
+            lib.auditAuthor(t.id, 'sec-repair-suppressed', {
+              field: 'sec_uid', old: t.secUid || '', source: 'collect:no-auto-rebind', result: 'blocked',
+              detail: '首页作品拉取失败/空响应；未自动按作品详情或昵称搜索改绑，避免风控响应造成串号。',
+            });
           }
           if (!p) {
             listIncomplete = true;
             incompleteReason = blocked
-              ? `抖音作品接口拒绝返回列表（${postDiag.error.message || '空响应/风控'}）；账号资料接口仍可访问，通常是登录态被降级或请求被风控。请在设置中重新登录抖音、降低采集频率或稍后再试。`
-              : (secFixed ? 'SEC_UID 修正后作品列表仍拉取失败' : '作品列表拉取失败，可能触发风控或需要登录');
+              ? `抖音作品接口拒绝返回列表（${postDiag.error.message || '空响应/风控'}）；账号资料接口仍可访问，通常是登录态被降级或请求被风控。请在设置中重新登录抖音、降低采集频率或稍后再试。已停止该作者，不会自动改绑 SEC_UID。`
+              : '作品列表拉取失败或返回不完整，可能触发风控、需要登录，或该账号已清空/隐藏作品。已停止且不会自动改绑 SEC_UID；请稍后重试，或用 Excel/正确主页链接人工核对绑定。';
             lastErrMsg = incompleteReason;
             logError('collect.posts', postDiag.error || new Error(incompleteReason));
             if (blocked) tripRiskBreaker(incompleteReason);
@@ -2793,7 +2757,7 @@ app.whenReady().then(async () => {
           failed++;
           const reason = interrupted
             ? '已停止，下次继续'
-            : (incompleteReason || (secFixed ? 'SEC_UID 修正后仍拉不到作品：可能需要登录抖音，或该作者作品不可见' : '没拉到作品：可能需要先登录抖音；或 SEC_UID 失效/触发风控（可在作者页用主页链接重绑）'));
+            : (incompleteReason || '没拉到作品：可能需要先登录抖音，或触发风控；不会自动改绑 SEC_UID，可在作者页用主页链接人工核对。');
           if (t.id) authorStateSet(t.id, { status: interrupted ? 'wait' : 'fail', fresh, skipped: 0, failed: authorFailed, reason, dir: authorDirName });
           push({ target: t.raw || authorName, ok: false, author: authorName, reason });
           recordAuthor(authorName, interrupted ? 'stopped' : 'fail', reason);

@@ -44,6 +44,8 @@ class Douyin {
     this.version = GOOD_VERSION;
     this.badStreak = 0;
     this.minGap = 260;     // 两次请求之间的最小间隔，批量采集时会被临时调大
+    this.riskBackoff = 0;  // 403/429 后的指数退避毫秒数
+    this.cooldownUntil = 0;
   }
 
   // 批量采集时把节奏放慢：连发是最容易触发风控的行为
@@ -51,6 +53,18 @@ class Douyin {
     const n = Number(gap) || 0;
     this.minGap = Math.max(260, Math.min(8000, n));
     return this.minGap;
+  }
+
+  // HTTP 403/429 是站点明确要求降速；队列里的下一次请求统一等待，避免多作者并发继续撞墙。
+  noteRisk(status) {
+    const code = Number(status) || 0;
+    if (code !== 403 && code !== 429) return;
+    this.riskBackoff = Math.min(120000, Math.max(4000, (this.riskBackoff || 2000) * 2));
+    this.cooldownUntil = Date.now() + this.riskBackoff;
+  }
+
+  noteHealthy() {
+    if (Date.now() >= this.cooldownUntil) this.riskBackoff = 0;
   }
 
   get ses() { return session.fromPartition('persist:douyin'); }
@@ -113,7 +127,10 @@ class Douyin {
     const p = this.chain.then(async () => {
       // 登录独占期间排队等待，绝不和扫码窗抢同一个分区
       while (this.paused) await new Promise((r) => setTimeout(r, 300));
-      const gap = this.minGap - (Date.now() - this.lastAt);
+      const gap = Math.max(
+        this.minGap - (Date.now() - this.lastAt),
+        this.cooldownUntil - Date.now(),
+      );
       if (gap > 0) await new Promise((r) => setTimeout(r, gap));
       this.lastAt = Date.now();
       return fn();
@@ -176,8 +193,10 @@ class Douyin {
         await this.ensure().catch(() => { });
         throw e;
       }
+      if (out && out._bad) this.noteRisk(out._bad);
       if (Douyin.versionBad(out)) { lastBad = out; continue; }
       this.badStreak = 0;
+      this.noteHealthy();
       this.version = GOOD_VERSION = order[vi];
       return out;
     }
@@ -416,6 +435,7 @@ class Douyin {
         })()`);
         if (out && (out.bad || (out.statusCode !== undefined && Number(out.statusCode) !== 0))) {
           const code = out.bad || out.statusCode;
+          if (out.bad) this.noteRisk(out.bad);
           blocked = new Error(out.statusMsg || (out.bad ? '作品接口返回空响应' : '作品接口返回错误') + `（${code}）`);
           blocked.dyBlocked = true;
           blocked.dyCode = code;
