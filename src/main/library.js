@@ -1978,6 +1978,7 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
     // 同步前先核验绑定，SEC_UID 挂错账号时宁可不改资料
     const chk = await this.verifyAuthorIdentity({ ...a, sec_uid: sec }, dy);
     if (!chk.ok) return { skipped: 'identity-mismatch', error: chk.reason };
+    if (chk.secUid) sec = chk.secUid;
     const p = chk.profile || await dy.profile(sec).catch(() => null);
     if (p && p.nickname && (!p.secUid || p.secUid === sec)) {
       this.applyAuthorProfile(a.id, p, 'syncAuthor');
@@ -2467,7 +2468,16 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
     if (!a) return { ok: false, error: '作者不存在' };
     if (prof.secUid && a.sec_uid && String(prof.secUid) !== String(a.sec_uid)) {
       this.auditAuthor(a.id, 'reject-profile', { field: 'sec_uid', old: a.sec_uid, next: prof.secUid, source, result: 'rejected', detail: `资料指向「${nick}」，与当前绑定不一致` });
-      return { ok: false, error: `资料指向「${nick}」与当前绑定不一致，拒绝写入` };
+      return { ok: false, error: `资料指向「${nick}」与当前 SEC_UID 不一致，拒绝写入` };
+    }
+    const profileUid = String(prof.uid || '').trim();
+    if (a.uid && profileUid && String(a.uid) !== profileUid) {
+      this.auditAuthor(a.id, 'reject-profile', { field: 'uid', old: a.uid, next: profileUid, source, result: 'rejected', detail: `资料 UID 指向「${nick}」，与本地 UID 不一致` });
+      return { ok: false, error: `资料 UID 与本地 UID 不一致，拒绝覆盖` };
+    }
+    if (profileUid) {
+      const uidDup = this.db.prepare("SELECT id,name FROM author WHERE uid=? AND id<>? AND COALESCE(uid,'')<>'' LIMIT 1").get(profileUid, a.id);
+      if (uidDup) return { ok: false, error: `UID ${profileUid} 已绑定给作者「${uidDup.name}」，拒绝重复写入` };
     }
     const oldId = `${a.dy_nickname || ''}|${a.douyin_id || ''}|${a.uid || ''}`;
     const newId = `${nick}|${prof.douyinId || ''}|${String(prof.uid || '')}`;
@@ -2484,83 +2494,118 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
   }
 
   // 采集/同步前的身份核验。
-  // 昵称只是弱证据：作者可能改名；SEC_UID、抖音号/UID、本地作品详情、Excel/人工绑定记录共同参与判断。
+  // 权威顺序：本地 作者信息.txt 的 UID/SEC_UID → 数据库已绑定 UID/SEC_UID → 接口实时资料。
+  // 昵称、抖音号、头像、签名和统计都可变，只用于展示；UID 冲突或 SEC 冲突一律停止。
+  async reconcileIdentityFromInfoFile(authorId) {
+    const a = this.db.prepare('SELECT id,name,dir_rel,sec_uid,uid,douyin_id FROM author WHERE id=?').get(authorId);
+    if (!a || !a.dir_rel) return { changed: false, secUid: a && a.sec_uid, uid: a && a.uid };
+    let info = {};
+    try {
+      info = await this.readAuthorInfo(this.authorInfoPath(a.dir_rel));
+    } catch {
+      return { changed: false, secUid: a.sec_uid, uid: a.uid };
+    }
+    if (!info || !Object.keys(info).length) return { changed: false, secUid: a.sec_uid, uid: a.uid };
+
+    const fileSec = String(info['作者SEC_UID'] || '').trim();
+    const fileUid = String(info['作者UID'] || '').trim();
+    const fileDouyinId = String(info['作者抖音号'] || '').trim();
+    const fileWorkCount = Number(info['作品数'] || 0) || 0;
+    const fileLastId = String(info['最后作品ID'] || '').trim();
+    const secValid = /^MS4w[A-Za-z0-9_-]{10,}$/.test(fileSec);
+    const uidValid = /^\d+$/.test(fileUid);
+    if (!secValid && !uidValid) return { changed: false, secUid: a.sec_uid, uid: a.uid };
+
+    const secChanged = !!(secValid && fileSec !== String(a.sec_uid || ''));
+    const uidChanged = !!(uidValid && fileUid !== String(a.uid || ''));
+    if (!secChanged && !uidChanged) return { changed: false, secUid: a.sec_uid, uid: a.uid };
+
+    if (secChanged) {
+      const bound = this.setAuthorSec(a.id, fileSec, {
+        source: 'author-info-txt',
+        detail: '采集前按本地 作者信息.txt 的 SEC_UID 校正',
+      });
+      if (!bound.ok) return { changed: false, error: bound.error, secUid: a.sec_uid, uid: a.uid };
+    }
+
+    this.db.prepare(`UPDATE author SET
+        uid=CASE WHEN ?<>'' THEN ? ELSE uid END,
+        douyin_id=CASE WHEN ?<>'' THEN ? ELSE douyin_id END,
+        dy_nickname=NULL, dy_signature='', dy_like_count=0, dy_follower_count=0, dy_following_count=0,
+        dy_work_count=?, last_aweme_id=?, dy_synced_at=NULL
+      WHERE id=?`)
+      .run(fileUid, fileUid, fileDouyinId, fileDouyinId, fileWorkCount, fileLastId, a.id);
+
+    const nextSec = secValid ? fileSec : a.sec_uid;
+    const nextUid = uidValid ? fileUid : a.uid;
+    this.auditAuthor(a.id, secChanged ? 'rebind-sec' : 'identity-reconcile', {
+      field: 'sec_uid|uid|douyin_id',
+      old: `${a.sec_uid || ''}|${a.douyin_id || ''}|${a.uid || ''}`,
+      next: `${nextSec || ''}|${fileDouyinId || a.douyin_id || ''}|${nextUid || ''}`,
+      source: 'author-info-txt',
+      detail: '采集前按本地 作者信息.txt 校正 UID/SEC_UID，并清空旧实时资料缓存；本地作品不删除。',
+    });
+    return { changed: true, secUid: nextSec, uid: nextUid };
+  }
+
   async verifyAuthorIdentity(a, dy) {
-    if (!a || !a.sec_uid) return { ok: true };
-    const row = this.db.prepare(`SELECT id,name,alias,dy_nickname,sec_uid,douyin_id,uid,work_count
+    if (!a) return { ok: true };
+    let row = this.db.prepare(`SELECT id,name,alias,dy_nickname,dir_rel,sec_uid,douyin_id,uid,work_count
       FROM author WHERE id=?`).get(a.id) || a;
-    const prof = await Promise.race([dy.profile(row.sec_uid).catch(() => null), new Promise((r) => setTimeout(() => r(null), 15000))]);
-    // 资料接口失败/风控时不阻断：SEC 本身和本地文件仍在，避免网络抖动导致整批作者无法采集。
-    if (!prof || !prof.nickname || (prof.secUid && prof.secUid !== row.sec_uid)) return { ok: true, profile: prof, uncertain: true };
 
-    const names = [row.name, row.alias, row.dy_nickname].filter(Boolean).map(normAuthorKey);
-    const pn = normAuthorKey(prof.nickname);
-    const nameMatch = !!(pn && names.some((n) => n && (n === pn || (n.length >= 2 && (pn.includes(n) || n.includes(pn))))));
-
-    const storedDouyinId = String(row.douyin_id || '').trim();
-    const profileDouyinId = String(prof.douyinId || '').trim();
-    const storedUid = String(row.uid || '').trim();
-    const profileUid = String(prof.uid || '').trim();
-    const idMatch = (storedDouyinId && profileDouyinId && storedDouyinId === profileDouyinId)
-      || (storedUid && profileUid && storedUid === profileUid);
-    const idConflict = (storedDouyinId && profileDouyinId && storedDouyinId !== profileDouyinId)
-      || (storedUid && profileUid && storedUid !== profileUid);
-
-    let sameVotes = 0;
-    let foreignVotes = 0;
-    let unknownVotes = 0;
-    let actualNick = '';
-    let foreignSec = '';
-    // 抖音号/UID 已冲突时不必再刷作品详情；昵称命中且 ID 不冲突也直接通过，减少接口请求。
-    if (!idConflict && !idMatch && !nameMatch) {
-      const cands = this.db.prepare(`SELECT douyin_id FROM work
-        WHERE author_id=? AND douyin_id<>'' ORDER BY mtime DESC LIMIT 3`).all(row.id);
-      for (const c of cands) {
-        const d = await Promise.race([dy.detail(c.douyin_id).catch(() => null), new Promise((r) => setTimeout(() => r(null), 12000))]);
-        if (d && d.secUid) {
-          if (d.secUid === row.sec_uid) { sameVotes++; actualNick = d.nickname || prof.nickname || ''; }
-          else { foreignVotes++; actualNick = d.nickname || actualNick; foreignSec = d.secUid; }
-          if (sameVotes > 0 || foreignVotes >= 2) break;
-        } else {
-          unknownVotes++;
-        }
-        await new Promise((r) => setTimeout(r, 450));
+    if (a.id) {
+      const local = await this.reconcileIdentityFromInfoFile(a.id).catch((e) => ({ error: e.message }));
+      if (local && local.error) {
+        return { ok: false, reason: `本地 作者信息.txt 身份校正失败：${local.error}`, secUid: row.sec_uid };
+      }
+      if (local && local.changed) {
+        row = this.db.prepare(`SELECT id,name,alias,dy_nickname,dir_rel,sec_uid,douyin_id,uid,work_count
+          FROM author WHERE id=?`).get(a.id);
       }
     }
 
-    const bindAudit = this.db.prepare(`SELECT source FROM author_audit
-      WHERE author_id=? AND new_value=? AND result='ok'
-        AND action IN ('bind-sec','rebind-sec','verify-sec','excel-verify')
-      ORDER BY at DESC LIMIT 1`).get(row.id, row.sec_uid);
-    const explicitBinding = !!(bindAudit && bindAudit.source);
-    const localConflict = idConflict || (foreignVotes >= 2 && sameVotes === 0);
-    const positiveMatch = idMatch || sameVotes > 0 || nameMatch;
-    const noLocalWorks = !Number(row.work_count || 0);
+    if (!row.sec_uid) return { ok: true, secUid: row.sec_uid, uid: row.uid, missingSec: true };
+    const prof = await Promise.race([dy.profile(row.sec_uid).catch(() => null), new Promise((r) => setTimeout(() => r(null), 15000))]);
+    // 资料接口失败/风控时不阻断翻页：下载层仍会逐条校验作品 SEC，避免网络抖动导致完全不能采集。
+    if (!prof || !prof.nickname) return { ok: true, profile: prof, uncertain: true, secUid: row.sec_uid, uid: row.uid };
 
-    if (!localConflict && (positiveMatch || explicitBinding || noLocalWorks)) {
-      this.applyAuthorProfile(row.id, prof, nameMatch ? 'verify' : 'verify-rename');
-      return {
-        ok: true,
-        profile: prof,
-        renamed: !nameMatch,
-        uncertain: !positiveMatch && !noLocalWorks,
-        evidence: { idMatch, sameVotes, foreignVotes, unknownVotes, explicitBinding: !!bindAudit, noLocalWorks },
-      };
+    const profileSec = String(prof.secUid || '').trim();
+    const storedUid = String(row.uid || '').trim();
+    const profileUid = String(prof.uid || '').trim();
+    const storedDouyinId = String(row.douyin_id || '').trim();
+    const profileDouyinId = String(prof.douyinId || '').trim();
+    const uidMatch = !!(storedUid && profileUid && storedUid === profileUid);
+    const uidConflict = !!(storedUid && profileUid && storedUid !== profileUid);
+    const secConflict = !!(profileSec && profileSec !== String(row.sec_uid));
+    const douyinChanged = !!(storedDouyinId && profileDouyinId && storedDouyinId !== profileDouyinId);
+
+    if (secConflict || uidConflict) {
+      const reason = secConflict
+        ? `SEC_UID 硬冲突：本地/作者信息.txt 为「${String(row.sec_uid).slice(0, 24)}…」，接口当前为「${profileSec.slice(0, 24)}…」（${prof.nickname || '未知'}）。已停止采集；请核对作者信息.txt 或使用正确主页链接手动绑定。`
+        : `UID 硬冲突：本地/作者信息.txt 为「${storedUid}」，接口当前为「${profileUid}」（${prof.nickname || '未知'}）。昵称或抖音号相似也不能视为同一账号，已停止下载；请核对后手动绑定。`;
+      this.auditAuthor(row.id, 'identity-mismatch', {
+        field: secConflict ? 'sec_uid' : 'uid',
+        old: secConflict ? row.sec_uid : storedUid,
+        next: secConflict ? profileSec : profileUid,
+        source: 'verify:uid-sec-local-file',
+        result: 'blocked',
+        detail: reason,
+      });
+      return { ok: false, reason, profile: prof, secUid: row.sec_uid, uid: row.uid };
     }
 
-    let reason;
-    if (idConflict) {
-      reason = `作者身份不一致：抖音号/UID 与本地记录冲突。接口当前为「${prof.nickname}」（抖音号 ${profileDouyinId || profileUid || '未知'}），本地记录为「${storedDouyinId || storedUid || '未知'}」；已停止采集以防串号，请用正确主页链接重新绑定。`;
-    } else if (foreignVotes > 0) {
-      reason = `作者身份不一致：SEC_UID 当前指向「${prof.nickname}」，但抽样本地作品反查属于「${actualNick || '其他作者'}」；已停止采集以防串号。若作者只是改名，请用项目 Excel/主页链接重新核对 SEC_UID。`;
-    } else {
-      reason = `作者昵称已变为「${prof.nickname}」，但抖音号/UID、本地作品详情暂时无法完成交叉确认；已停止本次采集。请检查登录/风控后重试，或用项目 Excel/正确主页链接重新绑定（不会删除本地作品）。`;
+    const saved = this.applyAuthorProfile(row.id, prof, uidMatch ? 'verify-uid' : 'verify-sec');
+    if (!saved.ok) {
+      return { ok: false, reason: saved.error, profile: prof, secUid: row.sec_uid, uid: row.uid };
     }
-    this.auditAuthor(row.id, 'identity-mismatch', {
-      field: 'sec_uid', old: row.sec_uid, next: prof.secUid || row.sec_uid, source: 'verify', result: 'blocked',
-      detail: `${reason} | votes same=${sameVotes} foreign=${foreignVotes} unknown=${unknownVotes} explicit=${explicitBinding ? bindAudit.source : ''}`,
-    });
-    return { ok: false, reason, profile: prof };
+    return {
+      ok: true,
+      profile: prof,
+      secUid: row.sec_uid,
+      uid: profileUid || storedUid,
+      renamed: false,
+      evidence: { uidMatch, secMatch: !profileSec || profileSec === row.sec_uid, douyinChanged },
+    };
   }
 
   // ---------- 存储分析 ----------

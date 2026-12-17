@@ -1512,6 +1512,7 @@ app.whenReady().then(async () => {
         try {
           const chk = await verifyAuthorBinding(a);
           if (!chk.ok) { failed++; errors.push(`${a.name}：${chk.reason || '身份核验失败'}`); continue; }
+          if (chk.secUid) a.sec_uid = chk.secUid;
           let posts = null;
           try {
             posts = await Promise.race([
@@ -1598,14 +1599,11 @@ app.whenReady().then(async () => {
         const a = authors[i];
         emit(i, a.name);
         try {
-          const prof = await Promise.race([
-            dy.profile(a.sec_uid),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('资料请求超时')), 15000)),
-          ]);
+          const chk = await verifyAuthorBinding(a);
+          if (!chk.ok) throw new Error(chk.reason || '身份核验失败');
+          if (chk.secUid) a.sec_uid = chk.secUid;
+          const prof = chk.profile;
           if (!prof || !prof.nickname) throw new Error('资料为空，可能需要登录或触发风控');
-          if (prof.secUid && prof.secUid !== a.sec_uid) throw new Error('返回 SEC_UID 与当前作者不一致');
-          const wr = lib.applyAuthorProfile(a.id, prof, 'bulk-profile');
-          if (!wr.ok) throw new Error(wr.error || '写入失败');
           updated++;
           riskStreak = 0;
           lib.ensureAvatar(a.id).catch(() => { });
@@ -2632,20 +2630,21 @@ app.whenReady().then(async () => {
               recordAuthor(authorName, 'fail', chk.reason);
               return;
             }
+            if (chk.secUid) t.secUid = chk.secUid;
           }
         } else if (dirHint && t.secUid) {
           // 链接采集落到已有作者目录时，也必须确认链接账号就是这个目录的作者
           const da = lib.db.prepare('SELECT id,name,alias,dy_nickname,sec_uid,douyin_id,uid FROM author WHERE dir_rel=? OR name=? LIMIT 1').get(dirHint, dirHint);
           if (da) {
             const chk = await verifyAuthorBinding(da);
-            const prof = chk.profile || await dy.profile(t.secUid).catch(() => null);
+            const boundSec = chk.secUid || da.sec_uid;
+            const prof = chk.profile || null;
             profileWorkCount = prof && Number(prof.workCount) || null;
-            const nk = normKey(prof && prof.nickname);
-            const localKeys = [da.name, da.alias].filter(Boolean).map(normKey);
-            const dirMatch = nk && localKeys.some((k) => k && (k === nk || (k.length >= 3 && nk.includes(k))));
-            if (!chk.ok || (da.sec_uid && da.sec_uid !== t.secUid) || (prof && prof.nickname && !dirMatch)) {
-              const reason = !chk.ok ? chk.reason : `主页「${(prof && prof.nickname) || ''}」与目标作者目录「${da.name}」不一致，已停止采集`;
-              lib.auditAuthor(da.id, 'collect-blocked', { field: 'sec_uid', old: da.sec_uid || '', next: t.secUid, source: 'collect:link', result: 'blocked', detail: reason });
+            if (!chk.ok || (boundSec && t.secUid && boundSec !== t.secUid)) {
+              const reason = !chk.ok
+                ? chk.reason
+                : `链接 SEC_UID 与本地/作者信息.txt 绑定「${da.name}」不一致，已停止采集；昵称相似不能作为改绑依据。`;
+              lib.auditAuthor(da.id, 'collect-blocked', { field: 'sec_uid', old: boundSec || '', next: t.secUid, source: 'collect:link', result: 'blocked', detail: reason });
               push({ target: t.raw || authorName, ok: false, author: authorName, reason });
               recordAuthor(authorName, 'fail', reason);
               return;
