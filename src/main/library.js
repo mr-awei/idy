@@ -292,10 +292,12 @@ class Library {
       comments: one('SELECT COUNT(*) n FROM comment'),
       favs: one('SELECT COUNT(*) n FROM fav'),
       trash: one("SELECT COUNT(*) n FROM work WHERE status='trash'"),
+      missing: one("SELECT COUNT(*) n FROM work WHERE status='missing'"),
       bytes: this.db.prepare("SELECT COALESCE(SUM(size),0) s FROM work WHERE status='ok'").get().s,
       root: this.sourceRoot,
       rootExists: !!(this.sourceRoot && fs.existsSync(this.sourceRoot)),
       lastScan: this.meta('last_scan'),
+      lastReconcile: this.meta('last_reconcile'),
       dbPath: this.dbPath
     };
   }
@@ -3079,6 +3081,56 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
     return { ok: true, kind };
   }
 
+  // ---------- 文件存在性对账 ----------
+  // 用户可能直接在资源管理器删除/移动文件。只改状态，不删数据库历史；文件重新出现或全量扫描后可恢复。
+  async reconcileFiles() {
+    if (!this.sourceRoot || !fs.existsSync(this.sourceRoot)) {
+      return { ok: false, error: '素材根目录不存在或磁盘未连接，未标记任何作品（避免移动硬盘掉线时误隐藏）' };
+    }
+    const rows = this.db.prepare("SELECT id, abs_path, kind, author_name, status FROM work WHERE status IN ('ok','missing')").all();
+    const markMissing = [];
+    const markOk = [];
+    const examples = [];
+
+    for (let i = 0; i < rows.length; i += 200) {
+      const batch = rows.slice(i, i + 200);
+      const flags = await Promise.all(batch.map((r) => {
+        if (!r.abs_path) return Promise.resolve(false);
+        // 图集记录指向第一张图；用户删单张图时不应隐藏整个图集，只判断图集目录是否还在。
+        const target = r.kind === 'album' ? path.dirname(r.abs_path) : r.abs_path;
+        return fsp.access(target, fs.constants.F_OK).then(() => true).catch(() => false);
+      }));
+      for (let k = 0; k < batch.length; k++) {
+        const r = batch[k];
+        if (!flags[k] && r.status === 'ok') {
+          markMissing.push(r.id);
+          if (examples.length < 20) examples.push({ id: r.id, author: r.author_name, path: r.abs_path });
+        } else if (flags[k] && r.status === 'missing') {
+          markOk.push(r.id);
+        }
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+
+    const runIds = (ids, sql) => {
+      const stmt = this.db.prepare(sql);
+      for (const id of ids) stmt.run(id);
+    };
+    if (markMissing.length) runIds(markMissing, "UPDATE work SET status='missing' WHERE id=?");
+    if (markOk.length) runIds(markOk, "UPDATE work SET status='ok' WHERE id=?");
+    if (markMissing.length || markOk.length) this.refreshCounts();
+    this.meta('last_reconcile', new Date().toISOString());
+    this.storageCache = null;
+    return {
+      ok: true,
+      checked: rows.length,
+      missing: markMissing.length,
+      restored: markOk.length,
+      examples,
+      at: Date.now(),
+    };
+  }
+
   // ---------- 数据体检 ----------
   async healthCheck() {
     const rows = this.db.prepare("SELECT id, abs_path, author_name, kind, size FROM work WHERE status='ok'").all();
@@ -3127,7 +3179,7 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
       trash: this.db.prepare("SELECT COUNT(*) n FROM work WHERE status='trash'").get().n,
       needsRescan: this.meta('needs_rescan') === '1',
       tips: [
-        missing ? `${missing} 个索引文件在磁盘上不存在，建议重建索引` : '',
+        missing ? `${missing} 个索引文件在磁盘上不存在，可在本页隐藏失效记录，或重建索引重新扫描` : '',
         emptyAlbum ? `${emptyAlbum} 个图集体积被记成 0，建议重算图集体积` : '',
         orphanImages ? `${orphanImages} 条图集图片记录没有对应作品，建议清理` : '',
         noThumb ? `${noThumb} 条视频还没有封面，可运行缩略图预热` : '',

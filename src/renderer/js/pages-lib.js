@@ -135,6 +135,7 @@ async function renderSettings() {
         <div class="set-group-t">扫描与监听</div>
         <div class="panel">
           <div class="panel-row"><span class="k">扫描进度</span><span class="v" id="scanProgVal">空闲</span><span class="acts"><button class="btn sm" id="scanIncBtn">增量更新</button><button class="btn sm ghost" id="rebuildBtn">全量重建</button><button class="btn sm ghost hidden" id="scanCancelBtn">取消扫描</button></span></div>
+          <div class="panel-row"><span class="k">文件对账<small>资源管理器删除或移动后，隐藏失效作品；切回窗口也会自动校对</small></span><span class="v" id="reconcileVal">${s.missing ? `${fmtCount(s.missing)} 条失效已隐藏` : '无失效记录'}${s.lastReconcile ? ` · 上次 ${new Date(s.lastReconcile).toLocaleString()}` : ''}</span><span class="acts"><button class="btn sm ghost" id="reconcileBtn">刷新文件状态</button></span></div>
           <div class="panel-row"><span class="k">自动重扫<small>每 30 分钟增量检查新文件</small></span><span class="v" id="autoVal">--</span><span class="acts">${sw('autoBtn', false)}</span></div>
           <div class="panel-row"><span class="k">文件监听<small>素材变化后 2.5 秒内增量入库</small></span><span class="v" id="watchVal">--</span><span class="acts">${sw('watchBtn', false)}</span></div>
           <div class="panel-row"><span class="k">缩略图预热<small>给缺封面的视频补抽帧封面</small></span><span class="v" id="thumbVal">未运行</span><span class="acts"><button class="btn sm ghost" id="thumbBtn">开始预热</button><button class="btn sm ghost hidden" id="thumbStopBtn">停止</button></span></div>
@@ -542,6 +543,37 @@ async function renderSettings() {
     if (scanBusy) return;
     if (!confirm('重建索引会重新扫描素材目录，期间可继续浏览。继续？')) return;
     runManualScan('full', '已开始重建索引');
+  };
+  $('#reconcileBtn').onclick = async () => {
+    const btn = $('#reconcileBtn');
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    const oldText = btn.textContent;
+    btn.textContent = '校对中…';
+    let r = null;
+    try {
+      r = await window.idy.reconcileFiles();
+      if (r && r.ok === false) {
+        toast(r.error || '文件校对未执行');
+        return;
+      }
+      if (r && r.skipped) {
+        toast(r.reason || '扫描或校对正在进行中');
+        return;
+      }
+      toast(`文件校对完成：检查 ${fmtCount(r.checked || 0)} 条，隐藏失效 ${fmtCount(r.missing || 0)} 条，恢复 ${fmtCount(r.restored || 0)} 条`);
+      await refreshState();
+      // 移动/改名后的文件需要重新走增量扫描建立新路径；删除记录已先被隐藏。
+      if (!scanBusy) runManualScan('incremental', '正在增量刷新移动或新增的文件…');
+      else if (location.hash === '#/settings' && $('#scanProgVal')) renderRoute();
+    } catch (e) {
+      toast('文件校对失败：' + e.message);
+    } finally {
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = oldText;
+      }
+    }
   };
   const showAuto = async () => {
     const r = await window.idy.autoScan().catch(() => null);

@@ -58,6 +58,9 @@ let coverRunning = false;
 let watcher = null;
 let watchTimer = 0;
 let watchLastRun = 0;
+let reconciling = false;
+let lastAutoReconcileAt = 0;
+let focusReconcileTimer = 0;
 
 // 单实例：两个进程同时写同一个 SQLite 会互相锁死，抖音窗口也会互相打断
 if (!app.requestSingleInstanceLock()) {
@@ -393,7 +396,10 @@ function createWindow() {
   }
   // 主窗口被激活时，系统会把从属窗口按创建顺序抬起来，画面窗口可能盖住浮层窗口，
   // 这里立刻把浮层重新压到最上层，否则第二次进播放器就没法点画面了
-  win.on('focus', () => { if (mpv) mpv.raiseOverlay(); });
+  win.on('focus', () => {
+    if (mpv) mpv.raiseOverlay();
+    scheduleFocusReconcile();
+  });
   // 主窗口最小化时，画面窗口和浮层窗口要跟着收起来：
   // 它们是从属窗口，正常会被系统一起隐藏，但浮层是透明窗口，
   // 一旦留在屏幕上就会挡住整块区域、还一直吞鼠标。恢复时再放回去。
@@ -506,6 +512,36 @@ async function startScan(sender, mode = 'full') {
   } finally {
     scanning = false;
   }
+}
+
+async function runReconcile({ auto = false } = {}) {
+  if (reconciling || scanning || !lib) {
+    return { ok: false, skipped: true, reason: scanning ? '扫描进行中' : '校对进行中' };
+  }
+  if (!lib.sourceRoot || !fs.existsSync(lib.sourceRoot)) {
+    return { ok: false, error: '素材根目录不存在或磁盘未连接，未标记缺失' };
+  }
+  reconciling = true;
+  try {
+    const r = await lib.reconcileFiles();
+    if (r.ok && (r.missing || r.restored)) {
+      broadcast('library:reloaded', { at: Date.now(), reason: 'reconcile', auto, ...r });
+    }
+    return r;
+  } finally {
+    reconciling = false;
+  }
+}
+
+function scheduleFocusReconcile() {
+  if (!lib || lib.meta('auto_reconcile') === '0') return;
+  clearTimeout(focusReconcileTimer);
+  focusReconcileTimer = setTimeout(() => {
+    const now = Date.now();
+    if (now - lastAutoReconcileAt < 30 * 1000) return;
+    lastAutoReconcileAt = now;
+    runReconcile({ auto: true }).catch((e) => logError('reconcile', e));
+  }, 1200);
 }
 
 async function syncAll(sender) {
@@ -747,6 +783,7 @@ app.whenReady().then(async () => {
   rpc('scan:start', (e, mode) => startScan(e.sender, mode === 'incremental' ? 'incremental' : 'full'));
   rpc('scan:cancel', () => { lib.cancelScan(); return true; });
   rpc('scan:status', () => ({ scanning, progress: lib.scanProgress, stats: lib.stats() }));
+  rpc('files:reconcile', () => runReconcile({ auto: false }));
 
   // ---------- 素材根目录 ----------
   rpc('settings:sourceRoot', () => ({ sourceRoot: lib.sourceRoot, exists: !!(lib.sourceRoot && fs.existsSync(lib.sourceRoot)) }));
@@ -3191,6 +3228,12 @@ app.whenReady().then(async () => {
         })
         .catch((e) => logError('backfillAuthors', e));
     }, 800);
+    setTimeout(() => {
+      const last = Date.parse(lib.meta('last_reconcile') || '');
+      if (!Number.isFinite(last) || Date.now() - last > 6 * 3600 * 1000) {
+        runReconcile({ auto: true }).catch((e) => logError('reconcile', e));
+      }
+    }, 5000);
   }
 
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });

@@ -49,6 +49,7 @@ contextBridge.exposeInMainWorld('idy', {
   scan: (mode) => ipcRenderer.invoke('scan:start', mode),
   scanStatus: () => ipcRenderer.invoke('scan:status'),
   scanCancel: () => ipcRenderer.invoke('scan:cancel'),
+  reconcileFiles: () => ipcRenderer.invoke('files:reconcile'),
   sourceRoot: () => ipcRenderer.invoke('settings:sourceRoot'),
   chooseSourceRoot: () => ipcRenderer.invoke('settings:chooseSourceRoot'),
   repairList: () => ipcRenderer.invoke('repair:list'),

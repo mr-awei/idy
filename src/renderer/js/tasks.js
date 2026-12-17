@@ -135,8 +135,10 @@ window.idy.onLibraryReloaded((p) => {
   // 播放中只刷新后台数据，不重建页面，否则原生画面会闪一下
   if (!playerWork) renderRoute();
   if (p && p.reason === 'cache') toast('缓存已清理，正在重新加载');
-  else if (p && p.snapshot) toast('已恢复备份，当前库已存为 ' + p.snapshot);
-  else toast('数据已重新加载');
+  else if (p && p.reason === 'reconcile' && p.auto) {
+    toast(p.missing ? `已自动隐藏 ${p.missing} 条外部删除或移动的作品` : '文件状态已自动恢复');
+  } else if (p && p.snapshot) toast('已恢复备份，当前库已存为 ' + p.snapshot);
+  else if (p && p.reason !== 'reconcile') toast('数据已重新加载');
 });
 
 async function renderRoute() {

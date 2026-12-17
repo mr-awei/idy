@@ -456,7 +456,7 @@ async function renderHealth() {
           <div class="hc-row"><span class="k">数据库完整性</span><span class="v">${bad(h.integrity !== 'ok', h.integrity)}</span></div>
           <div class="hc-row"><span class="k">最近扫描</span><span class="v">${esc(h.lastScan || '尚未扫描')} · 扫描记录 ${h.scanRuns} 条</span><span class="acts"><button class="btn sm ghost" data-hcfix="prune">清理旧记录</button></span></div>
           <div class="hc-row"><span class="k">WAL</span><span class="v">${fmtBytes(h.walSize)}</span><span class="acts"><button class="btn sm ghost" data-hcfix="maintenance">数据库维护</button></span></div>
-          <div class="hc-row"><span class="k">索引文件缺失</span><span class="v">${bad(h.missing, h.missing ? h.missing + ' 条（路径不存在）' : '全部正常')}</span><span class="acts"><button class="btn sm ghost" id="hcRescan">重建索引</button></span></div>
+          <div class="hc-row"><span class="k">索引文件缺失</span><span class="v">${bad(h.missing, h.missing ? h.missing + ' 条（路径不存在）' : '全部正常')}</span><span class="acts">${h.missing ? '<button class="btn sm ghost" id="hcReconcile">隐藏失效记录</button>' : ''}<button class="btn sm ghost" id="hcRescan">重建索引</button></span></div>
           <div class="hc-row"><span class="k">图集体积</span><span class="v">${bad(h.emptyAlbum, h.emptyAlbum ? h.emptyAlbum + ' 个体积为 0' : '正常')}</span><span class="acts"><button class="btn sm ghost" data-hcfix="albumSizes">重算体积</button></span></div>
           <div class="hc-row"><span class="k">孤儿图集记录</span><span class="v">${bad(h.orphanImages, h.orphanImages ? h.orphanImages + ' 条' : '正常')}</span><span class="acts"><button class="btn sm ghost" data-hcfix="orphans">清理</button></span></div>
           <div class="hc-row"><span class="k">视频封面</span><span class="v">${bad(h.noThumb, h.noThumb ? h.noThumb + ' 条没有封面' : '全部有封面')}</span><span class="acts"><button class="btn sm ghost" data-hcfix="thumbs">重新获取封面</button></span></div>
@@ -489,6 +489,16 @@ async function renderHealth() {
     const r = await window.idy.scan('full').catch((e) => ({ error: e.message }));
     if (r && r.started === false) toast(r.reason || '扫描已在进行中');
     else if (r && r.error) toast('重建失败：' + r.error);
+    renderHealth();
+  };
+  const hcReconcile = $('#hcReconcile');
+  if (hcReconcile) hcReconcile.onclick = async () => {
+    hcReconcile.disabled = true;
+    hcReconcile.textContent = '校对中…';
+    const r = await window.idy.reconcileFiles().catch((e) => ({ ok: false, error: e.message }));
+    if (r && r.ok === false) toast(r.error || '文件校对未执行');
+    else if (r && r.skipped) toast(r.reason || '扫描进行中，请稍后');
+    else toast(`已隐藏 ${r.missing || 0} 条失效记录，恢复 ${r.restored || 0} 条`);
     renderHealth();
   };
   $('#hcRepair').onclick = () => { location.hash = '#/repair'; };
