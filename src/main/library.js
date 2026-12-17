@@ -610,25 +610,45 @@ class Library {
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET name=excluded.name, dir_rel=excluded.dir_rel,
           avatar_path=COALESCE(excluded.avatar_path, author.avatar_path),
-          uid=COALESCE(NULLIF(author.uid,''), excluded.uid),
-          douyin_id=COALESCE(NULLIF(author.douyin_id,''), excluded.douyin_id),
-          signature=CASE WHEN length(author.signature)>0 THEN author.signature ELSE excluded.signature END,
-          sec_uid=COALESCE(NULLIF(author.sec_uid,''), excluded.sec_uid),
-          avatar_url=COALESCE(NULLIF(author.avatar_url,''), excluded.avatar_url),
+          uid=COALESCE(NULLIF(excluded.uid,''), author.uid),
+          douyin_id=COALESCE(NULLIF(excluded.douyin_id,''), author.douyin_id),
+          signature=CASE WHEN excluded.signature<>'' THEN excluded.signature ELSE author.signature END,
+          sec_uid=COALESCE(NULLIF(excluded.sec_uid,''), author.sec_uid),
+          avatar_url=COALESCE(NULLIF(excluded.avatar_url,''), author.avatar_url),
           work_count=excluded.work_count, like_count=excluded.like_count,
           follower_count=excluded.follower_count, following_count=excluded.following_count,
           dy_work_count=CASE WHEN author.dy_synced_at IS NOT NULL THEN author.dy_work_count ELSE excluded.dy_work_count END,
           last_aweme_id=CASE WHEN author.dy_synced_at IS NOT NULL THEN author.last_aweme_id ELSE excluded.last_aweme_id END,
           last_at=excluded.last_at`);
+      const resetDyProfileOnIdentityChange = db.prepare(`UPDATE author
+        SET dy_nickname=NULL, dy_signature='', dy_like_count=0, dy_follower_count=0, dy_following_count=0,
+          dy_work_count=?, last_aweme_id=?, dy_synced_at=NULL WHERE id=?`);
       for (const a of authors) {
         const o = oldAuthors.get(a.id) || {};
         const avatarPath = a.avatar_path || (o.avatar_path && fs.existsSync(o.avatar_path) ? o.avatar_path : null);
+        const nextSec = a.sec_uid || o.sec_uid || '';
+        const nextUid = a.uid || o.uid || '';
+        const nextDouyinId = a.douyin_id || o.douyin_id || '';
+        const secChanged = !!(o.sec_uid && nextSec && o.sec_uid !== nextSec);
+        const uidChanged = !!(o.uid && nextUid && String(o.uid) !== String(nextUid));
+        const douyinChanged = !!(o.douyin_id && nextDouyinId && String(o.douyin_id) !== String(nextDouyinId));
+        const identityChanged = secChanged || uidChanged || douyinChanged;
         insKA.run(a.id);
         insA.run(a.id, a.name, a.dir_rel, avatarPath,
-          a.uid || o.uid || '', a.douyin_id || o.douyin_id || '', a.signature || o.signature || '',
+          nextUid, nextDouyinId, a.signature || o.signature || '',
           0, a.like_count || o.like_count || 0, a.follower_count || o.follower_count || 0, a.following_count || o.following_count || 0,
-          a.sec_uid || o.sec_uid || '', a.avatar_url || o.avatar_url || '',
+          nextSec, a.avatar_url || o.avatar_url || '',
           a.dy_work_count || o.dy_work_count || 0, a.last_aweme_id || o.last_aweme_id || '', a.last_at);
+        if (identityChanged) {
+          resetDyProfileOnIdentityChange.run(Number(a.dy_work_count) || 0, a.last_aweme_id || '', a.id);
+          this.auditAuthor(a.id, secChanged ? 'rebind-sec' : 'identity-reconcile', {
+            field: 'sec_uid|uid|douyin_id',
+            old: `${o.sec_uid || ''}|${o.douyin_id || ''}|${o.uid || ''}`,
+            next: `${nextSec}|${nextDouyinId}|${nextUid}`,
+            source: 'author-info-txt',
+            detail: '扫描作者信息.txt 校正身份，并清空上一绑定的抖音资料缓存；本地作品不删除。',
+          });
+        }
         await tick();
       }
 
