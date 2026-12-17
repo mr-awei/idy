@@ -1526,8 +1526,7 @@ app.whenReady().then(async () => {
           }
           if (!posts || !Array.isArray(posts.items)) { failed++; continue; }
           const fresh = posts.items.filter((w) => {
-            if (!w.awemeId) return false;
-            if (w.secUid && a.sec_uid && w.secUid !== a.sec_uid) return false;
+            if (!w.awemeId || !w.secUid || w.secUid !== a.sec_uid) return false;
             const had = lib.db.prepare('SELECT 1 FROM work WHERE douyin_id=?').get(w.awemeId);
             return !had;
           });
@@ -1537,7 +1536,7 @@ app.whenReady().then(async () => {
             for (const w of fresh.slice(0, 5)) {
               if (catchUpStop) break;
               const full = { ...w, nickname: a.name, authorName: a.name };
-              try { await lib.downloadAweme(full, () => { }, { expectedSecUid: a.sec_uid }); downloaded++; }
+              try { await lib.downloadAweme(full, () => { }, { expectedSecUid: a.sec_uid, requireAuthorMatch: true }); downloaded++; }
               catch (err) { failed++; if (errors.length < 8) errors.push(`${a.name}：${err.message || '下载失败'}`); }
             }
           }
@@ -1765,7 +1764,8 @@ app.whenReady().then(async () => {
         const res = await lib.downloadAweme(item, () => { }, {
           group: '', dirRel, tpl: st.tpl, descLen: st.descLen, strip: st.strip,
           setFileTime: st.setFileTime, cover: st.cover, music: st.music,
-          expectedSecUid: item.secUid && expectedSecUid ? expectedSecUid : '',
+          expectedSecUid,
+          requireAuthorMatch: !!expectedSecUid,
         });
         recentUpdate(entry, { status: 'done', file: (res && res.file) || entry.file || '', reason: '' });
         success++;
@@ -2548,14 +2548,14 @@ app.whenReady().then(async () => {
     };
 
     // 单条下载：网络抖动重试 N 次；「没有可用地址」这类是作品本身的问题，不重试
-    const downloadOne = async (item, dir, expectedSecUid = '') => {
+    const downloadOne = async (item, dir, expectedSecUid = '', requireAuthorMatch = false) => {
       let lastErr = null;
       for (let attempt = 0; attempt < st.retries; attempt++) {
         try {
           return await lib.downloadAweme(item, () => { }, {
             group, dirRel: dir.dirRel, tpl: st.tpl, descLen: st.descLen, strip: st.strip,
             setFileTime: st.setFileTime, cover: st.cover, music: st.music, year: dir.year, quarter: dir.quarter,
-            expectedSecUid,
+            expectedSecUid, requireAuthorMatch,
           });
         } catch (e) {
           lastErr = e;
@@ -2686,10 +2686,22 @@ app.whenReady().then(async () => {
           let pageFresh = 0, pageFailed = 0, pageExisting = 0;
           for (const it of p.items) {
             if (stopped()) break;
-            if (it.secUid && t.secUid && String(it.secUid) !== String(t.secUid)) {
-              failed++; downloadFailed++; authorFailed++; lastErrMsg = '接口返回了其他作者的作品，已丢弃';
-              push({ target: it.awemeId, ok: false, author: authorName, reason: lastErrMsg });
-              continue;
+            const itemSec = String(it.secUid || '').trim();
+            const targetSec = String(t.secUid || '').trim();
+            if (targetSec && (!itemSec || itemSec !== targetSec)) {
+              const reason = !itemSec
+                ? '接口作品未返回作者 SEC_UID，已停止该作者并拒绝落盘，防止风控异常时下载未知作品'
+                : `接口返回了其他作者的作品（${it.nickname || itemSec.slice(0, 16)}），已停止该作者并拒绝下载`;
+              failed++; downloadFailed++; authorFailed++; pageFailed++; lastErrMsg = reason;
+              listIncomplete = true; incompleteReason = reason; stopAuthor = true;
+              if (t.id) {
+                lib.auditAuthor(t.id, 'collect-identity-block', {
+                  field: 'work_sec_uid', old: targetSec, next: itemSec || '(empty)',
+                  source: 'collect:download-gate', result: 'blocked', detail: `${it.awemeId || ''} ${reason}`,
+                });
+              }
+              push({ target: it.awemeId, ok: false, author: authorName, reason });
+              break;
             }
             if (limit && fresh >= limit) { stopAuthor = true; break; }
             seen++; worksSeen++;
@@ -2707,7 +2719,7 @@ app.whenReady().then(async () => {
             const dir = dirFor(authorDirName, it);
             const entry = recentPush({ awemeId: it.awemeId, author: authorName, desc: it.desc || '', durationMs: it.durationMs || 0, status: 'downloading', reason: '', kind: isAlbumItem(it) ? 'album' : 'video', dir: dir.dirRel });
             try {
-              const res = await downloadOne(full, dir, t.secUid);
+              const res = await downloadOne(full, dir, t.secUid, true);
               downloaded++; fresh++; pageFresh++;
               if (diskIds) diskIds.add(String(it.awemeId));
               recentUpdate(entry, { status: 'done', file: res && res.file });
