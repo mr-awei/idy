@@ -453,13 +453,40 @@ async function renderCollect() {
       if (caRunning) refreshAuthors();
     }, 1200);
   };
+  const clearRecentPanel = async () => {
+    recentRows = [];
+    dlPicked.clear();
+    paintRecent();
+    await window.idy.collectRecentClear().catch(() => { });
+  };
+  const resetAuthorRunRows = (ids) => {
+    const set = new Set((ids || []).filter(Boolean));
+    for (const a of caItems) {
+      if (set.size && !set.has(a.id)) continue;
+      Object.assign(a, { status: 'wait', fresh: 0, skipped: 0, failed: 0, page: 0, reason: '' });
+    }
+    paintAuthors();
+  };
   let collectStarting = false;
   const startCollect = async (opts, tip) => {
     if (collectStarting) return;   // 连点按钮时不能重复发起采集
     collectStarting = true;
+    const targetIds = Array.isArray(opts.authorIds) && opts.authorIds.length
+      ? opts.authorIds
+      : caItems.filter(selectable).filter((a) => !opts.onlyPending || a.status !== 'done').map((a) => a.id);
+    caRunning = true;
+    $('#caStop').disabled = false;
+    $('#colState').textContent = '采集中…';
+    resetAuthorRunRows(targetIds);
+    await clearRecentPanel();
     try {
       const r = await window.idy.collectAll(opts).catch((e) => ({ ok: false, error: e.message }));
-      if (!r || !r.ok) return toast((r && r.error) || '启动失败');
+      if (!r || !r.ok) {
+        toast((r && r.error) || '启动失败');
+        await refreshAuthors();
+        await refreshRecent();
+        return;
+      }
       toast(tip(r));
       await refreshAuthors();
       await refreshRecent();
@@ -541,6 +568,7 @@ async function renderCollect() {
     if (btn.disabled) return;
     btn.disabled = true; btn.textContent = '采集中…';
     $('#collectSum').textContent = '采集中…';
+    await clearRecentPanel();
     try {
       const r = await window.idy.dyCollect({ text }).catch((err) => ({ ok: false, error: err.message }));
       if (!btn.isConnected) return;   // 已离开采集页，别再操作旧页面

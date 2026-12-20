@@ -2328,8 +2328,18 @@ app.whenReady().then(async () => {
   });
 
   // 采集列表全部作者的全部作品：后台顺序跑，跳过本地已有，按年/季存进各自现有目录
-  rpc('collect:all', (_e, opt = {}) => {
+  rpc('collect:all', async (_e, opt = {}) => {
     if (collectState.running) return { ok: false, error: '已有采集任务在进行中' };
+    const auth = await dy.authState({ force: true }).catch(() => null);
+    if (auth && (auth.invalid || auth.valid === false)) {
+      return {
+        ok: false,
+        authInvalid: true,
+        error: auth.invalid
+          ? '抖音登录态已失效：资料接口可能仍可访问，但作品列表会缺少最新作品。请重新登录后再采集。'
+          : '未登录抖音：作者作品列表会被游客降级并漏最新作品，请先登录后再采集。',
+      };
+    }
     const onlyPending = !!opt.onlyPending;
     const allow = Array.isArray(opt.authorIds) && opt.authorIds.length ? new Set(opt.authorIds) : null;
     const list = collectAuthorsList().filter((a) => a.secUid && a.dirRel && !a.blocked && !a.hidden);
@@ -2451,7 +2461,7 @@ app.whenReady().then(async () => {
     const skipExisting = st.skipExisting;
     const group = ['我的点赞', '我的收藏'].includes(opt.group) ? opt.group : '';
     if (targets.some((t) => t.type === 'author')) {
-      const auth = await dy.authState({ force: true }).catch(() => null);
+      const auth = await dy.authState().catch(() => null);
       if (auth && (auth.invalid || auth.valid === false)) {
         return {
           ok: false,
