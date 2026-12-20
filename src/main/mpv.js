@@ -142,12 +142,19 @@ class MpvEngine extends EventEmitter {
       '--keep-open=no',
       '--keepaspect-window=yes',
       '--background-color=#000000',
-      // 解码：硬解优先，失败自动回落；缓存拉大一点，来回拖时间条不卡
+      // 解码/渲染：硬解优先并使用高质量缩放；缓存拉大，在线流拖动更少等待。
       '--hwdec=auto-safe',
       '--vo=gpu',
+      '--profile=gpu-hq',
+      '--correct-downscaling=yes',
+      '--sigmoid-upscaling=yes',
+      '--deband=yes',
       '--cache=yes',
-      '--demuxer-max-bytes=256MiB',
-      '--demuxer-readahead-secs=20',
+      '--demuxer-max-bytes=512MiB',
+      '--demuxer-readahead-secs=60',
+      // 保留原始响度和动态范围；需要响度归一化时再做成可开关滤镜。
+      '--volume-max=100',
+      '--audio-normalize-downmix=no',
       // 键盘/鼠标全归渲染层，mpv 只当解码器
       '--osc=no',
       '--osd-level=0',
@@ -156,8 +163,6 @@ class MpvEngine extends EventEmitter {
       '--no-window-dragging',
       '--title=IDY 播放器',
       '--audio-client-name=IDY',
-      // 不同素材的原生响度差得很多：统一按 -16 LUFS 归一化，避免一条震耳一条听不见。
-      '--af=lavfi=[loudnorm=I=-16:LRA=11:TP=-1.5]',
       // 抖音点赞/收藏里的在线直链也走 mpv，带 referer 才能稳定取流。
       '--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36',
       '--http-header-fields=Referer: https://www.douyin.com/',
@@ -492,6 +497,11 @@ class MpvEngine extends EventEmitter {
     this.state.speed = v;
     this.command('set_property', 'speed', v);
     this.push(true);
+  }
+
+  frameStep(dir = 1) {
+    if (!this.started) return;
+    this.command(dir < 0 ? 'frame-back-step' : 'frame-step');
   }
 
   setVolume(v) {

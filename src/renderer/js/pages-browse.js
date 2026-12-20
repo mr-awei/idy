@@ -13,10 +13,12 @@ async function renderCollect() {
       <div class="cl-bar">
         <label><input id="clAllChk" type="checkbox" checked> 全选</label>
         <span class="muted" id="clPickSum">选中 0 / 0</span>
-        <button class="btn sm" id="caPick">采集选中</button>
-        <button class="btn sm ghost" id="caAll">增量采集全部</button>
-        <button class="btn sm ghost" id="caFull">全量补漏</button>
-        <button class="btn sm ghost" id="caPending">续采未完成</button>
+        <select class="select sm" id="caMode" title="采集模式">
+          <option value="incremental">增量追新</option>
+          <option value="pending">续采未完成</option>
+          <option value="full">全量补漏</option>
+        </select>
+        <button class="btn sm primary" id="caStart">采集全部</button>
         <button class="btn sm ghost" id="caStop" disabled>停止</button>
         <button class="btn sm ghost" id="caReset">重置状态</button>
         <span style="flex:1"></span>
@@ -66,6 +68,10 @@ async function renderCollect() {
   let caItems = [];
   let caRunning = false;
   const picked = new Set();
+  const caMode = () => {
+    const m = $('#caMode');
+    return m ? m.value : (localStorage.getItem('idy-ca-mode') || 'incremental');
+  };
   const dispName = (a) => a.alias || a.name;
   const selectable = (a) => !!(a.secUid && a.dirRel && !a.blocked && !a.hidden);
   const caDetail = (a) => {
@@ -96,8 +102,24 @@ async function renderCollect() {
       const runText = runPos >= 0 ? ` · 当前第 ${runPos + 1}/${visible.length} 位` : '';
       sum.textContent = `共 ${live.length} 位 · 可采 ${avail.length} · 屏蔽 ${blockedN}${deletedN ? ` · 已移除 ${deletedN}` : ''} · 完成 ${avail.filter((a) => a.status === 'done').length} · 失败 ${avail.filter((a) => a.status === 'fail').length}${runText}`;
     }
+    const pickedAvail = avail.filter((a) => picked.has(a.id));
     const ps = $('#clPickSum');
-    if (ps) ps.textContent = `选中 ${avail.filter((a) => picked.has(a.id)).length} / ${avail.length}`;
+    if (ps) ps.textContent = `选中 ${pickedAvail.length} / ${avail.length}`;
+    const mode = caMode();
+    const pendingAvail = (pickedAvail.length ? pickedAvail : avail).filter((a) => a.status !== 'done');
+    const startBtn = $('#caStart');
+    if (startBtn) {
+      const n = mode === 'pending' ? pendingAvail.length : (pickedAvail.length || avail.length);
+      const scope = pickedAvail.length ? '选中' : '全部';
+      const verb = mode === 'full' ? '全量补漏' : mode === 'pending' ? '续采' : '增量采集';
+      startBtn.textContent = `${verb}${scope} ${n}`;
+      startBtn.disabled = caRunning || !n;
+    }
+    const modeSel = $('#caMode');
+    if (modeSel) {
+      modeSel.value = mode;
+      modeSel.disabled = caRunning;
+    }
     const chk = $('#clAllChk');
     if (chk) chk.checked = avail.length > 0 && avail.every((a) => picked.has(a.id));
     const kw = '';
@@ -143,10 +165,6 @@ async function renderCollect() {
     if (first) for (const a of caItems) if (selectable(a)) picked.add(a.id);
     const ids = new Set(caItems.filter(selectable).map((a) => a.id));
     for (const id of [...picked]) if (!ids.has(id)) picked.delete(id);
-    $('#caAll').disabled = caRunning;
-    $('#caFull').disabled = caRunning;
-    $('#caPending').disabled = caRunning;
-    $('#caPick').disabled = caRunning;
     $('#caStop').disabled = !caRunning;
     const cs = $('#colState');
     if (cs) cs.textContent = caRunning ? '采集中…' : '空闲';
@@ -164,6 +182,10 @@ async function renderCollect() {
   $('#clAllChk').onchange = (e) => {
     picked.clear();
     if (e.target.checked) for (const a of caItems) if (selectable(a)) picked.add(a.id);
+    paintAuthors();
+  };
+  $('#caMode').onchange = () => {
+    try { localStorage.setItem('idy-ca-mode', $('#caMode').value); } catch { }
     paintAuthors();
   };
 
@@ -444,28 +466,41 @@ async function renderCollect() {
       ensurePoll();
     } finally { collectStarting = false; }
   };
-  $('#caAll').onclick = async () => {
-    const total = caItems.filter(selectable).length;
-    if (!total) return toast('采集列表里没有可采集的作者（需有 SEC_UID 且未被屏蔽）');
-    if (!confirm(`增量扫描全部 ${total} 位作者？\n\n· 从最新作品开始，连续 2 页都已下载就停止翻页\n· 已下载作品按作品 ID / 数据库 / 磁盘文件去重，不会重复下载\n· 更早历史或怀疑漏采时，可手动点「全量补漏」\n· 触发风控会自动熔断，避免继续消耗登录态`)) return;
-    startCollect({ onlyPending: false }, (r) => `已开始增量采集 ${r.started} 位作者`);
+  $('#caStart').onclick = async () => {
+    const avail = caItems.filter(selectable);
+    if (!avail.length) return toast('采集列表里没有可采集的作者（需有 SEC_UID 且未被屏蔽）');
+    const selectedIds = avail.filter((a) => picked.has(a.id)).map((a) => a.id);
+    const allIds = avail.map((a) => a.id);
+    const mode = $('#caMode').value;
+    const scopeText = selectedIds.length ? `选中的 ${selectedIds.length} 位` : `全部 ${allIds.length} 位`;
+
+    if (mode === 'pending') {
+      const pendingIds = avail
+        .filter((a) => a.status !== 'done' && (!selectedIds.length || selectedIds.includes(a.id)))
+        .map((a) => a.id);
+      if (!pendingIds.length) return toast(selectedIds.length ? '选中的作者都已完成' : '没有未完成的作者');
+      if (!selectedIds.length && !confirm(`续采 ${pendingIds.length} 位未完成作者？\n\n会跳过已下载作品，并继续补齐未扫完的列表。`)) return;
+      return startCollect(
+        { authorIds: selectedIds.length ? selectedIds : undefined, onlyPending: true, fullScan: true },
+        (r) => `已开始续采 ${r.started} 位作者`,
+      );
+    }
+
+    if (mode === 'full') {
+      const ids = selectedIds.length ? selectedIds : allIds;
+      if (!confirm(`对${scopeText}执行全量补漏？\n\n· 会从头翻到末页，请求量和耗时明显高于日常增量\n· 已存在作品仍会跳过，不会重复下载\n· 建议只在怀疑漏作品、失败修复后或网络稳定时使用\n· 连续触发风控会自动停止，请冷却后再试`)) return;
+      return startCollect(
+        { authorIds: selectedIds.length ? ids : undefined, fullScan: true },
+        (r) => `已开始全量补漏 ${r.started} 位作者`,
+      );
+    }
+
+    if (!selectedIds.length && !confirm(`增量扫描全部 ${allIds.length} 位作者？\n\n· 从最新作品开始，连续多页命中本地作品后停止翻页\n· 已下载作品按作品 ID / 数据库 / 磁盘文件去重\n· 怀疑漏采时可把模式切到「全量补漏」\n· 触发风控会自动熔断，避免继续消耗登录态`)) return;
+    return startCollect(
+      { authorIds: selectedIds.length ? selectedIds : undefined, onlyPending: false },
+      (r) => `已开始增量采集 ${r.started} 位作者`,
+    );
   };
-  $('#caFull').onclick = async () => {
-    const allIds = caItems.filter(selectable).map((a) => a.id);
-    const selectedIds = allIds.filter((id) => picked.has(id));
-    const ids = selectedIds.length ? selectedIds : allIds;
-    if (!ids.length) return toast('采集列表里没有可采集的作者（需有 SEC_UID 且未被屏蔽）');
-    const scope = selectedIds.length ? `选中的 ${ids.length} 位` : `全部 ${ids.length} 位`;
-    if (!confirm(`对${scope}执行全量补漏？\n\n· 会从头翻到末页，请求量和耗时明显高于日常增量\n· 已存在作品仍会跳过，不会重复下载\n· 建议只在怀疑漏作品、失败修复后或网络稳定时使用\n· 连续触发风控会自动停止，请冷却后再试`)) return;
-    startCollect({ onlyPending: false, authorIds: selectedIds.length ? ids : undefined, fullScan: true }, (r) => `已开始全量补漏 ${r.started} 位作者`);
-  };
-  $('#caPick').onclick = async () => {
-    const ids = caItems.filter((a) => selectable(a) && picked.has(a.id)).map((a) => a.id);
-    if (!ids.length) return toast('先勾选作者');
-    if (!confirm(`增量采集选中的 ${ids.length} 位作者？\n\n· 追到连续已下载页即停 · 不会重复下载 · 更早历史可用「全量补漏」`)) return;
-    startCollect({ onlyPending: false, authorIds: ids }, (r) => `已开始增量采集 ${r.started} 位作者`);
-  };
-  $('#caPending').onclick = () => startCollect({ onlyPending: true, fullScan: true }, (r) => `继续全量校验 ${r.started} 位未完成作者`);
   $('#caStop').onclick = async () => { await window.idy.dyCollectStop(); toast('已请求停止，当前这条下完就收手'); };
   $('#caReset').onclick = async () => {
     if (!confirm('重置所有作者的采集状态？（不会删除已下载作品）')) return;

@@ -377,7 +377,8 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
-      spellcheck: false
+      spellcheck: false,
+      backgroundThrottling: false
     }
   };
   if (saved && Number.isFinite(saved.width) && Number.isFinite(saved.height)) {
@@ -722,6 +723,7 @@ app.whenReady().then(async () => {
   rpc('mpv:pause', () => { mpvEngine().pause(); return true; });
   rpc('mpv:seek', (_e, ms) => { mpvEngine().seek(Math.max(0, Math.round(ms || 0))); return true; });
   rpc('mpv:speed', (_e, n) => { mpvEngine().setSpeed(n); return true; });
+  rpc('mpv:frame', (_e, dir) => { mpvEngine().frameStep(Number(dir) < 0 ? -1 : 1); return true; });
   rpc('mpv:volume', (_e, n) => { mpvEngine().setVolume(n); return true; });
   rpc('mpv:mute', (_e, on) => { mpvEngine().setMute(!!on); return true; });
   rpc('mpv:stop', () => { mpvEngine().stop(); return true; });
@@ -2594,7 +2596,7 @@ app.whenReady().then(async () => {
           });
         } catch (e) {
           lastErr = e;
-          if (/没有可用的视频地址|缺少作品 ID|图片全部下载失败/.test(e.message)) break;
+          if (/没有可用的视频地址|缺少作品 ID|图片全部下载失败|SEC_UID|身份不一致|拒绝下载/.test(e.message)) break;
           if (stopped()) break;
           await sleep(jitter(1200, 1800) * gapK * (attempt + 1));
         }
@@ -2693,6 +2695,7 @@ app.whenReady().then(async () => {
         // 采集期禁止自动改绑 SEC，避免把同名或推荐账号的作品写进当前作者目录；
         // 明确挂错时由作者页/Excel 链接人工重绑，修复中心仍保留人工核对入口。
         let cursor = 0, seen = 0, fresh = 0, page = 0, stopAuthor = false, oldStreak = 0, authorFailed = 0, lastErrMsg = '';
+        let consecutiveDownloadFailures = 0;
         let lastPage = null, listIncomplete = false, incompleteReason = '', incrementalCaughtUp = false;
         let knownStreakPages = 0;
         const postDiag = {};
@@ -2721,7 +2724,7 @@ app.whenReady().then(async () => {
           if (t.id) authorStateSet(t.id, { status: 'running', page, fresh, skipped: Math.max(0, seen - fresh), failed: authorFailed, dir: authorDirName, reason: '' });
           let pageFresh = 0, pageFailed = 0, pageExisting = 0;
           for (const it of p.items) {
-            if (stopped()) break;
+            if (stopped() || stopAuthor) break;
             const itemSec = String(it.secUid || '').trim();
             const targetSec = String(t.secUid || '').trim();
             if (targetSec && (!itemSec || itemSec !== targetSec)) {
@@ -2757,13 +2760,22 @@ app.whenReady().then(async () => {
             try {
               const res = await downloadOne(full, dir, t.secUid, true);
               downloaded++; fresh++; pageFresh++;
+              consecutiveDownloadFailures = 0;
               if (diskIds) diskIds.add(String(it.awemeId));
               recentUpdate(entry, { status: 'done', file: res && res.file });
               push({ target: it.awemeId, ok: true, author: full.authorName, title: it.desc });
             } catch (err) {
               failed++; downloadFailed++; fresh++; pageFresh++; authorFailed++; pageFailed++; lastErrMsg = err.message;
+              consecutiveDownloadFailures++;
               recentUpdate(entry, { status: 'fail', reason: err.message });
               push({ target: it.awemeId, ok: false, author: full.authorName, reason: err.message });
+              if (consecutiveDownloadFailures >= 5) {
+                listIncomplete = true;
+                incompleteReason = `连续 ${consecutiveDownloadFailures} 条下载失败，已暂停该作者以避免继续重试；请检查网络、登录态或磁盘空间后再续采。最后错误：${err.message}`;
+                lastErrMsg = incompleteReason;
+                stopAuthor = true;
+                break;
+              }
             }
             recentSave();
             taskUpdate(task, { note: `${full.authorName || t.secUid} · 本次新采 ${fresh}${limit ? '/' + limit : ''} · 累计下载 ${downloaded} · 并行 ${desired} 位作者` });

@@ -408,13 +408,25 @@ $('#muteBtn').onclick = () => {
   $('#muteBtn').textContent = v.muted ? '🔇' : '🔊';
 };
 $('#vol').oninput = () => setVolume($('#vol').value);
+function formatSpeed(v) {
+  return `${Number(Number(v).toFixed(2))}x`;
+}
+function setPlaybackSpeed(v, notify = true) {
+  const next = Math.min(8, Math.max(0.1, Math.round((Number(v) || 1) * 10) / 10));
+  $('#vid').playbackRate = next;
+  const btn = $('#speedBtn');
+  if (btn) btn.textContent = formatSpeed(next);
+  if (notify) toast('倍速 ' + formatSpeed(next));
+  return next;
+}
+function adjustPlaybackSpeed(delta) {
+  return setPlaybackSpeed(($('#vid').playbackRate || 1) + delta);
+}
 function cycleSpeed() {
   const rates = [1, 1.25, 1.5, 2, 3, 0.75, 0.5];
   const cur = $('#vid').playbackRate || 1;
-  const next = rates[(rates.indexOf(cur) + 1) % rates.length] || 1;
-  $('#vid').playbackRate = next;
-  $('#speedBtn').textContent = Number(next.toFixed(2)) + 'x';
-  toast('倍速 ' + next + 'x');
+  const next = rates[(rates.findIndex((r) => Math.abs(r - cur) < 0.01) + 1) % rates.length] || 1;
+  setPlaybackSpeed(next);
 }
 $('#speedBtn').onclick = cycleSpeed;
 $('#fullBtn').onclick = () => { if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen(); };

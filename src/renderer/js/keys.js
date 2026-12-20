@@ -7,14 +7,17 @@ const KEY_DEFS = [
   { id: 'play', label: '播放 / 暂停', def: ' ' },
   { id: 'seekBack', label: '后退 5 秒 / 上一张', def: 'ArrowLeft' },
   { id: 'seekFwd', label: '前进 5 秒 / 下一张', def: 'ArrowRight' },
-  { id: 'frameBack', label: '逐帧后退', def: ',' },
-  { id: 'frameFwd', label: '逐帧前进', def: '.' },
+  { id: 'frameBack', label: '上一帧（PotPlayer：D）', def: 'd' },
+  { id: 'frameFwd', label: '下一帧（PotPlayer：F）', def: 'f' },
   { id: 'volUp', label: '音量 +5%', def: 'ArrowUp' },
   { id: 'volDown', label: '音量 -5%', def: 'ArrowDown' },
   { id: 'mute', label: '静音切换', def: 'm' },
+  { id: 'speedDown', label: '倍速 -0.1', def: 'z' },
+  { id: 'speedReset', label: '倍速恢复 1.0x', def: 'x' },
+  { id: 'speedUp', label: '倍速 +0.1', def: 'c' },
   { id: 'speed', label: '循环倍速', def: 's' },
-  { id: 'full', label: '全屏', def: 'f' },
-  { id: 'collect', label: '加入合集 / 标签', def: 'c' },
+  { id: 'full', label: '全屏', def: 'F11' },
+  { id: 'collect', label: '加入合集 / 标签', def: 'b' },
   { id: 'nextWork', label: '下一条', def: 'PageDown' },
   { id: 'prevWork', label: '上一条', def: 'PageUp' },
   { id: 'focusSearch', label: '聚焦搜索框', def: '/' },
@@ -22,7 +25,20 @@ const KEY_DEFS = [
   { id: 'jumpPrev', label: '上一条（k）', def: 'k' },
   { id: 'close', label: '关闭播放器 / 弹层', def: 'Escape' },
 ];
-function keyStore() { try { return JSON.parse(localStorage.getItem('idy-keys') || '{}') || {}; } catch { return {}; } }
+function keyStore() {
+  try {
+    const m = JSON.parse(localStorage.getItem('idy-keys') || '{}') || {};
+    if (!localStorage.getItem('idy-keys-v3')) {
+      if (m.frameBack === ',') delete m.frameBack;
+      if (m.frameFwd === '.') delete m.frameFwd;
+      if (m.full === 'f') delete m.full;
+      if (m.collect === 'c') delete m.collect;
+      localStorage.setItem('idy-keys', JSON.stringify(m));
+      localStorage.setItem('idy-keys-v3', '1');
+    }
+    return m;
+  } catch { return {}; }
+}
 function keyBind(id) {
   const m = keyStore();
   const d = KEY_DEFS.find((x) => x.id === id);
@@ -34,7 +50,7 @@ function keySet(id, key) {
   try { localStorage.setItem('idy-keys', JSON.stringify(m)); } catch { }
 }
 function keyLabel(k) {
-  return ({ ' ': '空格', ArrowLeft: '←', ArrowRight: '→', ArrowUp: '↑', ArrowDown: '↓', Escape: 'Esc' })[k] || k;
+  return ({ ' ': '空格', ArrowLeft: '←', ArrowRight: '→', ArrowUp: '↑', ArrowDown: '↓', Escape: 'Esc', F11: 'F11' })[k] || k;
 }
 const KEY_ACTIONS = {
   help: () => showHelp(),
@@ -46,6 +62,9 @@ const KEY_ACTIONS = {
   volUp: () => setVolume(savedVolume() + 0.05),
   volDown: () => setVolume(savedVolume() - 0.05),
   mute: () => $('#muteBtn').click(),
+  speedDown: () => adjustPlaybackSpeed(-0.1),
+  speedReset: () => setPlaybackSpeed(1),
+  speedUp: () => adjustPlaybackSpeed(0.1),
   speed: () => cycleSpeed(),
   full: () => $('#fullBtn').click(),
   collect: () => playerWork && openCollectionPicker(playerWork.id),
@@ -92,6 +111,10 @@ document.addEventListener('keydown', (e) => {
 /* 逐帧 */
 function stepFrame(n) {
   if (!playerWork || playerWork.kind === 'album') return;
+  if (typeof mpvOn !== 'undefined' && mpvOn && window.idy?.mpv?.frame) {
+    window.idy.mpv.frame(n);
+    return;
+  }
   const v = $('#vid');
   v.pause();
   const step = 1 / 30;

@@ -152,6 +152,7 @@ contextBridge.exposeInMainWorld('idy', {
     pause: () => ipcRenderer.invoke('mpv:pause'),
     seek: (ms) => ipcRenderer.invoke('mpv:seek', ms),
     speed: (n) => ipcRenderer.invoke('mpv:speed', n),
+    frame: (dir) => ipcRenderer.invoke('mpv:frame', dir),
     volume: (n) => ipcRenderer.invoke('mpv:volume', n),
     mute: (on) => ipcRenderer.invoke('mpv:mute', on),
     stop: () => ipcRenderer.invoke('mpv:stop'),
