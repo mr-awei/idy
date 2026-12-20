@@ -814,5 +814,15 @@ function normalizeUser(u) {
   };
 }
 
-module.exports = { Douyin, UA, isTopOf, VERSIONS, commonFor };
+// 游客降级时接口可能仍返回 status_code=0，但首页整体停在旧游标，漏掉最新作品。
+// 用本地确认下载过的最新 ID 做哨兵；该 ID 仍公开却不在首页时，不能把响应当成“没有更新”。
+function feedMissingKnownLatest(local, items, toleranceMs = 6 * 3600 * 1000) {
+  if (!local || !local.id || !Number(local.createTime) || !Array.isArray(items) || !items.length) return false;
+  const localId = String(local.id);
+  if (items.some((a) => String(a && a.awemeId) === localId)) return false;
+  const remoteNewest = items.reduce((max, a) => Math.max(max, Number(a && a.createTime) || 0), 0);
+  return Number(local.createTime) - remoteNewest > toleranceMs;
+}
+
+module.exports = { Douyin, UA, isTopOf, VERSIONS, commonFor, feedMissingKnownLatest };
 module.exports.default = new Douyin();

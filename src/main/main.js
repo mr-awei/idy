@@ -10,6 +10,7 @@ const { Library } = require('./library');
 const { Config } = require('./config');
 const { init: initLog, logError, readRecent, stats: logStats, clear: logClear } = require('./log');
 const dy = require('./douyin').default;
+const { feedMissingKnownLatest } = require('./douyin');
 const { MpvEngine } = require('./mpv');
 const { ComponentManager } = require('./components');
 let config = null;
@@ -2495,6 +2496,12 @@ app.whenReady().then(async () => {
       if (!row || row.status !== 'ok' || !row.abs_path) return false;
       return fs.existsSync(row.abs_path);
     };
+    const latestLocalWorkStmt = lib.db.prepare(`
+      SELECT douyin_id AS id, dy_create_time AS createTime
+      FROM work
+      WHERE author_id=? AND status='ok' AND douyin_id!='' AND dy_create_time>0
+      ORDER BY dy_create_time DESC LIMIT 1
+    `);
     // 索引可能还没扫到刚下/旧工具刚下的文件：再按作者目录里的「ID_…」文件名/图集目录名查重（含年份/季度子目录）
     const diskIdCache = new Map();
     const diskIdsFor = (authorDirName) => {
@@ -2547,10 +2554,13 @@ app.whenReady().then(async () => {
       }
       return { dirRel: parts.join('/'), year, quarter };
     };
-    // 未登录时抖音只给很少的数据，先说清楚，别让用户误以为是采集失败
+    // 本地有 cookie 不代表服务端会话仍有效；游客降级会返回旧列表而不是明确报错。
     const loginState = await dy.loginState().catch(() => null);
     if (loginState && !loginState.loggedIn) {
-      push({ target: '登录状态', ok: true, summary: '未登录抖音：作品列表大概率拉不全，建议先登录再采集' });
+      push({ target: '登录状态', ok: false, reason: '未登录抖音：作品列表大概率拉不全，建议先登录再采集' });
+    } else if (loginState && loginState.loggedIn) {
+      const me = await dy.self().catch(() => null);
+      if (!me) push({ target: '登录状态', ok: false, reason: '抖音登录态已失效或被降级：资料接口可能仍可访问，但作品列表会缺少最新作品，请重新登录后再采集。' });
     }
 
     // 翻页：网络抖动重试；抖音明确空 body/风控时不反复撞接口，换无签名通道试一次后交给上层提示重新登录。
@@ -2722,6 +2732,30 @@ app.whenReady().then(async () => {
           }
           lastPage = p;
           if (t.id) authorStateSet(t.id, { status: 'running', page, fresh, skipped: Math.max(0, seen - fresh), failed: authorFailed, dir: authorDirName, reason: '' });
+          if (page === 1 && t.id && t.secUid) {
+            const localLatest = latestLocalWorkStmt.get(t.id);
+            if (feedMissingKnownLatest(localLatest, p.items)) {
+              let live = null;
+              try { live = await dy.detail(localLatest.id); } catch { }
+              // 作者删除/私密旧作时详情会拿不到，这是正常本地残留，不能误判成登录降级。
+              if (live && (!live.secUid || live.secUid === t.secUid)) {
+                listIncomplete = true;
+                incompleteReason = `作品列表疑似被抖音降级：本地最新作品 ${localLatest.id} 仍公开且属于该作者，但接口首页未返回，不能判定为“没有更新”。通常是登录态失效、游客限制或风控，请重新登录抖音/降低频率后重试；不会自动改绑 SEC_UID。`;
+                lastErrMsg = incompleteReason;
+                stopAuthor = true;
+                if (t.id) {
+                  lib.auditAuthor(t.id, 'collect-feed-stale', {
+                    field: 'aweme_id', old: localLatest.id, next: '', source: 'collect:first-page-guard', result: 'blocked', detail: incompleteReason,
+                  });
+                  authorStateSet(t.id, { status: 'fail', page, fresh, skipped: 0, failed: authorFailed, reason: incompleteReason, dir: authorDirName });
+                }
+                logError('collect.feedStale', new Error(`${authorName || t.secUid}: ${localLatest.id}`));
+                tripRiskBreaker(incompleteReason);
+                slowDown();
+                break;
+              }
+            }
+          }
           let pageFresh = 0, pageFailed = 0, pageExisting = 0;
           for (const it of p.items) {
             if (stopped() || stopAuthor) break;
