@@ -34,6 +34,7 @@ async function renderCollect() {
           </div>
         </div>
         <div class="panel cl-panel">
+          <div class="cl-run-stats" id="dlRunStats">本次已采集 <b>0</b> 个 · 成功下载 <b class="ok">0</b> · 下载失败 <b class="bad">0</b> · 跳过 <b>0</b></div>
           <div class="cl-tools">
             <button class="btn sm ghost" id="dlSelectFail" type="button">一键选中失败</button>
             <button class="btn sm ghost" id="dlClearSel" type="button">清空选择</button>
@@ -67,6 +68,13 @@ async function renderCollect() {
   // —— 左：采集列表（作者）——
   let caItems = [];
   let caRunning = false;
+  let runStats = { seen: 0, downloaded: 0, failed: 0, skipped: 0 };
+  const paintRunStats = () => {
+    const el = $('#dlRunStats');
+    if (!el) return;
+    const n = (v) => Number(v) || 0;
+    el.innerHTML = `本次已采集 <b>${n(runStats.seen)}</b> 个 · 成功下载 <b class="ok">${n(runStats.downloaded)}</b> · 下载失败 <b class="bad">${n(runStats.failed)}</b> · 跳过 <b>${n(runStats.skipped)}</b>`;
+  };
   const picked = new Set();
   const caMode = () => {
     const m = $('#caMode');
@@ -162,6 +170,7 @@ async function renderCollect() {
     const first = !caItems.length;
     caItems = r.items || [];
     caRunning = !!r.running;
+    if (r.stats) { runStats = r.stats; paintRunStats(); }
     if (first) for (const a of caItems) if (selectable(a)) picked.add(a.id);
     const ids = new Set(caItems.filter(selectable).map((a) => a.id));
     for (const id of [...picked]) if (!ids.has(id)) picked.delete(id);
@@ -442,7 +451,11 @@ async function renderCollect() {
     const i = caItems.findIndex((x) => x.id === a.id);
     if (i >= 0) { caItems[i] = { ...caItems[i], ...a }; paintAuthors(); }
   }));
-  onLeave(window.idy.onCollect((p) => { if ($('#caList') && (p.type === 'done' || p.summary)) refreshAuthors(); }));
+  onLeave(window.idy.onCollect((p) => {
+    if (!$('#caList')) return;
+    if (p && p.type === 'stats' && p.stats) { runStats = p.stats; paintRunStats(); }
+    if (p.type === 'done' || p.summary) refreshAuthors();
+  }));
 
   let pollTimer = 0;
   onLeave(() => { if (pollTimer) { clearInterval(pollTimer); pollTimer = 0; } });
@@ -456,7 +469,9 @@ async function renderCollect() {
   const clearRecentPanel = async () => {
     recentRows = [];
     dlPicked.clear();
+    runStats = { seen: 0, downloaded: 0, failed: 0, skipped: 0 };
     paintRecent();
+    paintRunStats();
     await window.idy.collectRecentClear().catch(() => { });
   };
   const resetAuthorRunRows = (ids) => {

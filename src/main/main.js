@@ -1689,7 +1689,8 @@ app.whenReady().then(async () => {
 
   // ---------- 批量采集：作者主页链接 / 单作品链接 ----------
   // 一行一个链接，支持分享文案里夹带的 URL、v.douyin.com 短链、纯 SEC_UID / 纯作品 ID
-  const collectState = { running: false, stop: false, riskAbort: false, riskReason: '' };
+  const emptyCollectStats = () => ({ seen: 0, downloaded: 0, failed: 0, skipped: 0, running: false, startedAt: 0, finishedAt: 0 });
+  const collectState = { running: false, stop: false, riskAbort: false, riskReason: '', stats: emptyCollectStats() };
   // 采集设置（对标旧采集工具的 [采集] 设置页）：落 data/config.json，采集/下载共用
   const COLLECT_DEF = {
     maxNew: 0,          // 每位作者最多采集的新作品数（0 不限）
@@ -1773,7 +1774,13 @@ app.whenReady().then(async () => {
     try { fs.writeFileSync(RECENT_FILE, JSON.stringify(collectRecent)); } catch { }
   }
   rpc('collect:recent', () => collectRecent.slice(0, 400));
-  rpc('collect:recentClear', () => { collectRecent = []; recentDirty = true; recentSave(); return true; });
+  rpc('collect:recentClear', () => {
+    collectRecent = [];
+    if (!collectState.running) collectState.stats = emptyCollectStats();
+    recentDirty = true;
+    recentSave();
+    return true;
+  });
 
   // 失败下载记录重试：按作品 ID 重新拉详情并落回原目录；最多一次 100 条，避免误点后长时间占满请求
   rpc('collect:retryRecent', async (_e, opt = {}) => {
@@ -1851,7 +1858,7 @@ app.whenReady().then(async () => {
       };
     });
   }
-  rpc('collect:list', () => ({ running: collectState.running, items: collectAuthorsList() }));
+  rpc('collect:list', () => ({ running: collectState.running, items: collectAuthorsList(), stats: collectState.stats }));
   rpc('collect:stateReset', (_e, id) => {
     if (id) { delete authorStateMap[id]; broadcast('collect:author', { id }); }
     else authorStateMap = {};
@@ -2484,8 +2491,17 @@ app.whenReady().then(async () => {
     const task = taskStart('collect', `采集 ${targets.length} 个目标`, { total: targets.length, cancelable: true });
     const report = [];
     let downloaded = 0, skipped = 0, failed = 0, downloadFailed = 0, worksSeen = 0;
+    collectState.stats = { ...emptyCollectStats(), running: true, startedAt: Date.now() };
+    let lastStatsBroadcast = 0;
+    const emitStats = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastStatsBroadcast < 400) return;
+      lastStatsBroadcast = now;
+      Object.assign(collectState.stats, { seen: worksSeen, downloaded, failed: downloadFailed, skipped });
+      broadcast('collect:progress', { type: 'stats', stats: { ...collectState.stats } });
+    };
     const stopped = () => collectState.stop;
-    const push = (o) => { report.push(o); broadcast('collect:progress', { ...o, downloaded, skipped, failed }); };
+    const push = (o) => { report.push(o); broadcast('collect:progress', { ...o, downloaded, skipped, failed, downloadFailed, seen: worksSeen }); emitStats(true); };
     // 采集结束汇总（渲染层弹窗，不自动关闭）
     const summary = {
       stopped: false, riskAbort: false, riskReason: '', mode: fullScan ? 'full' : 'incremental',
@@ -2516,6 +2532,11 @@ app.whenReady().then(async () => {
       summary.skipped = skipped;
       summary.downloadFailed = downloadFailed;
       summary.finishedAt = Date.now();
+      Object.assign(collectState.stats, {
+        seen: worksSeen, downloaded, failed: downloadFailed, skipped,
+        running: false, finishedAt: summary.finishedAt,
+      });
+      try { broadcast('collect:progress', { type: 'stats', stats: { ...collectState.stats } }); } catch { }
       try { broadcast('collect:done', summary); } catch { }
       return summary;
     };
@@ -2842,6 +2863,7 @@ app.whenReady().then(async () => {
             await sleep(jitter(pace.itemMin, pace.itemSpan));
           }
           if (!p.items.length || pageFailed > pageFresh) slowDown(); else speedUp();
+          emitStats(true);
           // 日常增量：作品按时间倒序，连续 N 页全部已在本地，就认为已追到上次采集位置。
           // 这不能证明更老的历史页无遗漏；需要补漏时由手动「全量补漏」深翻。
           if (incremental && skipExisting && !stopAuthor && !pageFailed
