@@ -6,6 +6,8 @@ const { BrowserWindow, session } = require('electron');
 const path = require('node:path');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const REQUEST_TIMEOUT_MS = 15000;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const COMMON_TAIL = '&cookie_enabled=true&screen_width=1280&screen_height=900&browser_language=zh-CN&browser_platform=Win32' +
   '&browser_name=Chrome&browser_version=131.0.0.0&platform=PC&downlink=10&effective_type=4g&round_trip_time=50';
 // 先试已知可用的旧版本，空壳时自动换新版，避免版本号过期导致整条链路失效
@@ -49,6 +51,20 @@ class Douyin {
     this.authAt = 0;
     this.authCache = null;
     this.authPromise = null;
+    this.cancelGate = null;
+  }
+
+  // 用户点停止时立即中断页内 fetch；排队中的请求由 enqueue 的 cancelGate 拒绝。
+  abortFetches() {
+    try {
+      const wc = this.win && !this.win.isDestroyed() ? this.win.webContents : null;
+      if (wc) {
+        wc.executeJavaScript(`(() => {
+          for (const c of (window.__idyACs || [])) { try { c.abort(); } catch { } }
+          return true;
+        })()`).catch(() => { });
+      }
+    } catch { }
   }
 
   // 批量采集时把节奏放慢：连发是最容易触发风控的行为
@@ -128,13 +144,25 @@ class Douyin {
   enqueue(fn) {
     this.pending++;
     const p = this.chain.then(async () => {
+      const cancelled = () => typeof this.cancelGate === 'function' && this.cancelGate();
       // 登录独占期间排队等待，绝不和扫码窗抢同一个分区
-      while (this.paused) await new Promise((r) => setTimeout(r, 300));
+      while (this.paused && !cancelled()) await sleep(300);
+      if (cancelled()) {
+        const e = new Error('采集已停止');
+        e.cancelled = true;
+        throw e;
+      }
       const gap = Math.max(
         this.minGap - (Date.now() - this.lastAt),
         this.cooldownUntil - Date.now(),
       );
-      if (gap > 0) await new Promise((r) => setTimeout(r, gap));
+      const until = Date.now() + Math.max(0, gap);
+      while (Date.now() < until && !cancelled()) await sleep(250);
+      if (cancelled()) {
+        const e = new Error('采集已停止');
+        e.cancelled = true;
+        throw e;
+      }
       this.lastAt = Date.now();
       return fn();
     }).finally(() => { this.pending = Math.max(0, this.pending - 1); });
@@ -181,15 +209,26 @@ class Douyin {
       let out;
       try {
         out = await this.evaluate(`(async () => {
-          const r = await fetch(${JSON.stringify(pathName)} + '?' + ${JSON.stringify(qs)}, {
-            credentials: 'include', headers: { referer: 'https://www.douyin.com/' }
-          });
-          const text = await r.text();
-          if (!text || text[0] !== '{') return { _bad: r.status || 0, _head: text.slice(0, 120) };
-          return JSON.parse(text);
+          const ac = new AbortController();
+          window.__idyACs = window.__idyACs || new Set();
+          window.__idyACs.add(ac);
+          const tm = setTimeout(() => ac.abort(), ${REQUEST_TIMEOUT_MS});
+          try {
+            const r = await fetch(${JSON.stringify(pathName)} + '?' + ${JSON.stringify(qs)}, {
+              credentials: 'include', headers: { referer: 'https://www.douyin.com/' }, signal: ac.signal
+            });
+            const text = await r.text();
+            if (!text || text[0] !== '{') return { _bad: r.status || 0, _head: text.slice(0, 120) };
+            return JSON.parse(text);
+          } finally {
+            clearTimeout(tm);
+            window.__idyACs.delete(ac);
+          }
         })()`);
       } catch (e) {
         lastErr = e;
+        if (this.cancelGate && this.cancelGate()) { e.cancelled = true; throw e; }
+        if (e && e.name === 'AbortError') { e.dyTimeout = true; throw e; }
         this.badStreak++;
         this.ready = false;
         if (vi + 1 < order.length) continue;
@@ -462,29 +501,38 @@ class Douyin {
       try {
         const out = await this.evaluate(`(async () => {
           const __isTop = ${IS_TOP_JS};
-          const u = '/aweme/v1/web/aweme/post/?' + ${JSON.stringify(commonFor(ver))} +
-            '&sec_user_id=' + encodeURIComponent(${JSON.stringify(secUid)}) +
-            '&max_cursor=' + ${Number(cursor)} + '&count=' + ${Number(count)};
-          const r = await fetch(u, { credentials: 'include', headers: { referer: 'https://www.douyin.com/' } });
-          const t = await r.text();
-          if (!t || t[0] !== '{') return { items: [], hasMore: false, bad: r.status, bodyLen: t.length, head: t.slice(0, 80) };
-          const j = JSON.parse(t);
-          const items = (j.aweme_list || []).map((a) => ({
-            awemeId: a.aweme_id, desc: a.desc || '', isTop: __isTop(a),
-            createTime: (a.create_time || 0) * 1000,
-            likes: a.statistics && a.statistics.digg_count || 0,
-            comments: a.statistics && a.statistics.comment_count || 0,
-            collects: a.statistics && a.statistics.collect_count || 0,
-            shares: a.statistics && a.statistics.share_count || 0,
-            plays: a.statistics && a.statistics.play_count || 0,
-            coverUrl: a.video && a.video.cover && a.video.cover.url_list && a.video.cover.url_list[0] || '',
-            durationMs: a.video && a.video.duration || 0,
-            isAlbum: !!(a.images && a.images.length),
-            imageCount: a.images ? a.images.length : 0,
-            secUid: a.author && a.author.sec_uid || '',
-            musicUrl: a.music && a.music.play_url && a.music.play_url.url_list && a.music.play_url.url_list[0] || ''
-          }));
-          return { items, hasMore: !!j.has_more, cursor: j.max_cursor || 0, statusCode: j.status_code, statusMsg: j.status_msg || '' };
+          const ac = new AbortController();
+          window.__idyACs = window.__idyACs || new Set();
+          window.__idyACs.add(ac);
+          const tm = setTimeout(() => ac.abort(), ${REQUEST_TIMEOUT_MS});
+          try {
+            const u = '/aweme/v1/web/aweme/post/?' + ${JSON.stringify(commonFor(ver))} +
+              '&sec_user_id=' + encodeURIComponent(${JSON.stringify(secUid)}) +
+              '&max_cursor=' + ${Number(cursor)} + '&count=' + ${Number(count)};
+            const r = await fetch(u, { credentials: 'include', headers: { referer: 'https://www.douyin.com/' }, signal: ac.signal });
+            const t = await r.text();
+            if (!t || t[0] !== '{') return { items: [], hasMore: false, bad: r.status, bodyLen: t.length, head: t.slice(0, 80) };
+            const j = JSON.parse(t);
+            const items = (j.aweme_list || []).map((a) => ({
+              awemeId: a.aweme_id, desc: a.desc || '', isTop: __isTop(a),
+              createTime: (a.create_time || 0) * 1000,
+              likes: a.statistics && a.statistics.digg_count || 0,
+              comments: a.statistics && a.statistics.comment_count || 0,
+              collects: a.statistics && a.statistics.collect_count || 0,
+              shares: a.statistics && a.statistics.share_count || 0,
+              plays: a.statistics && a.statistics.play_count || 0,
+              coverUrl: a.video && a.video.cover && a.video.cover.url_list && a.video.cover.url_list[0] || '',
+              durationMs: a.video && a.video.duration || 0,
+              isAlbum: !!(a.images && a.images.length),
+              imageCount: a.images ? a.images.length : 0,
+              secUid: a.author && a.author.sec_uid || '',
+              musicUrl: a.music && a.music.play_url && a.music.play_url.url_list && a.music.play_url.url_list[0] || ''
+            }));
+            return { items, hasMore: !!j.has_more, cursor: j.max_cursor || 0, statusCode: j.status_code, statusMsg: j.status_msg || '' };
+          } finally {
+            clearTimeout(tm);
+            window.__idyACs.delete(ac);
+          }
         })()`);
         if (out && (out.bad || (out.statusCode !== undefined && Number(out.statusCode) !== 0))) {
           const code = out.bad || out.statusCode;
@@ -497,7 +545,9 @@ class Douyin {
         if (out && !out.bad && out.items && out.items.length) { this.version = GOOD_VERSION = ver; return { items: out.items, hasMore: out.hasMore, cursor: out.cursor }; }
         // 合法 JSON 但空列表：可能是该版本返回的裁剪结果，继续试下一个版本，同时留作兜底
         if (out && !out.bad && out.items && !empty) { empty = { items: [], hasMore: !!out.hasMore, cursor: out.cursor || 0 }; this.version = GOOD_VERSION = ver; }
-      } catch { }
+      } catch (e) {
+        if (typeof this.cancelGate === 'function' && this.cancelGate()) { e.cancelled = true; throw e; }
+      }
     }
     if (blocked) throw blocked;
     return empty;

@@ -543,7 +543,14 @@ async function renderCollect() {
       (r) => `已开始增量采集 ${r.started} 位作者`,
     );
   };
-  $('#caStop').onclick = async () => { await window.idy.dyCollectStop(); toast('已请求停止，当前这条下完就收手'); };
+  $('#caStop').onclick = async () => {
+    const btn = $('#caStop');
+    btn.disabled = true;
+    btn.textContent = '停止中…';
+    $('#colState').textContent = '正在停止…';
+    await window.idy.dyCollectStop().catch(() => { });
+    toast('正在停止，已中断卡住的抖音请求');
+  };
   $('#caReset').onclick = async () => {
     if (!confirm('重置所有作者的采集状态？（不会删除已下载作品）')) return;
     await window.idy.collectStateReset().catch(() => { });

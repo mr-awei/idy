@@ -1372,7 +1372,7 @@ app.whenReady().then(async () => {
     else if (t.type === 'music') musicStop = true;
     else if (t.type === 'thumbs') { thumbStop = true; coverStop = true; }
     else if (t.type === 'dedup') dupStop = true;
-    else if (t.type === 'collect') collectState.stop = true;
+    else if (t.type === 'collect') { collectState.stop = true; try { dy.abortFetches(); } catch { } }
     else if (t.type === 'dyDownload') downloadStop = true;
     else if (t.type === 'dyCatchUp') catchUpStop = true;
     else if (t.type === 'dyProfiles') profileStop = true;
@@ -1691,6 +1691,7 @@ app.whenReady().then(async () => {
   // 一行一个链接，支持分享文案里夹带的 URL、v.douyin.com 短链、纯 SEC_UID / 纯作品 ID
   const emptyCollectStats = () => ({ seen: 0, downloaded: 0, failed: 0, skipped: 0, running: false, startedAt: 0, finishedAt: 0 });
   const collectState = { running: false, stop: false, riskAbort: false, riskReason: '', stats: emptyCollectStats() };
+  dy.cancelGate = () => collectState.stop;
   // 采集设置（对标旧采集工具的 [采集] 设置页）：落 data/config.json，采集/下载共用
   const COLLECT_DEF = {
     maxNew: 0,          // 每位作者最多采集的新作品数（0 不限）
@@ -2620,14 +2621,17 @@ app.whenReady().then(async () => {
           p = await dy.posts(secUid, cursor, 18);
         } catch (e) {
           postsError = e;
+          if (stopped() || (e && e.cancelled)) break;
           if (e && e.dyBlocked) break;
         }
+        if (stopped()) return null;
         if (p && Array.isArray(p.items) && (p.items.length || !p.hasMore)) {
           if (attempt > 0) slowDown();
           return p;
         }
         await sleep(jitter(pace.pageMin * 2, pace.pageSpan * 2) * (attempt + 1));
       }
+      if (stopped()) return null;
       if (postsError && postsError.dyBlocked) {
         try {
           const raw = await dy.postsRaw(secUid, cursor, 18);
@@ -2759,6 +2763,7 @@ app.whenReady().then(async () => {
         while (!stopAuthor && !stopped() && (!st.maxPages || page < st.maxPages)) {
           page++;
           let p = await fetchPosts(t.secUid, cursor, postDiag);
+          if (stopped()) { stopAuthor = true; break; }
           const blocked = !!(postDiag.error && postDiag.error.dyBlocked);
           if (!p && page === 1 && t.id && !blocked) {
             lib.auditAuthor(t.id, 'sec-repair-suppressed', {
@@ -3052,7 +3057,11 @@ app.whenReady().then(async () => {
     return { ...r, missingSecUid: noSec };
   });
 
-  rpc('dy:collectStop', () => { collectState.stop = true; return true; });
+  rpc('dy:collectStop', () => {
+    collectState.stop = true;
+    try { dy.abortFetches(); } catch { }
+    return true;
+  });
   rpc('authors:ids', (_e, opt) => lib.authorIds(opt || {}));
 
   // ---------- 附加功能：搜索用户/作品、关注/粉丝列表、采集评论、Cookie 信息 ----------
