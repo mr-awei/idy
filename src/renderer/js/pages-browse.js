@@ -1118,9 +1118,9 @@ async function renderMe() {
     : avatarHTML('我', '');
   $('#page').innerHTML = `<div class="pg">
     <div class="me-head">${head}<div><div style="font-size:22px;font-weight:600">${esc(name)}</div>
-      <div class="muted" style="font-size:12px">${me ? `抖音号：${esc(me.douyinId || '--')}${me.signature ? ' · ' + esc(me.signature.slice(0, 34)) : ''}` : (dy.loggedIn ? '抖音已登录' : '未登录 · 数据仅保存在本机')}</div></div></div>
-    <div class="login-card">${avatarHTML('抖', '')}<div><div class="lc-t">${dy.loggedIn ? '抖音账号已登录' : '登录抖音，同步点赞 · 收藏 · 关注'}</div>
-      <div class="lc-d">${dy.loggedIn ? '点赞/收藏/关注已可直接打开，数据实时取自抖音' : '扫码登录后可拉取自己的点赞、收藏、关注；不登录也能同步作者公开数据'}</div></div>
+      <div class="muted" style="font-size:12px">${me ? `抖音号：${esc(me.douyinId || '--')}${me.signature ? ' · ' + esc(me.signature.slice(0, 34)) : ''}` : (dy.invalid ? esc(dy.reason || '抖音登录已失效') : dy.loggedIn ? '抖音登录态校验中或暂时不可用' : '未登录 · 数据仅保存在本机')}</div></div></div>
+    <div class="login-card">${avatarHTML('抖', '')}<div><div class="lc-t">${dy.loggedIn ? '抖音账号已登录' : (dy.invalid ? '抖音登录已失效，请重新登录' : '登录抖音，同步点赞 · 收藏 · 关注')}</div>
+      <div class="lc-d">${dy.loggedIn ? '点赞/收藏/关注已可直接打开，数据实时取自抖音' : (dy.invalid ? '资料接口可能仍可访问，但作品列表会缺少最新作品；重新扫码后恢复采集。' : '扫码登录后可拉取自己的点赞、收藏、关注；不登录也能同步作者公开数据')}</div></div>
       ${dy.loggedIn ? `<button class="btn ghost" id="meLogout">退出登录</button><button class="btn" id="meLogin">重新登录</button>` : `<button class="btn" id="meLogin">登录</button>`}</div>
     <div class="stat-grid">
       ${me ? `<div class="stat-cell" data-dylist="liked"><b>${fmtCount(me.favoritingCount)}</b><span>我的喜欢</span></div>

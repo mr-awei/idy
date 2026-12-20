@@ -190,7 +190,9 @@ window.idy.onDyLogin((p) => {
 // 启动就把顶栏登录按钮刷成真实状态
 window.idy.dyMine().then((m) => {
   const b = $('#loginBtn');
-  if (b && m && m.loggedIn) b.textContent = (m.user && m.user.nickname) ? m.user.nickname.slice(0, 6) : '已登录';
+  if (!b || !m) return;
+  if (m.valid === true && m.user) b.textContent = m.user.nickname ? m.user.nickname.slice(0, 6) : '已登录';
+  else if (m.invalid || m.valid === false) b.textContent = '重新登录';
 }).catch(() => { });
 
 // 扫描进度条：一直浮在底部，带百分比和取消，扫描不再是「无感黑盒」

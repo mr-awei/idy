@@ -937,9 +937,16 @@ app.whenReady().then(async () => {
     return { on: !!on };
   });
   rpc('dy:status', async () => {
-    const s = await dy.loginState().catch(() => ({ loggedIn: false }));
-    if (s.loggedIn && global.__idySaveCookies) await global.__idySaveCookies();
-    return { ...s, syncing, syncedAt: Number(lib.meta('dy_synced_at') || 0), authors: lib.authorsForSync().length };
+    const s = await dy.authState().catch(() => ({ loggedIn: false, valid: null, checked: false }));
+    if (s.valid === true && global.__idySaveCookies) await global.__idySaveCookies();
+    return {
+      ...s,
+      cookieLoggedIn: !!s.loggedIn,
+      loggedIn: s.valid === true || (!!s.loggedIn && s.valid === null),
+      syncing,
+      syncedAt: Number(lib.meta('dy_synced_at') || 0),
+      authors: lib.authorsForSync().length,
+    };
   });
   rpc('dy:sync', (e) => syncAll(e.sender));
   rpc('dy:syncStop', () => { syncStop = true; return true; });
@@ -983,6 +990,7 @@ app.whenReady().then(async () => {
   rpc('dy:login', async (e) => {
     const r = await dy.login().catch((err) => ({ loggedIn: false, error: err.message }));
     if (r && r.loggedIn) {
+      dy.resetAuth();
       const user = r.user || await dy.self().catch(() => null);
       lib.meta('dy_login_at', String(Date.now()));
       if (global.__idySaveCookies) await global.__idySaveCookies();
@@ -992,6 +1000,7 @@ app.whenReady().then(async () => {
     return r;
   });
   rpc('dy:logout', async () => {
+    dy.resetAuth();
     await dy.logout().catch(() => { });
     if (global.__idyClearCookies) global.__idyClearCookies();
     lib.meta('dy_login_at', '0');
@@ -1002,10 +1011,8 @@ app.whenReady().then(async () => {
   rpc('dy:following', async (_e, offset = 0, count = 20) => dy.following(offset, count).catch(() => null));
   rpc('dy:probe', async () => dy.probe());
   rpc('dy:mine', async () => {
-    const st = await dy.loginState().catch(() => ({ loggedIn: false }));
-    if (!st.loggedIn) return { loggedIn: false };
-    const user = await dy.self().catch(() => null);
-    return { loggedIn: true, user };
+    const st = await dy.authState().catch(() => ({ loggedIn: false, valid: null, checked: false }));
+    return { ...st, loggedIn: st.valid === true || (st.loggedIn && st.valid === null) };
   });
   rpc('shell:reveal', (_e, p) => {
     if (!p || !fs.existsSync(p)) return false;
@@ -2443,6 +2450,18 @@ app.whenReady().then(async () => {
     const limit = st.maxNew;        // 0 = 该作者全部
     const skipExisting = st.skipExisting;
     const group = ['我的点赞', '我的收藏'].includes(opt.group) ? opt.group : '';
+    if (targets.some((t) => t.type === 'author')) {
+      const auth = await dy.authState({ force: true }).catch(() => null);
+      if (auth && (auth.invalid || auth.valid === false)) {
+        return {
+          ok: false,
+          authInvalid: true,
+          error: auth.invalid
+            ? '抖音登录态已失效：资料接口可能仍可访问，但作品列表会缺少最新作品。请重新登录后再采集。'
+            : '未登录抖音：作者作品列表会被游客降级并漏最新作品，请先登录后再采集。',
+        };
+      }
+    }
     collectState.running = true;
     collectState.stop = false;
     collectState.riskAbort = false;
@@ -2554,13 +2573,10 @@ app.whenReady().then(async () => {
       }
       return { dirRel: parts.join('/'), year, quarter };
     };
-    // 本地有 cookie 不代表服务端会话仍有效；游客降级会返回旧列表而不是明确报错。
-    const loginState = await dy.loginState().catch(() => null);
-    if (loginState && !loginState.loggedIn) {
-      push({ target: '登录状态', ok: false, reason: '未登录抖音：作品列表大概率拉不全，建议先登录再采集' });
-    } else if (loginState && loginState.loggedIn) {
-      const me = await dy.self().catch(() => null);
-      if (!me) push({ target: '登录状态', ok: false, reason: '抖音登录态已失效或被降级：资料接口可能仍可访问，但作品列表会缺少最新作品，请重新登录后再采集。' });
+    // 作者采集入口已做强制校验；这里给单链接采集和临时校验失败留一条可见警告。
+    const auth = await dy.authState().catch(() => null);
+    if (auth && auth.valid !== true) {
+      push({ target: '登录状态', ok: false, reason: auth.reason || '暂时无法确认抖音登录态，作品列表可能不完整' });
     }
 
     // 翻页：网络抖动重试；抖音明确空 body/风控时不反复撞接口，换无签名通道试一次后交给上层提示重新登录。

@@ -46,6 +46,9 @@ class Douyin {
     this.minGap = 260;     // 两次请求之间的最小间隔，批量采集时会被临时调大
     this.riskBackoff = 0;  // 403/429 后的指数退避毫秒数
     this.cooldownUntil = 0;
+    this.authAt = 0;
+    this.authCache = null;
+    this.authPromise = null;
   }
 
   // 批量采集时把节奏放慢：连发是最容易触发风控的行为
@@ -292,6 +295,56 @@ class Douyin {
     const cookies = await this.ses.cookies.get({ domain: '.douyin.com' });
     const has = cookies.some((c) => c.name === 'sessionid' || c.name === 'sessionid_ss' || c.name === 'sid_tt');
     return { loggedIn: has, cookies: cookies.length };
+  }
+
+  resetAuth() {
+    this.authAt = 0;
+    this.authCache = null;
+    this.authPromise = null;
+  }
+
+  // 本地存在 session cookie 不等于服务端仍认；status_code=8/2483 才是明确未登录。
+  // 网络/风控失败返回 valid=null，避免把临时故障误判成退出登录。
+  authState(opt = {}) {
+    if (this.authPromise) return this.authPromise;
+    if (!opt.force && this.authCache && Date.now() - this.authAt < 60000) {
+      return Promise.resolve(this.authCache);
+    }
+    const pending = (async () => {
+      const local = await this.loginState().catch(() => ({ loggedIn: false, cookies: 0 }));
+      if (!local.loggedIn) {
+        return { ...local, checked: true, valid: false, invalid: false, user: null, reason: '未登录抖音' };
+      }
+      let raw = null;
+      let error = null;
+      try {
+        raw = await this.enqueue(() => this.api('/aweme/v1/web/user/profile/self/', {}));
+      } catch (e) {
+        error = e;
+      }
+      const user = raw && raw.user ? normalizeUser(raw.user) : null;
+      const code = Number((raw && raw.status_code) || (error && error.dyCode) || 0);
+      const invalid = !user && [8, 2483].includes(code);
+      const result = {
+        ...local,
+        checked: true,
+        valid: user ? true : (invalid ? false : null),
+        invalid,
+        code,
+        user,
+        reason: user
+          ? ''
+          : invalid
+            ? '抖音登录态已失效，请重新登录'
+            : (error ? `登录态校验失败：${error.message}` : '暂时无法确认抖音登录态，请稍后重试'),
+      };
+      this.authAt = Date.now();
+      this.authCache = result;
+      return result;
+    })();
+    this.authPromise = pending;
+    pending.finally(() => { if (this.authPromise === pending) this.authPromise = null; }).catch(() => { });
+    return pending;
   }
 
   // 无签名的兜底抓取：直接在抖音页面里 fetch，只回传精简字段，避开签名参数导致的空响应
