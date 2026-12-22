@@ -7,16 +7,22 @@ async function renderCollect() {
   const page = $('#page');
   page.innerHTML = pageShell('采集列表', '日常增量追新 · 手动全量补漏 · 本地已有自动跳过', `<span class="muted" id="colState">空闲</span>
     <button class="btn sm" id="colProjectsBtn">作者管理</button>
+    <button class="btn sm ghost" id="colDiagBtn">链路检测</button>
     <button class="btn sm ghost" id="colExtraBtn">附加功能</button>
     <button class="btn sm ghost" id="colSettingsBtn">采集设置</button>`) +
     `<div class="cl-wrap">
       <div class="cl-bar">
         <label><input id="clAllChk" type="checkbox" checked> 全选</label>
         <span class="muted" id="clPickSum">选中 0 / 0</span>
-        <select class="select sm" id="caMode" title="采集模式">
+        <select class="select sm" id="caMode" title="采集范围">
           <option value="incremental">增量追新</option>
           <option value="pending">续采未完成</option>
           <option value="full">全量补漏</option>
+        </select>
+        <select class="select sm" id="dlMode" title="下载方式">
+          <option value="auto">边采边下</option>
+          <option value="collect">仅采集</option>
+          <option value="download">仅下载待办</option>
         </select>
         <button class="btn sm primary" id="caStart">采集全部</button>
         <button class="btn sm ghost" id="caStop" disabled>停止</button>
@@ -68,17 +74,22 @@ async function renderCollect() {
   // —— 左：采集列表（作者）——
   let caItems = [];
   let caRunning = false;
-  let runStats = { seen: 0, downloaded: 0, failed: 0, skipped: 0 };
+  let runStats = { seen: 0, downloaded: 0, failed: 0, skipped: 0, pending: 0 };
+  let pendingN = 0;
   const paintRunStats = () => {
     const el = $('#dlRunStats');
     if (!el) return;
     const n = (v) => Number(v) || 0;
-    el.innerHTML = `本次已采集 <b>${n(runStats.seen)}</b> 个 · 成功下载 <b class="ok">${n(runStats.downloaded)}</b> · 下载失败 <b class="bad">${n(runStats.failed)}</b> · 跳过 <b>${n(runStats.skipped)}</b>`;
+    el.innerHTML = `本次已采集 <b>${n(runStats.seen)}</b> 个 · 成功下载 <b class="ok">${n(runStats.downloaded)}</b> · 待下载 <b>${n(runStats.pending)}</b> · 下载失败 <b class="bad">${n(runStats.failed)}</b> · 跳过 <b>${n(runStats.skipped)}</b>`;
   };
   const picked = new Set();
   const caMode = () => {
     const m = $('#caMode');
     return m ? m.value : (localStorage.getItem('idy-ca-mode') || 'incremental');
+  };
+  const dlMode = () => {
+    const m = $('#dlMode');
+    return m ? m.value : (localStorage.getItem('idy-dl-mode') || 'auto');
   };
   const dispName = (a) => a.alias || a.name;
   const selectable = (a) => !!(a.secUid && a.dirRel && !a.blocked && !a.hidden);
@@ -119,14 +130,24 @@ async function renderCollect() {
     if (startBtn) {
       const n = mode === 'pending' ? pendingAvail.length : (pickedAvail.length || avail.length);
       const scope = pickedAvail.length ? '选中' : '全部';
-      const verb = mode === 'full' ? '全量补漏' : mode === 'pending' ? '续采' : '增量采集';
-      startBtn.textContent = `${verb}${scope} ${n}`;
-      startBtn.disabled = caRunning || !n;
+      if (dlMode() === 'download') {
+        startBtn.textContent = dlRunning ? '下载中…' : `下载待办 ${pendingN}`;
+        startBtn.disabled = caRunning || dlRunning || !pendingN;
+      } else {
+        const verb = mode === 'full' ? '全量补漏' : mode === 'pending' ? '续采' : '增量采集';
+        startBtn.textContent = `${verb}${scope} ${n}${dlMode() === 'collect' ? '（仅采集）' : ''}`;
+        startBtn.disabled = caRunning || !n;
+      }
     }
     const modeSel = $('#caMode');
     if (modeSel) {
       modeSel.value = mode;
       modeSel.disabled = caRunning;
+    }
+    const dlSel = $('#dlMode');
+    if (dlSel) {
+      dlSel.value = dlMode();
+      dlSel.disabled = caRunning || dlRunning;
     }
     const chk = $('#clAllChk');
     if (chk) chk.checked = avail.length > 0 && avail.every((a) => picked.has(a.id));
@@ -195,6 +216,10 @@ async function renderCollect() {
   };
   $('#caMode').onchange = () => {
     try { localStorage.setItem('idy-ca-mode', $('#caMode').value); } catch { }
+    paintAuthors();
+  };
+  $('#dlMode').onchange = () => {
+    try { localStorage.setItem('idy-dl-mode', $('#dlMode').value); } catch { }
     paintAuthors();
   };
 
@@ -299,9 +324,16 @@ async function renderCollect() {
   const dlFailed = (r) => r && r.status === 'fail' && !!r.awemeId;
   const updateDlTools = () => {
     const failRows = recentRows.filter(dlFailed);
+    const pendingRows = recentRows.filter((r) => r && r.status === 'wait' && r.awemeId);
+    pendingN = pendingRows.length;
     for (const rid of [...dlPicked]) if (!failRows.some((r) => r.rid === rid)) dlPicked.delete(rid);
     const count = $('#dlCount');
-    if (count) count.textContent = `共 ${recentRows.length} 条 · 失败 ${failRows.length}`;
+    if (count) count.textContent = `共 ${recentRows.length} 条 · 待下载 ${pendingRows.length} · 失败 ${failRows.length}`;
+    const startBtn = $('#caStart');
+    if (startBtn && dlMode() === 'download') {
+      startBtn.textContent = dlRunning ? '下载中…' : `下载待办 ${pendingN}`;
+      startBtn.disabled = dlRunning || caRunning || !pendingN;
+    }
     const sum = $('#dlPickSum');
     if (sum) sum.textContent = `选中失败 ${dlPicked.size}`;
     const selectBtn = $('#dlSelectFail');
@@ -339,6 +371,7 @@ async function renderCollect() {
       const st = document.createElement('div');
       let txt = '下载中…', cls = 'cl-st-run';
       if (r.status === 'done') { txt = '下载成功'; cls = 'cl-st-ok'; }
+      else if (r.status === 'wait') { txt = r.reason || '待下载'; cls = 'cl-st-wait'; }
       else if (r.status === 'fail') { txt = r.reason ? `失败：${r.reason}` : '下载失败'; cls = 'cl-st-bad'; }
       st.className = 'stt2 ' + cls; st.textContent = txt; st.title = txt;
       row.appendChild(idx); row.appendChild(cb); row.appendChild(nm); row.appendChild(ds); row.appendChild(du); row.appendChild(st);
@@ -374,6 +407,20 @@ async function renderCollect() {
     } finally {
       dlRunning = false;
       updateDlTools();
+    }
+  };
+  const downloadPending = async () => {
+    if (dlRunning) return;
+    if (!recentRows.some((r) => r.status === 'wait' && r.awemeId)) return toast('没有待下载内容');
+    dlRunning = true; updateDlTools();
+    try {
+      const res = await window.idy.collectRetryRecent({ pending: true }).catch((err) => ({ ok: false, error: err.message }));
+      if (!res || !res.ok) return toast((res && res.error) || '下载失败');
+      toast(`待办下载完成：成功 ${res.success} 条${res.failed ? `，失败 ${res.failed} 条` : ''}`);
+      await refreshRecent();
+      if (res.success) await refreshAuthors();
+    } finally {
+      dlRunning = false; updateDlTools(); paintAuthors();
     }
   };
   $('#dlRetryFail').onclick = () => retryDownloads(null);
@@ -467,12 +514,11 @@ async function renderCollect() {
     }, 1200);
   };
   const clearRecentPanel = async () => {
-    recentRows = [];
     dlPicked.clear();
-    runStats = { seen: 0, downloaded: 0, failed: 0, skipped: 0 };
-    paintRecent();
+    runStats = { seen: 0, downloaded: 0, failed: 0, skipped: 0, pending: 0 };
     paintRunStats();
-    await window.idy.collectRecentClear().catch(() => { });
+    await window.idy.collectRecentClear({ keepPending: true }).catch(() => { });
+    await refreshRecent();
   };
   const resetAuthorRunRows = (ids) => {
     const set = new Set((ids || []).filter(Boolean));
@@ -495,7 +541,7 @@ async function renderCollect() {
     resetAuthorRunRows(targetIds);
     await clearRecentPanel();
     try {
-      const r = await window.idy.collectAll(opts).catch((e) => ({ ok: false, error: e.message }));
+      const r = await window.idy.collectAll({ ...opts, downloadMode: dlMode() }).catch((e) => ({ ok: false, error: e.message }));
       if (!r || !r.ok) {
         toast((r && r.error) || '启动失败');
         await refreshAuthors();
@@ -509,6 +555,7 @@ async function renderCollect() {
     } finally { collectStarting = false; }
   };
   $('#caStart').onclick = async () => {
+    if (dlMode() === 'download') return downloadPending();
     const avail = caItems.filter(selectable);
     if (!avail.length) return toast('采集列表里没有可采集的作者（需有 SEC_UID 且未被屏蔽）');
     const selectedIds = avail.filter((a) => picked.has(a.id)).map((a) => a.id);
@@ -558,6 +605,20 @@ async function renderCollect() {
     toast('已重置采集状态');
   };
   $('#colSettingsBtn').onclick = () => { settingsSec = 'collect'; location.hash = '#/settings'; };
+  $('#colDiagBtn').onclick = async () => {
+    const btn = $('#colDiagBtn');
+    if (!btn || btn.disabled) return;
+    btn.disabled = true; const old = btn.textContent; btn.textContent = '检测中…';
+    try {
+      const rows = await window.idy.dyProbe().catch(() => null);
+      if (!rows) return toast('检测失败，可到「设置 → 抖音与作者」查看详细错误');
+      const bad = rows.filter((r) => !r.ok);
+      toast(bad.length ? `链路检测：${rows.length - bad.length}/${rows.length} 项正常，正在打开诊断详情` : `链路检测：${rows.length}/${rows.length} 项正常`);
+      if (bad.length) { settingsSec = 'dy'; location.hash = '#/settings'; }
+    } finally {
+      if (btn.isConnected) { btn.disabled = false; btn.textContent = old; }
+    }
+  };
   $('#colExtraBtn').onclick = () => { location.hash = '#/extra'; };
   $('#colProjectsBtn').onclick = () => { location.hash = '#/projects'; };
   const showImportResult = (r, verb) => {
@@ -592,11 +653,14 @@ async function renderCollect() {
     $('#collectSum').textContent = '采集中…';
     await clearRecentPanel();
     try {
-      const r = await window.idy.dyCollect({ text }).catch((err) => ({ ok: false, error: err.message }));
+      const mode = dlMode() === 'collect' ? 'collect' : 'auto';
+      const r = await window.idy.dyCollect({ text, downloadMode: mode }).catch((err) => ({ ok: false, error: err.message }));
       if (!btn.isConnected) return;   // 已离开采集页，别再操作旧页面
       if (!r || !r.ok) { $('#collectSum').textContent = ''; return toast('采集失败：' + ((r && r.error) || '未知原因')); }
-      $('#collectSum').textContent = `下载 ${r.downloaded} · 跳过 ${r.skipped} · 失败 ${r.failed}`;
-      toast(`采集完成：下载 ${r.downloaded} 条`);
+      $('#collectSum').textContent = mode === 'collect'
+        ? `待下载 ${r.pending || 0} · 跳过 ${r.skipped}`
+        : `下载 ${r.downloaded} · 跳过 ${r.skipped} · 失败 ${r.failed}`;
+      toast(mode === 'collect' ? `采集完成：待下载 ${r.pending || 0} 条` : `采集完成：下载 ${r.downloaded || 0} 条`);
       await refreshRecent();
       await refreshAuthors();
     } finally {

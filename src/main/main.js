@@ -1743,7 +1743,7 @@ app.whenReady().then(async () => {
 
   // ---------- 批量采集：作者主页链接 / 单作品链接 ----------
   // 一行一个链接，支持分享文案里夹带的 URL、v.douyin.com 短链、纯 SEC_UID / 纯作品 ID
-  const emptyCollectStats = () => ({ seen: 0, downloaded: 0, failed: 0, skipped: 0, running: false, startedAt: 0, finishedAt: 0 });
+  const emptyCollectStats = () => ({ seen: 0, downloaded: 0, failed: 0, skipped: 0, pending: 0, running: false, startedAt: 0, finishedAt: 0 });
   const collectState = { running: false, stop: false, riskAbort: false, riskReason: '', stats: emptyCollectStats() };
   dy.cancelGate = () => collectState.stop;
   // 采集设置（对标旧采集工具的 [采集] 设置页）：落 data/config.json，采集/下载共用
@@ -1771,6 +1771,7 @@ app.whenReady().then(async () => {
     excludeWords: '',   // 文案排除关键词（逗号/空格分隔）
     skipTop: false,     // 跳过置顶作品
     retries: 3,         // 单条下载失败重试次数
+    downloadMode: 'auto', // auto=边采边下；collect=仅采集入待下载列表
   concurrency: 3,     // 同时采集的作者数（运行中按风控/成功率动态调整）
   };
   function collectSettings() {
@@ -1785,6 +1786,7 @@ app.whenReady().then(async () => {
   o.concurrency = Math.max(1, Math.min(8, Math.round(Number(o.concurrency) || 3)));
     o.excludeWords = String(o.excludeWords || '').slice(0, 300);
     o.maxDur = Math.max(0, Math.min(36000, Number(o.maxDur) || 0));
+    o.downloadMode = o.downloadMode === 'collect' ? 'collect' : 'auto';
     o.videoKind = [0, 1, 2, 3].includes(Number(o.videoKind)) ? Number(o.videoKind) : 0;
     o.descLen = Math.max(0, Math.min(200, Math.round(Number(o.descLen) || 0)));
     o.gap = Math.max(300, Math.min(8000, Math.round(Number(o.gap) || 1200)));
@@ -1801,7 +1803,8 @@ app.whenReady().then(async () => {
     config.set('collectSettings', merged);
     return collectSettings();
   });
-  // 「下载列表」= 最近 400 条采集/下载记录，落盘，重启还能看；每条带 rid，供界面按条实时更新
+  // 「下载列表」= 最近 400 条采集/下载记录，落盘，重启还能看；每条带 rid，供界面按条实时更新。
+  // ponytail: 待下载队列暂复用该列表；若单次仅采集超过 400 条，再拆独立 collect_queue 表/文件。
   const RECENT_FILE = path.join(DATA_DIR, 'collect-recent.json');
   let collectRecent = [];
   try { collectRecent = JSON.parse(fs.readFileSync(RECENT_FILE, 'utf8')) || []; } catch { collectRecent = []; }
@@ -1829,42 +1832,51 @@ app.whenReady().then(async () => {
     try { fs.writeFileSync(RECENT_FILE, JSON.stringify(collectRecent)); } catch { }
   }
   rpc('collect:recent', () => collectRecent.slice(0, 400));
-  rpc('collect:recentClear', () => {
-    collectRecent = [];
+  rpc('collect:recentClear', (_e, opt = {}) => {
+    // 每次开新采集清空本轮完成/失败记录，但「仅采集」留下的待下载队列必须保留。
+    collectRecent = opt.keepPending ? collectRecent.filter((r) => r && r.status === 'wait') : [];
     if (!collectState.running) collectState.stats = emptyCollectStats();
     recentDirty = true;
     recentSave();
     return true;
   });
 
-  // 失败下载记录重试：按作品 ID 重新拉详情并落回原目录；最多一次 100 条，避免误点后长时间占满请求
+  // 失败重试 / 仅采集待下载：优先用采集时缓存的作品地址，地址失效再按 ID 拉详情；单次最多 100 条。
   rpc('collect:retryRecent', async (_e, opt = {}) => {
-    if (collectState.running) return { ok: false, error: '采集任务运行中，请停止后再重试失败项' };
+    if (collectState.running) return { ok: false, error: '采集任务运行中，请停止后再下载列表项' };
     const ridSet = new Set((Array.isArray(opt.rids) ? opt.rids : []).map(String).filter(Boolean));
+    const wantStatus = opt.pending ? 'wait' : 'fail';
     let rows = collectRecent.filter((r) => r && r.awemeId
-      && (ridSet.size ? ridSet.has(String(r.rid)) : r.status === 'fail'));
-    if (ridSet.size) rows = rows.filter((r) => r.status === 'fail' || opt.includeDone);
-    const failedAvailable = collectRecent.filter((r) => r && r.awemeId && r.status === 'fail').length;
+      && (ridSet.size ? ridSet.has(String(r.rid)) : r.status === wantStatus));
+    if (ridSet.size) rows = rows.filter((r) => r.status === 'fail' || r.status === 'wait' || opt.includeDone);
+    const available = collectRecent.filter((r) => r && r.awemeId && (r.status === 'fail' || r.status === 'wait')).length;
     rows = rows.slice(0, 100);
-    if (!rows.length) return { ok: false, error: '没有可重试的失败下载记录' };
+    if (!rows.length) return { ok: false, error: opt.pending ? '没有待下载记录' : '没有可重试的失败下载记录' };
 
     const st = collectSettings();
     let success = 0, failed = 0;
     for (const entry of rows) {
       recentUpdate(entry, { status: 'downloading', reason: '', retryAt: Date.now() });
       try {
-        const item = await dy.detail(entry.awemeId);
+        let item = entry.item && (entry.item.videoUrl || entry.item.videoUrls?.length || entry.item.imageUrls?.length)
+          ? entry.item : null;
+        if (!item || (!item.videoUrls?.length && !item.imageUrls?.length)) {
+          item = await dy.detail(entry.awemeId);
+        } else if (Date.now() - Number(entry.at || 0) > 30 * 60 * 1000) {
+          const fresh = await dy.detail(entry.awemeId).catch(() => null);
+          if (fresh) item = fresh;
+        }
         if (!item) throw new Error('拿不到作品详情（可能需要登录、触发风控或作品已删除）');
         let dirRel = String(entry.dir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-        let expectedSecUid = '';
-        if (!dirRel || entry.author) {
+        let expectedSecUid = String(entry.secUid || item.secUid || '');
+        if (!dirRel || !expectedSecUid) {
           const a = entry.author
             ? lib.db.prepare('SELECT dir_rel,sec_uid FROM author WHERE name=? OR alias=? ORDER BY CASE WHEN dir_rel=? THEN 0 ELSE 1 END LIMIT 1')
               .get(entry.author, entry.author, dirRel.split('/')[0] || '')
             : null;
           if (a) {
             if (!dirRel && a.dir_rel) dirRel = a.dir_rel;
-            expectedSecUid = a.sec_uid || '';
+            if (!expectedSecUid) expectedSecUid = a.sec_uid || '';
           }
         }
         if (!dirRel) dirRel = Library.safeName(item.nickname || entry.author || '抖音下载') || '抖音下载';
@@ -1874,10 +1886,10 @@ app.whenReady().then(async () => {
           expectedSecUid,
           requireAuthorMatch: !!expectedSecUid,
         });
-        recentUpdate(entry, { status: 'done', file: (res && res.file) || entry.file || '', reason: '' });
+        recentUpdate(entry, { status: 'done', file: (res && res.file) || entry.file || '', reason: '', item: undefined });
         success++;
       } catch (err) {
-        const msg = (err && err.message) || '重试失败';
+        const msg = (err && err.message) || '下载失败';
         recentUpdate(entry, { status: 'fail', reason: msg });
         failed++;
       }
@@ -1885,7 +1897,7 @@ app.whenReady().then(async () => {
       await new Promise((r) => setTimeout(r, 650));
     }
     if (success) broadcast('library:reloaded', { at: Date.now(), reason: 'collect-retry' });
-    return { ok: true, success, failed, total: rows.length, truncated: !ridSet.size && failedAvailable > rows.length };
+    return { ok: true, success, failed, total: rows.length, truncated: !ridSet.size && available > rows.length };
   });
 
   // 采集列表（作者）状态：每位作者上次采集结果，落 data/collect-authors.json，断点续采靠它
@@ -2420,6 +2432,7 @@ app.whenReady().then(async () => {
       fullScan,
       incremental: !fullScan,
       skipExisting: true,
+      downloadMode: opt.downloadMode === 'collect' ? 'collect' : 'auto',
     }).catch(() => { });
     return { ok: true, total: list.length, started: targets.length };
   });
@@ -2517,6 +2530,7 @@ app.whenReady().then(async () => {
     if (opt.forceAll !== undefined) st.forceAll = !!opt.forceAll;
     if (opt.fullScan !== undefined) st.fullScan = !!opt.fullScan;
     if (opt.incremental !== undefined) st.incremental = !!opt.incremental;
+    const downloadMode = opt.downloadMode === 'collect' || st.downloadMode === 'collect' ? 'collect' : 'auto';
     const fullScan = st.fullScan === true || (st.incremental !== true && !!st.forceAll);
     const incremental = !fullScan;
     const limit = st.maxNew;        // 0 = 该作者全部
@@ -2545,23 +2559,23 @@ app.whenReady().then(async () => {
     if (dy.setPacing) dy.setPacing(650 * gapK);
     const task = taskStart('collect', `采集 ${targets.length} 个目标`, { total: targets.length, cancelable: true });
     const report = [];
-    let downloaded = 0, skipped = 0, failed = 0, downloadFailed = 0, worksSeen = 0;
+    let downloaded = 0, skipped = 0, failed = 0, downloadFailed = 0, pending = 0, worksSeen = 0;
     collectState.stats = { ...emptyCollectStats(), running: true, startedAt: Date.now() };
     let lastStatsBroadcast = 0;
     const emitStats = (force = false) => {
       const now = Date.now();
       if (!force && now - lastStatsBroadcast < 400) return;
       lastStatsBroadcast = now;
-      Object.assign(collectState.stats, { seen: worksSeen, downloaded, failed: downloadFailed, skipped });
+      Object.assign(collectState.stats, { seen: worksSeen, downloaded, failed: downloadFailed, skipped, pending });
       broadcast('collect:progress', { type: 'stats', stats: { ...collectState.stats } });
     };
     const stopped = () => collectState.stop;
-    const push = (o) => { report.push(o); broadcast('collect:progress', { ...o, downloaded, skipped, failed, downloadFailed, seen: worksSeen }); emitStats(true); };
+    const push = (o) => { report.push(o); broadcast('collect:progress', { ...o, downloaded, skipped, failed, downloadFailed, pending, seen: worksSeen }); emitStats(true); };
     // 采集结束汇总（渲染层弹窗，不自动关闭）
     const summary = {
       stopped: false, riskAbort: false, riskReason: '', mode: fullScan ? 'full' : 'incremental',
       error: '', authors: { total: 0, ok: 0, fail: 0, stopped: 0 },
-      works: 0, downloaded: 0, skipped: 0, downloadFailed: 0, errors: [], startedAt: Date.now(), finishedAt: 0,
+      works: 0, downloaded: 0, skipped: 0, downloadFailed: 0, pending: 0, downloadMode, errors: [], startedAt: Date.now(), finishedAt: 0,
     };
     const recordAuthor = (name, status, reason) => {
       if (status === 'ok') summary.authors.ok++;
@@ -2586,9 +2600,10 @@ app.whenReady().then(async () => {
       summary.downloaded = downloaded;
       summary.skipped = skipped;
       summary.downloadFailed = downloadFailed;
+      summary.pending = pending;
       summary.finishedAt = Date.now();
       Object.assign(collectState.stats, {
-        seen: worksSeen, downloaded, failed: downloadFailed, skipped,
+        seen: worksSeen, downloaded, failed: downloadFailed, skipped, pending,
         running: false, finishedAt: summary.finishedAt,
       });
       try { broadcast('collect:progress', { type: 'stats', stats: { ...collectState.stats } }); } catch { }
@@ -2601,6 +2616,9 @@ app.whenReady().then(async () => {
       if (!row || row.status !== 'ok' || !row.abs_path) return false;
       return fs.existsSync(row.abs_path);
     };
+    const queuedIds = new Set(collectRecent
+      .filter((r) => r && r.awemeId && ['wait', 'downloading'].includes(r.status))
+      .map((r) => String(r.awemeId)));
     const latestLocalWorkStmt = lib.db.prepare(`
       SELECT douyin_id AS id, dy_create_time AS createTime
       FROM work
@@ -2686,13 +2704,12 @@ app.whenReady().then(async () => {
         await sleep(jitter(pace.pageMin * 2, pace.pageSpan * 2) * (attempt + 1));
       }
       if (stopped()) return null;
-      if (postsError && postsError.dyBlocked) {
-        try {
-          const raw = await dy.postsRaw(secUid, cursor, 18);
-          if (raw && Array.isArray(raw.items) && (raw.items.length || !raw.hasMore)) return raw;
-        } catch (e) {
-          postsError = e;
-        }
+      // 签名通道超时/空响应/被拦时，统一用页面内无签名通道兜底一次；仍失败再交给上层熔断。
+      try {
+        const raw = await dy.postsRaw(secUid, cursor, 18);
+        if (raw && Array.isArray(raw.items) && (raw.items.length || !raw.hasMore)) return raw;
+      } catch (e) {
+        postsError = postsError || e;
       }
       diag.error = postsError;
       slowDown();
@@ -2700,7 +2717,8 @@ app.whenReady().then(async () => {
     };
 
     // 单条下载：网络抖动重试 N 次；「没有可用地址」这类是作品本身的问题，不重试
-    const downloadOne = async (item, dir, expectedSecUid = '', requireAuthorMatch = false) => {
+    const downloadOne = async (sourceItem, dir, expectedSecUid = '', requireAuthorMatch = false) => {
+      let item = sourceItem;
       let lastErr = null;
       for (let attempt = 0; attempt < st.retries; attempt++) {
         try {
@@ -2711,7 +2729,15 @@ app.whenReady().then(async () => {
           });
         } catch (e) {
           lastErr = e;
-          if (/没有可用的视频地址|缺少作品 ID|图片全部下载失败|SEC_UID|身份不一致|拒绝下载/.test(e.message)) break;
+          const fatal = /缺少作品 ID|SEC_UID|身份不一致|拒绝下载/.test(e.message);
+          if (fatal || stopped()) break;
+          // CDN 地址带时效：网络/低速/空文件失败后，用作品 ID 刷新一次播放地址，再走下一轮备用 URL。
+          if (attempt < st.retries - 1 && /超时|停滞|速度|下载失败|为空|fetch|network|HTTP|图片|音乐|视频地址/i.test(e.message)) {
+            const fresh = await dy.detail(item.awemeId || item.dyId).catch(() => null);
+            if (fresh && (fresh.videoUrls?.length || fresh.imageUrls?.length)) {
+              item = { ...item, ...fresh };
+            }
+          }
           if (stopped()) break;
           await sleep(jitter(1200, 1800) * gapK * (attempt + 1));
         }
@@ -2894,9 +2920,25 @@ app.whenReady().then(async () => {
             if (skipExisting && (hasLocal(it.awemeId) || (diskIds && diskIds.has(String(it.awemeId))))) {
               skipped++; pageExisting++; continue;
             }
+            if (downloadMode === 'collect' && queuedIds.has(String(it.awemeId))) {
+              skipped++; pageExisting++; continue;
+            }
             const full = { ...it, nickname: it.nickname || authorName, authorName: it.nickname || authorName };
             const dir = dirFor(authorDirName, it);
-            const entry = recentPush({ awemeId: it.awemeId, author: authorName, desc: it.desc || '', durationMs: it.durationMs || 0, status: 'downloading', reason: '', kind: isAlbumItem(it) ? 'album' : 'video', dir: dir.dirRel });
+            if (downloadMode === 'collect') {
+              pending++; fresh++; pageFresh++;
+              recentPush({
+                awemeId: it.awemeId, author: authorName, desc: it.desc || '', durationMs: it.durationMs || 0,
+                status: 'wait', reason: '仅采集，等待下载', kind: isAlbumItem(it) ? 'album' : 'video',
+                dir: dir.dirRel, secUid: t.secUid, item: full,
+              });
+              if (diskIds) diskIds.add(String(it.awemeId));
+              queuedIds.add(String(it.awemeId));
+              taskUpdate(task, { note: `${authorName} · 已采集待下载 ${pending}` });
+              emitStats(true);
+              continue;
+            }
+            const entry = recentPush({ awemeId: it.awemeId, author: authorName, desc: it.desc || '', durationMs: it.durationMs || 0, status: 'downloading', reason: '', kind: isAlbumItem(it) ? 'album' : 'video', dir: dir.dirRel, secUid: t.secUid });
             try {
               const res = await downloadOne(full, dir, t.secUid, true);
               downloaded++; fresh++; pageFresh++;
@@ -3046,7 +3088,20 @@ app.whenReady().then(async () => {
           worksSeen++;
           if (skipExisting && hasLocal(item.awemeId)) { push({ target: t.raw, ok: true, skipped: true, title: item.desc }); skipped++; continue; }
           const singleDir = dirFor(existingAuthorDir(item.secUid, item.nickname) || Library.safeName(item.nickname || '抖音下载') || '抖音下载', item);
-          const sEntry = recentPush({ awemeId: item.awemeId, author: item.nickname || '', desc: item.desc || '', durationMs: item.durationMs || 0, status: 'downloading', reason: '', kind: isAlbumItem(item) ? 'album' : 'video', dir: singleDir.dirRel });
+          if (downloadMode === 'collect') {
+            if (!queuedIds.has(String(item.awemeId))) {
+              queuedIds.add(String(item.awemeId));
+              pending++;
+              recentPush({
+                awemeId: item.awemeId, author: item.nickname || '', desc: item.desc || '', durationMs: item.durationMs || 0,
+                status: 'wait', reason: '仅采集，等待下载', kind: isAlbumItem(item) ? 'album' : 'video',
+                dir: singleDir.dirRel, secUid: item.secUid || '', item,
+              });
+            } else skipped++;
+            push({ target: t.raw, ok: true, title: item.desc, pending: true });
+            continue;
+          }
+          const sEntry = recentPush({ awemeId: item.awemeId, author: item.nickname || '', desc: item.desc || '', durationMs: item.durationMs || 0, status: 'downloading', reason: '', kind: isAlbumItem(item) ? 'album' : 'video', dir: singleDir.dirRel, secUid: item.secUid || '' });
           try {
             const res = await downloadOne(item, singleDir);
             downloaded++;
@@ -3068,16 +3123,18 @@ app.whenReady().then(async () => {
       }
       summary.authors.total = authorTargets.length;
       if (authorTargets.length && !stopped()) await runAuthorPool(authorTargets);
-      const note = `下载 ${downloaded} 条 · 跳过 ${skipped} 条 · 下载失败 ${downloadFailed} 条`;
+      const note = downloadMode === 'collect'
+        ? `已采集待下载 ${pending} 条 · 跳过 ${skipped} 条`
+        : `下载 ${downloaded} 条 · 跳过 ${skipped} 条 · 下载失败 ${downloadFailed} 条`;
       const stoppedNow = stopped();
       taskFinish(task, stoppedNow ? 'cancelled' : (downloadFailed && !downloaded ? 'error' : 'done'), note);
       if (downloaded) broadcast('library:reloaded', { at: Date.now(), reason: 'collect' });
       const doneSummary = finalizeSummary('');
-      return { ok: true, downloaded, skipped, failed, downloadFailed, report, summary: doneSummary };
+      return { ok: true, downloaded, skipped, failed, downloadFailed, pending, report, summary: doneSummary };
     } catch (err) {
       taskFinish(task, 'error', err.message);
       const doneSummary = finalizeSummary(err.message);
-      return { ok: false, error: err.message, downloaded, skipped, failed, downloadFailed, report, summary: doneSummary };
+      return { ok: false, error: err.message, downloaded, skipped, failed, downloadFailed, pending, report, summary: doneSummary };
     } finally {
       recentSave();
       collectState.running = false;

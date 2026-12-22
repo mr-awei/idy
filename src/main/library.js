@@ -1184,11 +1184,45 @@ class Library {
 
     const net = electronNet();
     if (!net || !net.fetch) throw new Error('当前环境不支持下载');
+    // 单地址下载：临时文件落盘；20 秒无数据或连续低速就中断，交给上层切换下一个 CDN/刷新地址。
     const get = async (url, dest) => {
-      const res = await net.fetch(url, { headers: { 'User-Agent': UA, Referer: 'https://www.douyin.com/' }, signal: AbortSignal.timeout(180000) });
-      if (!res.ok || !res.body) return 0;
-      await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(dest));
-      try { return fs.statSync(dest).size; } catch { return 0; }
+      if (!url) return 0;
+      const tmp = dest + '.part';
+      await fsp.rm(tmp, { force: true });
+      const ctrl = new AbortController();
+      let abortReason = '';
+      let bytes = 0, windowBytes = 0, windowAt = Date.now(), lastDataAt = Date.now(), lowStreak = 0;
+      const fail = (msg) => { abortReason = msg; try { ctrl.abort(); } catch { } };
+      const watchdog = setInterval(() => {
+        const now = Date.now();
+        if (now - lastDataAt > 20000) return fail('下载停滞，切换备用地址');
+        if (now - windowAt >= 8000 && bytes > 512 * 1024) {
+          const speed = (bytes - windowBytes) * 1000 / Math.max(1, now - windowAt);
+          if (speed < 20 * 1024) lowStreak++; else lowStreak = 0;
+          if (lowStreak >= 2) return fail('下载速度过低，切换备用地址');
+          windowAt = now; windowBytes = bytes;
+        }
+      }, 2000);
+      const maxTimer = setTimeout(() => fail('下载超时，切换备用地址'), 600000);
+      let res;
+      try {
+        res = await net.fetch(url, { headers: { 'User-Agent': UA, Referer: 'https://www.douyin.com/' }, signal: ctrl.signal });
+        if (!res.ok || !res.body) throw new Error('HTTP ' + res.status);
+        const body = Readable.fromWeb(res.body);
+        body.on('data', (chunk) => { bytes += chunk.length; lastDataAt = Date.now(); });
+        await pipeline(body, fs.createWriteStream(tmp), { signal: ctrl.signal });
+        const size = fs.statSync(tmp).size;
+        if (!size) throw new Error('文件为空');
+        await fsp.rm(dest, { force: true });
+        await fsp.rename(tmp, dest);
+        return size;
+      } catch (e) {
+        await fsp.rm(tmp, { force: true }).catch(() => { });
+        throw new Error(abortReason || (e && e.message) || '下载失败');
+      } finally {
+        clearInterval(watchdog);
+        clearTimeout(maxTimer);
+      }
     };
     // 设置文件时间为作品发布时间（资源管理器里按时间排序 = 抖音发布时间）
     const fixTime = async (file) => {
@@ -1232,15 +1266,23 @@ class Library {
       const images = [];
       for (let i = 0; i < item.imageUrls.length; i++) {
         const name = String(i + 1).padStart(4, '0') + '.jpg';
-        const size = await get(item.imageUrls[i], path.join(dir, name)).catch(() => 0);
+        const candidates = [
+          ...(Array.isArray(item.imageUrlSets) && Array.isArray(item.imageUrlSets[i]) ? item.imageUrlSets[i] : []),
+          item.imageUrls[i],
+        ].filter(Boolean);
+        let size = 0;
+        for (const u of [...new Set(candidates)]) {
+          try { size = await get(u, path.join(dir, name)); if (size) break; } catch { }
+        }
         if (size) { images.push({ idx: i, name, size }); await fixTime(path.join(dir, name)); }
         onProgress({ phase: 'image', done: i + 1, total: item.imageUrls.length });
       }
       if (!images.length) throw new Error('图片全部下载失败');
       // 图集原声放同一目录，切歌、整理都能一起搬走
       let musicSize = 0;
-      if (item.musicUrl) {
-        musicSize = await get(item.musicUrl, path.join(dir, '原声.mp3')).catch(() => 0);
+      const musicUrls = [...new Set([...(Array.isArray(item.musicUrls) ? item.musicUrls : []), item.musicUrl].filter(Boolean))];
+      for (const u of musicUrls) {
+        try { musicSize = await get(u, path.join(dir, '原声.mp3')); if (musicSize) break; } catch { }
       }
       if (needMd) await fsp.writeFile(path.join(dir, '文案.md'), mdText, 'utf8').catch(() => { });
       const first = images[0].name;
@@ -1270,19 +1312,24 @@ class Library {
     const fileName = base + '.mp4';
     const file = path.join(outDir, fileName);
     onProgress({ phase: 'download', percent: 0 });
-    let size = 0, usedUrl = urls[0];
-    for (const u of urls.slice(0, 8)) {
+    let size = 0, usedUrl = urls[0], lastGetError = null;
+    for (const u of urls.slice(0, 12)) {
       try {
         const n = await get(u, file);
         if (n) { size = n; usedUrl = u; break; }
-      } catch { }
+      } catch (e) { lastGetError = e; }
     }
-    if (!size) throw new Error('下载失败或文件为空');
+    if (!size) throw new Error('所有视频地址均下载失败：' + ((lastGetError && lastGetError.message) || '文件为空'));
     const url = usedUrl;
     await fixTime(file);
     if (needMd) await fsp.writeFile(path.join(outDir, base + '.md'), mdText, 'utf8').catch(() => { });
     // 可选：原声 mp3 放视频旁边（.mp3 不会被扫描当成作品）
-    if (opts.music && item.musicUrl) await get(item.musicUrl, path.join(outDir, base + '.mp3')).catch(() => 0);
+    if (opts.music) {
+      const musicUrls = [...new Set([...(Array.isArray(item.musicUrls) ? item.musicUrls : []), item.musicUrl].filter(Boolean))];
+      for (const u of musicUrls) {
+        try { if (await get(u, path.join(outDir, base + '.mp3'))) break; } catch { }
+      }
+    }
     const coverPath = await saveCover();
     const workId = relSub ? idOf('video:' + path.join(relSub, fileName)) : idOf('video:' + relPrefix + authorName + '/' + fileName);
     const relPath = relSub ? path.join(relSub, fileName) : relPrefix + fileName;

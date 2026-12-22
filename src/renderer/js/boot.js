@@ -54,7 +54,7 @@ function showCollectDone(s) {
   }
   parts.push(`<div style="font-weight:600;margin-bottom:4px">本次采集${s.riskAbort ? '因风控保护中止' : (s.stopped ? '（已手动停止）' : '')}${s.mode === 'full' ? ' · 全量补漏' : ' · 增量采集'}</div>`);
   parts.push(`<div>共采集 <b>${total}</b> 位作者：成功 <b style="color:var(--ok,#3ecf8e)">${ok}</b> 位，异常 <b style="color:var(--bad,#ef5b5b)">${fail}</b> 位${stopped ? `，未完成 <b>${stopped}</b> 位` : ''}</div>`);
-  parts.push(`<div>共采集作品 <b>${Number(s.works || 0)}</b> 条：成功下载 <b style="color:var(--ok,#3ecf8e)">${Number(s.downloaded || 0)}</b> 条，跳过 <b>${Number(s.skipped || 0)}</b> 条，下载失败 <b style="color:var(--bad,#ef5b5b)">${Number(s.downloadFailed || 0)}</b> 条</div>`);
+  parts.push(`<div>共采集作品 <b>${Number(s.works || 0)}</b> 条：${Number(s.pending || 0) ? `待下载 <b>${Number(s.pending || 0)}</b> 条，` : ''}成功下载 <b style="color:var(--ok,#3ecf8e)">${Number(s.downloaded || 0)}</b> 条，跳过 <b>${Number(s.skipped || 0)}</b> 条，下载失败 <b style="color:var(--bad,#ef5b5b)">${Number(s.downloadFailed || 0)}</b> 条</div>`);
   if (s.error) parts.push(`<div style="margin-top:8px;color:var(--bad,#ef5b5b)">任务异常：${esc(s.error)}</div>`);
   if (Array.isArray(s.errors) && s.errors.length) {
     parts.push(`<div style="margin-top:10px;font-weight:600">异常明细（${s.errors.length}）</div>`);

@@ -866,7 +866,11 @@ function normalizeAweme(a) {
   const video = a.video || {};
   const mu = a.music || {};
   const bestVideo = pickVideoSources(video);
-  const musicUrl = (mu.play_url && mu.play_url.url_list && mu.play_url.url_list[0]) || '';
+  const musicUrls = (mu.play_url && Array.isArray(mu.play_url.url_list) ? mu.play_url.url_list : [])
+    .filter((u) => typeof u === 'string' && /^https?:\/\//.test(u));
+  const musicUrl = musicUrls[0] || '';
+  const imageUrlSets = (a.images || []).map((im) => (Array.isArray(im.url_list) ? im.url_list : [])
+    .filter((u) => typeof u === 'string' && /^https?:\/\//.test(u)));
   const cover = (video.cover && video.cover.url_list) || (a.cover && a.cover.url_list) || [];
   const dyn = (video.dynamic_cover && video.dynamic_cover.url_list) || [];
   return {
@@ -889,6 +893,7 @@ function normalizeAweme(a) {
     mixId: (a.mix_info && a.mix_info.mix_id) || '',
     mixTitle: (a.mix_info && a.mix_info.mix_name) || '',
     musicUrl,
+    musicUrls,
     musicTitle: mu.title || '',
     musicAuthor: mu.author || '',
     musicDurationMs: mu.duration || 0,
@@ -896,7 +901,8 @@ function normalizeAweme(a) {
     // 下载用：按清晰度从高到低排列的全部可用地址（首选最高清，失败时依次回退）
     videoUrls: bestVideo.urls,
     videoUrl: bestVideo.url,
-    imageUrls: (a.images || []).map((im) => ((im.url_list && im.url_list[im.url_list.length - 1]) || '')).filter(Boolean),
+    imageUrls: imageUrlSets.map((urls) => urls[urls.length - 1] || ''),
+    imageUrlSets,
     isTop: isTopOf(a)
   };
 }
