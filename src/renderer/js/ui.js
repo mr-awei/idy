@@ -460,10 +460,17 @@ async function seekPreviewAtRatio(ratio) {
   seekTipImg.dataset.url = '';
 
   const cacheKey = `${playerWork.id}:${bucket}`;
+  const showImage = (url) => {
+    seekTipImg.classList.add('hidden');
+    seekTipImg.dataset.url = url;
+    seekTipImg.onload = () => seekTipImg.classList.remove('hidden');
+    seekTipImg.onerror = () => seekTipImg.classList.add('hidden');
+    seekTipImg.src = url;
+  };
+
   const cached = seekThumbCache.get(cacheKey);
   if (cached) {
-    seekTipImg.dataset.url = cached;
-    seekTipImg.src = cached;
+    showImage(cached);
     return;
   }
 
@@ -475,9 +482,7 @@ async function seekPreviewAtRatio(ratio) {
     if (r && r.url) {
       if (seekThumbCache.size > 500) seekThumbCache.clear();
       seekThumbCache.set(cacheKey, r.url);
-      seekTipImg.dataset.url = r.url;
-      seekTipImg.onload = () => seekTipImg.classList.remove('hidden');
-      seekTipImg.src = r.url;
+      showImage(r.url);
     }
   }, 120);
 }

@@ -134,14 +134,19 @@ function taskFinish(t, status = 'done', note = '') {
 function taskList() { return [...tasks.values()].sort((a, b) => b.startedAt - a.startedAt); }
 
 function ffmpegPath() {
-  const cands = ['ffmpeg', 'D:\\ffmpeg\\bin\\ffmpeg.exe', 'C:\\ffmpeg\\bin\\ffmpeg.exe'];
-  for (const c of cands) {
-    if (c === 'ffmpeg') {
-      const p = process.env.PATH || '';
-      if (p.toLowerCase().includes('ffmpeg')) return 'ffmpeg';
-      continue;
-    }
-    if (fs.existsSync(c)) return c;
+  const exe = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+  const fixed = [
+    path.join(process.resourcesPath || '', 'ffmpeg', exe),
+    'D:\\ffmpeg\\bin\\ffmpeg.exe',
+    'C:\\ffmpeg\\bin\\ffmpeg.exe',
+  ];
+  for (const p of fixed) {
+    if (p && fs.existsSync(p)) return p;
+  }
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    if (!dir) continue;
+    const p = path.join(dir, exe);
+    if (fs.existsSync(p)) return p;
   }
   return null;
 }
@@ -1225,6 +1230,7 @@ app.whenReady().then(async () => {
       return fs.existsSync(file) ? { url } : { error: 'failed' };
     } catch (e) {
       fs.rmSync(file + '.tmp', { force: true });
+      logError('seek-preview', e);
       return { error: e.message };
     }
   });
