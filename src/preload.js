@@ -110,6 +110,7 @@ contextBridge.exposeInMainWorld('idy', {
   saveFrame: (name, dataUrl) => ipcRenderer.invoke('frame:save', name, dataUrl),
   saveAlbumImage: (id, idx) => ipcRenderer.invoke('frame:album', id, idx),
   framePreview: (id, ms) => ipcRenderer.invoke('frame:preview', id, ms),
+  seekPreview: (id, ms) => ipcRenderer.invoke('seek:preview', id, ms),
   saveFrameAt: (id, ms) => ipcRenderer.invoke('frame:saveAt', id, ms),
   gifRange: (id, startMs, endMs) => ipcRenderer.invoke('gif:range', id, startMs, endMs),
   makeGif: (id, from) => ipcRenderer.invoke('gif:make', id, from),

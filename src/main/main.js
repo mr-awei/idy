@@ -146,6 +146,9 @@ function ffmpegPath() {
   return null;
 }
 
+// 进度条悬停抽帧串行执行，快速扫过进度条时不并发拉起一堆 ffmpeg。
+let seekThumbChain = Promise.resolve();
+
 // 定时增量重扫（默认关，设置页开关）
 function armAutoScan() {
   if (autoScanTimer) { clearInterval(autoScanTimer); autoScanTimer = 0; }
@@ -670,6 +673,11 @@ app.whenReady().then(async () => {
         if (!file || !fs.existsSync(file)) return new Response('not found', { status: 404 });
         return serveFile(file, request.headers.get('range'));
       }
+      if (u.host === 'seek') {
+        const file = path.join(lib.thumbDir, 'seek', id.replace(/[^\w.-]/g, ''));
+        if (!file.startsWith(path.join(lib.thumbDir, 'seek')) || !fs.existsSync(file)) return new Response('not found', { status: 404 });
+        return serveFile(file, request.headers.get('range'));
+      }
       if (u.host === 'image') {
         const row = lib.db.prepare('SELECT abs_path FROM work_image WHERE work_id=? AND idx=?').get(id, Number(u.searchParams.get('i') || 0));
         if (!row || !fs.existsSync(row.abs_path)) return new Response('not found', { status: 404 });
@@ -1179,6 +1187,46 @@ app.whenReady().then(async () => {
       fs.rmSync(tmp, { force: true });
       return { dataUrl: 'data:image/jpeg;base64,' + b.toString('base64') };
     } catch (e) { return { error: e.message }; }
+  });
+
+  // 进度条悬停预览：按 5 秒桶抽小图并落盘，重复悬停同一位置直接走缓存。
+  rpc('seek:preview', async (_e, id, ms) => {
+    const row = lib.db.prepare('SELECT abs_path FROM work WHERE id=?').get(id);
+    if (!row || !fs.existsSync(row.abs_path)) return { error: 'no-file' };
+    const ff = ffmpegPath();
+    if (!ff) return { error: 'no-ffmpeg' };
+
+    const wantedSec = Math.max(0, Number(ms) || 0) / 1000;
+    const bucketSec = Math.floor(wantedSec / 5) * 5;
+    const seekSec = Math.min(bucketSec + 2.5, wantedSec);
+    const dir = path.join(lib.thumbDir, 'seek');
+    const base = `${String(id).replace(/[^\w-]/g, '')}-${bucketSec}`;
+    const file = path.join(dir, base + '.jpg');
+    const url = `idy://seek/${base}.jpg`;
+    if (fs.existsSync(file) && fs.statSync(file).size > 0) return { url };
+
+    const job = seekThumbChain.then(async () => {
+      if (fs.existsSync(file) && fs.statSync(file).size > 0) return;
+      fs.mkdirSync(dir, { recursive: true });
+      const tmp = file + '.tmp';
+      await new Promise((resolve, reject) => {
+        require('node:child_process').execFile(ff, ['-y', '-v', 'error',
+          '-ss', String(seekSec), '-i', row.abs_path,
+          '-frames:v', '1', '-vf', 'scale=320:-2', '-q:v', '4', tmp],
+        { timeout: 15000, windowsHide: true }, (err) => err ? reject(err) : resolve());
+      });
+      if (!fs.existsSync(tmp) || fs.statSync(tmp).size === 0) throw new Error('preview failed');
+      fs.renameSync(tmp, file);
+    });
+    seekThumbChain = job.catch(() => {});
+
+    try {
+      await job;
+      return fs.existsSync(file) ? { url } : { error: 'failed' };
+    } catch (e) {
+      fs.rmSync(file + '.tmp', { force: true });
+      return { error: e.message };
+    }
   });
 
   // 按毫秒保存一帧（帧级精确，绕开播放器当前时间的偏差）

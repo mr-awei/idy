@@ -70,6 +70,21 @@
     if (s.speed !== undefined) { const el = g('speedBtn'); if (el) el.textContent = s.speed; }
     if (s.vol !== undefined) { const el = g('vol'); if (el) el.value = s.vol; }
     if (s.muted !== undefined) { const el = g('muteBtn'); if (el) el.textContent = s.muted; }
+    if (s.tip) {
+      const tip = g('seekTip');
+      if (tip) {
+        tip.classList.toggle('hidden', !s.tip.show);
+        if (s.tip.left) tip.style.left = s.tip.left;
+        const time = g('seekTipTime');
+        if (time && s.tip.time) time.textContent = s.tip.time;
+        const img = g('seekTipImg');
+        if (img && s.tip.url && img.dataset.url !== s.tip.url) {
+          img.dataset.url = s.tip.url;
+          img.classList.remove('hidden');
+          img.src = s.tip.url;
+        }
+      }
+    }
   }
 
   document.addEventListener('click', (e) => {
@@ -118,6 +133,18 @@
     if (!el || !el.id) return;
     lastInputAt = Date.now();
     post({ type: 'range', id: el.id, value: el.value });
+  });
+  let seekHover = false;
+  document.addEventListener('pointermove', (e) => {
+    const seek = e.target && e.target.closest ? e.target.closest('#seek') : null;
+    if (seek) {
+      seekHover = true;
+      const r = seek.getBoundingClientRect();
+      post({ type: 'seek-hover', ratio: (e.clientX - r.left) / r.width });
+    } else if (seekHover) {
+      seekHover = false;
+      post({ type: 'seek-hover-end' });
+    }
   });
 
   if (window.surface) {

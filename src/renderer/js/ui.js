@@ -401,6 +401,92 @@ $('#seek').oninput = () => {
   const v = $('#vid');
   if (Number.isFinite(v.duration)) v.currentTime = Number($('#seek').value) / 1000 * v.duration;
 };
+
+/* 进度条悬停缩略图：5 秒一个抽帧桶，主进程落盘缓存，这里只负责定位和防抖。 */
+const seekTip = $('#seekTip');
+const seekTipImg = $('#seekTipImg');
+const seekTipTime = $('#seekTipTime');
+const seekThumbCache = new Map();
+let seekTipBucket = -1;
+let seekTipSeq = 0;
+let seekTipTimer = 0;
+
+function seekPreviewHide() {
+  if (!seekTip) return;
+  clearTimeout(seekTipTimer);
+  seekTipSeq++;
+  seekTipBucket = -1;
+  seekTip.classList.add('hidden');
+}
+
+function seekPreviewState() {
+  if (!seekTip) return null;
+  if (seekTip.classList.contains('hidden')) return { show: false };
+  return {
+    show: true,
+    left: seekTip.style.left,
+    time: seekTipTime.textContent,
+    url: seekTipImg.dataset.url || '',
+  };
+}
+
+async function seekPreviewAtRatio(ratio) {
+  if (!seekTip) return;
+  const v = $('#vid');
+  if (!playerWork || playerWork.kind !== 'video' || playerWork.remote ||
+      !Number.isFinite(v.duration) || v.duration <= 0) {
+    seekPreviewHide();
+    return;
+  }
+
+  ratio = Math.max(0, Math.min(1, Number(ratio) || 0));
+  const durMs = v.duration * 1000;
+  const ms = ratio * durMs;
+  const bucket = Math.floor(ms / 5000);
+
+  seekTip.classList.remove('hidden');
+  const controls = $('.p-controls').getBoundingClientRect();
+  const bar = $('#seek').getBoundingClientRect();
+  const x = bar.left - controls.left + ratio * bar.width;
+  const half = Math.max(72, seekTip.offsetWidth / 2);
+  seekTip.style.left = `${Math.max(half, Math.min(controls.width - half, x))}px`;
+  seekTipTime.textContent = fmtTime(ms / 1000);
+
+  if (bucket === seekTipBucket) return;
+  seekTipBucket = bucket;
+  clearTimeout(seekTipTimer);
+  seekTipImg.classList.add('hidden');
+  seekTipImg.removeAttribute('src');
+  seekTipImg.dataset.url = '';
+
+  const cacheKey = `${playerWork.id}:${bucket}`;
+  const cached = seekThumbCache.get(cacheKey);
+  if (cached) {
+    seekTipImg.dataset.url = cached;
+    seekTipImg.src = cached;
+    return;
+  }
+
+  const seq = ++seekTipSeq;
+  const requestMs = Math.min((bucket * 5 + 2.5) * 1000, Math.max(0, durMs - 250));
+  seekTipTimer = setTimeout(async () => {
+    const r = await window.idy.seekPreview(playerWork.id, requestMs).catch(() => null);
+    if (seq !== seekTipSeq || bucket !== seekTipBucket || !playerWork) return;
+    if (r && r.url) {
+      if (seekThumbCache.size > 500) seekThumbCache.clear();
+      seekThumbCache.set(cacheKey, r.url);
+      seekTipImg.dataset.url = r.url;
+      seekTipImg.onload = () => seekTipImg.classList.remove('hidden');
+      seekTipImg.src = r.url;
+    }
+  }, 120);
+}
+
+$('#seek').addEventListener('pointermove', (e) => {
+  const r = e.currentTarget.getBoundingClientRect();
+  seekPreviewAtRatio((e.clientX - r.left) / r.width);
+});
+$('#seek').addEventListener('pointerleave', seekPreviewHide);
 $('#muteBtn').onclick = () => {
   const v = $('#vid');
   v.muted = !v.muted;

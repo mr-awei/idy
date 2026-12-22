@@ -254,6 +254,7 @@ function openPlayer(w, keepPos = false, refetched = false) {
   if (playerWork && playerWork.id !== w.id) saveProgress(true);
   stopBgm();
   closeMore();
+  if (typeof seekPreviewHide === 'function') seekPreviewHide();
   playerWork = w;
   if (!keepPos) playerQueue = playerQueue.length ? playerQueue : [w];
   $('#player').classList.remove('hidden');
@@ -366,6 +367,7 @@ function showAlbumImage() {
 function closePlayer() {
   playerOpenSeq++;
   stopBgm();
+  if (typeof seekPreviewHide === 'function') seekPreviewHide();
   saveQueueLS();
   // mpv 原生画面/浮层是独立窗口，关闭播放器时必须显式隐藏，否则残留的 mpv-ov 状态会把后续右键菜单送到已关闭的浮层
   try { if (typeof closeCtx === 'function') closeCtx(); } catch { }

@@ -276,6 +276,14 @@ function mpvOnInput(e) {
     }
     return;
   }
+  if (e.type === 'seek-hover') {
+    if (typeof seekPreviewAtRatio === 'function') seekPreviewAtRatio(e.ratio);
+    return;
+  }
+  if (e.type === 'seek-hover-end') {
+    if (typeof seekPreviewHide === 'function') seekPreviewHide();
+    return;
+  }
   // 浮层窗口铺满整个画面区，它的坐标以画面区为基准
   if (e.type === 'ov-click' || e.type === 'ov-wheel' || e.type === 'ov-context') {
     const st = mpvOverlayRect();
@@ -353,6 +361,15 @@ function mpvOverlayHTML() {
     const el = c.querySelector('#' + id);
     if (el) el.textContent = '';
   }
+  const tip = c.querySelector('#seekTip');
+  if (tip) {
+    tip.classList.add('hidden');
+    tip.style.left = '';
+    const tipTime = tip.querySelector('#seekTipTime');
+    if (tipTime) tipTime.textContent = '';
+    const tipImg = tip.querySelector('#seekTipImg');
+    if (tipImg) { tipImg.removeAttribute('src'); delete tipImg.dataset.url; }
+  }
   return c.innerHTML;
 }
 
@@ -377,6 +394,7 @@ function mpvPushState() {
     speed: speed ? speed.textContent : undefined,
     vol: vol ? vol.value : undefined,
     muted: mute ? mute.textContent : undefined,
+    tip: typeof seekPreviewState === 'function' ? seekPreviewState() : undefined,
   });
 }
 
