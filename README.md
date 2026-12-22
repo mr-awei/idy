@@ -4,7 +4,7 @@
 
 - 技术栈：Electron、原生 JavaScript、Node.js SQLite、mpv
 - 运行平台：Windows x64
-- 当前版本：v0.3.0
+- 当前版本：v0.3.1
 - 本机库快照（2026-12-22）：102 位作者、58,268 条索引，其中 55,170 个视频、3,098 个图集、58,103 条可播放记录
 
 > 上述数量只是开发机当前数据库快照，不是版本功能上限。实际数量以你的素材盘和数据库为准。
@@ -149,7 +149,7 @@ npm run dist       # 构建 Windows NSIS 安装包到 release\
 当前发布构建使用 Electron 和 electron-builder，安装包名称形如：
 
 ```text
-release\IDY Setup 0.3.0.exe
+release\IDY Setup 0.3.1.exe
 ```
 
 安装版允许选择目录，并创建“IDY 抖音本地版”快捷方式。应用运行组件优先使用数据目录中的可修复副本，也可用 `IDY_MPV` 指定本地 mpv 路径，用 `IDY_MPV_URLS` 追加组件下载镜像。
@@ -182,7 +182,7 @@ CHANGELOG.md    按版本记录的实际变更
 2. 运行 `npm test`、`npm run lint`。
 3. 更新 `package.json` 版本号和 `CHANGELOG.md`。
 4. 运行 `npm run dist`，检查 `release/` 中的安装包和 blockmap。
-5. 创建 annotated Git tag，例如 `v0.3.0`，推送 `master` 和 tag 到 GitHub/Gitee。
+5. 创建 annotated Git tag，例如 `v0.3.1`，推送 `master` 和 tag 到 GitHub/Gitee。
 6. 在 Release 中上传安装包，并使用对应版本的 CHANGELOG 作为发布说明。
 
 ## 7. 关键约束
