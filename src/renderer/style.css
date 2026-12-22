@@ -393,7 +393,7 @@ body.mpv-ov .scan-bar{display:none}
 .pi-tag:hover{background:rgba(var(--red-rgb),.26)}
 .p-title{font-size:14px;max-width:60%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.9}
 .p-sp{flex:1}
-.p-rail{position:absolute;right:22px;bottom:150px;display:flex;flex-direction:column;align-items:center;gap:16px;z-index:4;color:#fff}
+.p-rail{position:absolute;right:22px;bottom:84px;display:flex;flex-direction:column;align-items:center;gap:16px;z-index:4;color:#fff}
 .p-author{display:flex;flex-direction:column;align-items:center;gap:6px;font-size:12px;max-width:78px;text-align:center}
 .p-author .avatar{width:46px;height:46px;border:2px solid #fff;font-size:16px}
 .rail-act{display:flex;flex-direction:column;align-items:center;gap:3px;color:#fff;font-size:11px;cursor:pointer;text-shadow:0 1px 4px rgba(0,0,0,.5)}
@@ -534,8 +534,6 @@ html[data-theme='light'] .atl-dot{border-color:rgba(0,0,0,.34)}
 .atl-item.on .atl-date{color:var(--txt)}
 
 /* ---------- 播放页「更多」弹层 ---------- */
-/* 右侧工具条：垂直居中偏下，跟竖屏画面重心对齐（之前误写成 relative 会跑到顶部） */
-.p-rail{position:absolute;right:22px;top:54%;bottom:auto;transform:translateY(-50%)}
 .tb-dot{position:absolute;right:6px;top:4px;width:7px;height:7px;border-radius:50%;background:var(--red);box-shadow:0 0 0 2px var(--nav)}
 #taskBtn{position:relative}
 .p-more{position:absolute;right:52px;bottom:0;display:grid;grid-template-columns:repeat(2,64px);gap:12px 8px;padding:12px 10px;
