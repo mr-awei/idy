@@ -5,7 +5,11 @@
 > 范围：只读素材目录 `F:\抖音工具x64\作品\作者作品`，所有产物只写 `E:\idy` 与安装后的用户数据目录，不往素材目录写任何文件。
 > 本文只解决「怎么做到」，不重复 PRD 的功能清单；功能编号（F-xxx）与验收编号（AC-xxx）直接引用 PRD v4.0。
 
-> **当前实现说明（v0.3.1，2026-12-22）**：本文是首版技术设计基线，部分方案已被后续实现替换。当前实际技术栈为 Electron 45 + 原生 JavaScript + Node.js SQLite，视频播放已接入 mpv，抖音扫码登录、采集下载、作者身份裁决、文件对账、任务中心和进度条预览均已落地。当前功能、数据目录、快捷键、IPC 边界和发布方式以 `README.md`、`CHANGELOG.md` 与 `src/` 源码为准；本文保留用于表结构、索引和早期架构决策参考。
+> **当前实现说明（v0.3.2，2026-12-23）**：本文是首版技术设计基线，部分方案已被后续实现替换。当前实际技术栈为 Electron 45 + 原生 JavaScript + Node.js SQLite，视频播放已接入 mpv，抖音扫码登录、采集下载、作者身份裁决、文件对账、任务中心和进度条预览均已落地。
+>
+> v0.3.2 的采集/下载链路以 `collect:all`、`dy:collect`、`dy:collectAuthors`、`collect:retryRecent` 和 `collect:recentClear` 为边界：采集范围与下载方式分离，`downloadMode=auto|collect` 控制边采边下或仅采集；仅采集项以 `wait` 状态写入 `collect-recent.json`，`collect:retryRecent({pending:true})` 消费待办。下载层使用 `.part` 临时文件、停滞/低速/超时中断、视频/图片/原声多 URL 回退，并在重试前通过作品 ID 刷新过期地址；作品列表签名通道失败时可回退页面内通道。进度预览通过 `seek:preview` 调用 ffmpeg 输出 `.jpg` 临时帧并经 `idy://seek/` 只读协议加载。
+>
+> 当前功能、数据目录、快捷键、IPC 边界和发布方式以 `README.md`、`CHANGELOG.md` 与 `src/` 源码为准；本文保留用于表结构、索引和早期架构决策参考。
 
 ---
 
