@@ -1213,7 +1213,7 @@ app.whenReady().then(async () => {
     const job = seekThumbChain.then(async () => {
       if (fs.existsSync(file) && fs.statSync(file).size > 0) return;
       fs.mkdirSync(dir, { recursive: true });
-      const tmp = file + '.tmp';
+      const tmp = file.replace(/\.jpg$/i, '') + '.tmp.jpg';
       await new Promise((resolve, reject) => {
         require('node:child_process').execFile(ff, ['-y', '-v', 'error',
           '-ss', String(seekSec), '-i', row.abs_path,
@@ -1229,7 +1229,7 @@ app.whenReady().then(async () => {
       await job;
       return fs.existsSync(file) ? { url } : { error: 'failed' };
     } catch (e) {
-      fs.rmSync(file + '.tmp', { force: true });
+      fs.rmSync(file.replace(/\.jpg$/i, '') + '.tmp.jpg', { force: true });
       logError('seek-preview', e);
       return { error: e.message };
     }
