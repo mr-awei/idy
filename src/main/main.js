@@ -1189,7 +1189,7 @@ app.whenReady().then(async () => {
     } catch (e) { return { error: e.message }; }
   });
 
-  // 进度条悬停预览：按 5 秒桶抽小图并落盘，重复悬停同一位置直接走缓存。
+  // 进度条悬停预览：按 1 秒桶抽小图并落盘，重复悬停同一秒直接走缓存。
   rpc('seek:preview', async (_e, id, ms) => {
     const row = lib.db.prepare('SELECT abs_path FROM work WHERE id=?').get(id);
     if (!row || !fs.existsSync(row.abs_path)) return { error: 'no-file' };
@@ -1197,8 +1197,8 @@ app.whenReady().then(async () => {
     if (!ff) return { error: 'no-ffmpeg' };
 
     const wantedSec = Math.max(0, Number(ms) || 0) / 1000;
-    const bucketSec = Math.floor(wantedSec / 5) * 5;
-    const seekSec = Math.min(bucketSec + 2.5, wantedSec);
+    const bucketSec = Math.floor(wantedSec);
+    const seekSec = wantedSec;
     const dir = path.join(lib.thumbDir, 'seek');
     const base = `${String(id).replace(/[^\w-]/g, '')}-${bucketSec}`;
     const file = path.join(dir, base + '.jpg');

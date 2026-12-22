@@ -402,7 +402,7 @@ $('#seek').oninput = () => {
   if (Number.isFinite(v.duration)) v.currentTime = Number($('#seek').value) / 1000 * v.duration;
 };
 
-/* 进度条悬停缩略图：5 秒一个抽帧桶，主进程落盘缓存，这里只负责定位和防抖。 */
+/* 进度条悬停缩略图：1 秒一个抽帧桶，主进程落盘缓存，这里只负责定位和防抖。 */
 const seekTip = $('#seekTip');
 const seekTipImg = $('#seekTipImg');
 const seekTipTime = $('#seekTipTime');
@@ -442,7 +442,7 @@ async function seekPreviewAtRatio(ratio) {
   ratio = Math.max(0, Math.min(1, Number(ratio) || 0));
   const durMs = v.duration * 1000;
   const ms = ratio * durMs;
-  const bucket = Math.floor(ms / 5000);
+  const bucket = Math.floor(ms / 1000);
 
   seekTip.classList.remove('hidden');
   const controls = $('.p-controls').getBoundingClientRect();
@@ -468,7 +468,7 @@ async function seekPreviewAtRatio(ratio) {
   }
 
   const seq = ++seekTipSeq;
-  const requestMs = Math.min((bucket * 5 + 2.5) * 1000, Math.max(0, durMs - 250));
+  const requestMs = Math.min(ms, Math.max(0, durMs - 100));
   seekTipTimer = setTimeout(async () => {
     const r = await window.idy.seekPreview(playerWork.id, requestMs).catch(() => null);
     if (seq !== seekTipSeq || bucket !== seekTipBucket || !playerWork) return;

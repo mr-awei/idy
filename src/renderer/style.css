@@ -403,11 +403,12 @@ body.mpv-ov .scan-bar{display:none}
 .p-controls button{color:#fff;font-size:16px;cursor:pointer;padding:4px 6px}
 #seek{flex:1;accent-color:var(--red);height:4px;cursor:pointer}
 #vol{accent-color:var(--red);height:3px;cursor:pointer}
-.seek-tip{position:absolute;bottom:46px;left:0;display:flex;flex-direction:column;align-items:center;gap:4px;
-  padding:6px;background:rgba(12,12,16,.92);border:1px solid rgba(255,255,255,.14);border-radius:8px;
-  box-shadow:0 10px 28px rgba(0,0,0,.45);transform:translateX(-50%);pointer-events:none;z-index:8}
-.seek-tip img{display:block;max-width:180px;max-height:180px;border-radius:5px;background:#000}
-.seek-tip b{font-size:11px;line-height:1.2;color:#fff;font-weight:600}
+.seek-tip{position:absolute;bottom:42px;left:0;min-width:96px;min-height:54px;overflow:hidden;
+  background:#0b0b0f;border:1px solid rgba(255,255,255,.16);border-radius:7px;
+  box-shadow:0 8px 22px rgba(0,0,0,.45);transform:translateX(-50%);pointer-events:none;z-index:8}
+.seek-tip img{display:block;max-width:132px;max-height:150px;background:#000}
+.seek-tip b{position:absolute;left:0;right:0;bottom:0;padding:12px 5px 3px;text-align:center;
+  font-size:10px;line-height:1.1;color:#fff;font-weight:600;background:linear-gradient(transparent,rgba(0,0,0,.82))}
 /* 进度条 / 音量条 / 选帧条：一律手型，别用默认箭头 */
 input[type=range]{cursor:pointer}
 .p-drawer{position:absolute;left:50%;transform:translateX(-50%);bottom:56px;width:min(760px,calc(100% - 40px));height:46px;background:rgba(28,29,38,.96);border-radius:12px 12px 0 0;z-index:6;overflow:hidden;transition:height .2s;color:#fff;display:flex;flex-direction:column}
