@@ -10,7 +10,7 @@ const { Library } = require('./library');
 const { Config } = require('./config');
 const { init: initLog, logError, readRecent, stats: logStats, clear: logClear } = require('./log');
 const dy = require('./douyin').default;
-const { feedMissingKnownLatest, cursorRecoveryAction } = require('./douyin');
+const { feedMissingKnownLatest, cursorRecoveryAction, isAuthDyCode, isRetryablePostError, riskBackoffMs } = require('./douyin');
 const { MpvEngine } = require('./mpv');
 const { ComponentManager } = require('./components');
 let config = null;
@@ -2570,6 +2570,11 @@ app.whenReady().then(async () => {
       broadcast('collect:progress', { type: 'stats', stats: { ...collectState.stats } });
     };
     const stopped = () => collectState.stop;
+    const waitStoppable = async (ms) => {
+      for (let left = Math.max(0, Number(ms) || 0); left > 0 && !stopped(); left -= 250) {
+        await sleep(Math.min(250, left));
+      }
+    };
     const push = (o) => { report.push(o); broadcast('collect:progress', { ...o, downloaded, skipped, failed, downloadFailed, pending, seen: worksSeen }); emitStats(true); };
     // 采集结束汇总（渲染层弹窗，不自动关闭）
     const summary = {
@@ -2683,8 +2688,8 @@ app.whenReady().then(async () => {
       push({ target: '登录状态', ok: false, reason: auth.reason || '暂时无法确认抖音登录态，作品列表可能不完整' });
     }
 
-    // 翻页：网络抖动重试；抖音明确空 body/风控时不反复撞接口，换无签名通道试一次后交给上层提示重新登录。
-    const fetchPosts = async (secUid, cursor, diag = {}, extra = {}) => {
+    // 翻页：限流/空壳/超时先指数退避并重建隐藏会话，再换无签名通道兜底；明确登录失效才停止。
+    const fetchPosts = async (secUid, cursor, diag = {}, extra = {}, onStatus = null) => {
       let postsError = null;
       for (let attempt = 0; attempt < 3; attempt++) {
         if (stopped()) return null;
@@ -2694,14 +2699,27 @@ app.whenReady().then(async () => {
         } catch (e) {
           postsError = e;
           if (stopped() || (e && e.cancelled)) break;
-          if (e && e.dyBlocked) break;
         }
         if (stopped()) return null;
         if (p && Array.isArray(p.items) && (p.items.length || !p.hasMore)) {
           if (attempt > 0) slowDown();
           return p;
         }
-        await sleep(jitter(pace.pageMin * 2, pace.pageSpan * 2) * (attempt + 1));
+
+        const code = postsError && postsError.dyCode;
+        if (isAuthDyCode(code)) {
+          collectState.riskAbort = true;
+          collectState.riskReason = '抖音登录态已失效，作品列表被降级；请在设置中重新登录后继续。';
+          collectState.stop = true;
+          break;
+        }
+        if (attempt >= 2 || !isRetryablePostError(postsError)) break;
+        slowDown();
+        const ms = riskBackoffMs(attempt + 1);
+        onStatus && onStatus(`抖音暂时限流或网络异常，${Math.round(ms / 1000)} 秒后自动重试 ${attempt + 1}/2`);
+        await waitStoppable(ms);
+        if (stopped()) return null;
+        if (attempt === 1 && dy.recoverSession) await dy.recoverSession();
       }
       if (stopped()) return null;
       // 签名通道超时/空响应/被拦时，统一用页面内无签名通道兜底一次；仍失败再交给上层熔断。
@@ -2739,7 +2757,7 @@ app.whenReady().then(async () => {
             }
           }
           if (stopped()) break;
-          await sleep(jitter(1200, 1800) * gapK * (attempt + 1));
+          await waitStoppable(jitter(1200, 1800) * gapK * (attempt + 1));
         }
       }
       throw lastErr || new Error('下载失败');
@@ -2842,13 +2860,18 @@ app.whenReady().then(async () => {
         let cursorStallAttempts = 0, locateResets = 0, locateItemId = '', lastItemId = '';
         const processedIds = new Set();
         const postDiag = {};
-        const waitOrStop = async (ms) => {
-          for (let left = ms; left > 0 && !stopped(); left -= 250) await sleep(Math.min(250, left));
-        };
         while (!stopAuthor && !stopped() && (!st.maxPages || page < st.maxPages)) {
           page++;
-          let p = await fetchPosts(t.secUid, cursor, postDiag, locateItemId ? { locateItemId } : {});
-          if (stopped()) { stopAuthor = true; break; }
+          let p = await fetchPosts(t.secUid, cursor, postDiag, locateItemId ? { locateItemId } : {}, (reason) => {
+            if (t.id) authorStateSet(t.id, { status: 'running', page, fresh, skipped: Math.max(0, seen - fresh), failed: authorFailed, reason, dir: authorDirName });
+          });
+          if (stopped()) {
+            if (collectState.riskAbort) {
+              listIncomplete = true;
+              incompleteReason = collectState.riskReason || '抖音接口连续拒绝返回数据，已自动停止本轮采集。';
+            }
+            break;
+          }
           const blocked = !!(postDiag.error && postDiag.error.dyBlocked);
           if (!p && page === 1 && t.id && !blocked) {
             lib.auditAuthor(t.id, 'sec-repair-suppressed', {
@@ -2970,7 +2993,7 @@ app.whenReady().then(async () => {
             }
             recentSave();
             taskUpdate(task, { note: `${full.authorName || t.secUid} · 本次新采 ${fresh}${limit ? '/' + limit : ''} · 累计下载 ${downloaded} · 并行 ${desired} 位作者` });
-            await sleep(jitter(pace.itemMin, pace.itemSpan));
+            await waitStoppable(jitter(pace.itemMin, pace.itemSpan));
           }
           const cursorStalled = !!p.hasMore && Number(p.cursor || 0) === Number(cursor);
           if (!p.items.length || pageFailed > pageFresh || cursorStalled) slowDown(); else speedUp();
@@ -2994,7 +3017,7 @@ app.whenReady().then(async () => {
           if (!cursorStalled) {
             cursorStallAttempts = 0;
             cursor = p.cursor;
-            if (!stopAuthor) await sleep(jitter(pace.pageMin, pace.pageSpan));
+            if (!stopAuthor) await waitStoppable(jitter(pace.pageMin, pace.pageSpan));
             continue;
           }
 
@@ -3007,7 +3030,7 @@ app.whenReady().then(async () => {
           if (recovery === 'backoff') {
             cursorStallAttempts++;
             if (t.id) authorStateSet(t.id, { status: 'running', page, fresh, skipped: Math.max(0, seen - fresh), failed: authorFailed, reason: `游标暂停，退避重试 ${cursorStallAttempts}/2`, dir: authorDirName });
-            await waitOrStop(jitter(6000, 12000));
+            await waitStoppable(jitter(6000, 12000));
             if (stopped()) break;
             continue;
           }
@@ -3022,7 +3045,7 @@ app.whenReady().then(async () => {
                 detail: `深分页游标停滞，使用最近作品 ID 定位续翻（第 ${locateResets} 次）。`,
               });
             }
-            await waitOrStop(jitter(3000, 6000));
+            await waitStoppable(jitter(3000, 6000));
             if (stopped()) break;
             continue;
           }
@@ -3043,7 +3066,7 @@ app.whenReady().then(async () => {
             tripRiskBreaker(incompleteReason);
           }
         }
-        const interrupted = stopped() && !stopAuthor;
+        const interrupted = stopped() && !listIncomplete;
         if (!seen) {
           failed++;
           const reason = interrupted
@@ -3128,7 +3151,7 @@ app.whenReady().then(async () => {
                 item = p.items.find((x) => String(x.awemeId) === String(t.awemeId)) || null;
                 if (!p.hasMore) break;
                 cursor = p.cursor;
-                await sleep(jitter(pace.pageMin, pace.pageSpan));
+                await waitStoppable(jitter(pace.pageMin, pace.pageSpan));
               }
             }
           }
@@ -3163,7 +3186,7 @@ app.whenReady().then(async () => {
             push({ target: t.raw, ok: false, reason: err.message });
           }
           finishTarget();
-          await sleep(jitter(pace.itemMin, pace.itemSpan));
+          await waitStoppable(jitter(pace.itemMin, pace.itemSpan));
           continue;
         }
 

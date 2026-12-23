@@ -7,7 +7,7 @@ const path = require('node:path');
 process.env.IDY_DATA_DIR = process.env.IDY_DATA_DIR || path.join(__dirname, '..', 'data');
 
 const { parseName, cleanTitle, idOf, isInside } = require('../src/main/library');
-const { isTopOf, feedMissingKnownLatest, cursorRecoveryAction } = require('../src/main/douyin');
+const { isTopOf, feedMissingKnownLatest, cursorRecoveryAction, isAuthDyCode, isRetryablePostError, riskBackoffMs } = require('../src/main/douyin');
 
 test('parseName 识别抖音 ID 与标题', () => {
   assert.deepEqual(parseName('7585769948145290536_你好世界.mp4'), { id: '7585769948145290536', title: '你好世界' });
@@ -53,4 +53,17 @@ test('cursorRecoveryAction 先退避再定位续翻', () => {
   assert.equal(cursorRecoveryAction({ attempt: 2, fullScan: true, canLocate: true, locateResets: 0 }), 'locate');
   assert.equal(cursorRecoveryAction({ attempt: 2, fullScan: false, canLocate: true }), 'fail');
   assert.equal(cursorRecoveryAction({ attempt: 2, fullScan: true, canLocate: true, locateResets: 1 }), 'fail');
+});
+
+test('抖音错误码区分登录失效与退避时长', () => {
+  assert.equal(isAuthDyCode(8), true);
+  assert.equal(isAuthDyCode(2483), true);
+  assert.equal(isAuthDyCode(200), false);
+  assert.equal(isRetryablePostError({ dyCode: 200, dyBlocked: true }), true);
+  assert.equal(isRetryablePostError({ dyCode: 429 }), true);
+  assert.equal(isRetryablePostError({ dyCode: 8 }), false);
+  assert.equal(isRetryablePostError({ message: 'timeout' }), true);
+  assert.equal(riskBackoffMs(1), 8000);
+  assert.equal(riskBackoffMs(3), 32000);
+  assert.equal(riskBackoffMs(99), 90000);
 });

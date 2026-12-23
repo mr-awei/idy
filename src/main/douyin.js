@@ -88,12 +88,25 @@ class Douyin {
     return this.minGap;
   }
 
-  // HTTP 403/429 是站点明确要求降速；队列里的下一次请求统一等待，避免多作者并发继续撞墙。
+  // 403/429 或 200 空壳都是站点要求降速/会话被拦；队列统一等待，避免多作者并发继续撞墙。
   noteRisk(status) {
     const code = Number(status) || 0;
-    if (code !== 403 && code !== 429) return;
-    this.riskBackoff = Math.min(120000, Math.max(4000, (this.riskBackoff || 2000) * 2));
+    const hard = code === 403 || code === 429;
+    const emptyShell = code === 200;
+    if (!hard && !emptyShell) return;
+    const base = hard ? 4000 : 2500;
+    const max = hard ? 120000 : 45000;
+    this.riskBackoff = Math.min(max, Math.max(base, (this.riskBackoff || base / 2) * 2));
     this.cooldownUntil = Date.now() + this.riskBackoff;
+  }
+
+  // 不清除登录 Cookie，只重建隐藏页面和登录态缓存，让后续请求重新生成页面环境。
+  recoverSession() {
+    this.ready = false;
+    this.authAt = 0;
+    this.authCache = null;
+    this.authPromise = null;
+    return this.ensure().catch(() => false);
   }
 
   noteHealthy() {
@@ -964,5 +977,23 @@ function cursorRecoveryAction({ attempt = 0, locateResets = 0, fullScan = false,
   return 'fail';
 }
 
-module.exports = { Douyin, UA, isTopOf, VERSIONS, commonFor, feedMissingKnownLatest, cursorRecoveryAction };
+function isAuthDyCode(code) {
+  return [8, 2483].includes(Number(code) || 0);
+}
+
+function isRetryablePostError(err) {
+  if (!err) return true;
+  if (err.cancelled || isAuthDyCode(err.dyCode)) return false;
+  const code = Number(err.dyCode) || 0;
+  if (!code || code === 200 || code === 403 || code === 429 || code >= 500) return true;
+  if ([9, 15, 2154].includes(code)) return true;
+  return !!err.dyTimeout || /timeout|abort|network|failed to fetch|load failed/i.test(String(err.message || ''));
+}
+
+function riskBackoffMs(streak = 1) {
+  const n = Math.max(1, Number(streak) || 1);
+  return Math.min(90000, 8000 * (2 ** Math.min(n - 1, 4)));
+}
+
+module.exports = { Douyin, UA, isTopOf, VERSIONS, commonFor, feedMissingKnownLatest, cursorRecoveryAction, isAuthDyCode, isRetryablePostError, riskBackoffMs };
 module.exports.default = new Douyin();
