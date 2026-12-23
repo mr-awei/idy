@@ -367,7 +367,7 @@ html[data-theme="light"] .set-foot{background:rgba(0,0,0,.025)}
 .pj-seq{color:var(--txt2);text-align:center}
 .pj-table td.pj-path{color:var(--txt2)}
 .pj-st{font-weight:600}
-.pj-st-running,.pj-st-wait,.pj-st-warn,.pj-st-nosec{color:#d29922}
+.pj-st-running,.pj-st-wait,.pj-st-nosec{color:#d29922}
 .pj-st-need{color:#3b82f6}
 .pj-st-fail,.pj-st-deleted{color:#e5484d}
 .pj-st-done{color:#22c55e}

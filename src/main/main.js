@@ -10,7 +10,7 @@ const { Library } = require('./library');
 const { Config } = require('./config');
 const { init: initLog, logError, readRecent, stats: logStats, clear: logClear } = require('./log');
 const dy = require('./douyin').default;
-const { feedMissingKnownLatest, classifyCursorStall } = require('./douyin');
+const { feedMissingKnownLatest, cursorRecoveryAction } = require('./douyin');
 const { MpvEngine } = require('./mpv');
 const { ComponentManager } = require('./components');
 let config = null;
@@ -2574,12 +2574,11 @@ app.whenReady().then(async () => {
     // 采集结束汇总（渲染层弹窗，不自动关闭）
     const summary = {
       stopped: false, riskAbort: false, riskReason: '', mode: fullScan ? 'full' : 'incremental',
-      error: '', authors: { total: 0, ok: 0, warn: 0, fail: 0, stopped: 0 },
+      error: '', authors: { total: 0, ok: 0, fail: 0, stopped: 0 },
       works: 0, downloaded: 0, skipped: 0, downloadFailed: 0, pending: 0, downloadMode, errors: [], startedAt: Date.now(), finishedAt: 0,
     };
     const recordAuthor = (name, status, reason) => {
       if (status === 'ok') summary.authors.ok++;
-      else if (status === 'warn') summary.authors.warn++;
       else if (status === 'stopped') summary.authors.stopped++;
       else {
         summary.authors.fail++;
@@ -2595,7 +2594,7 @@ app.whenReady().then(async () => {
         summary.authors.fail++;
         if (summary.errors.length < 200) summary.errors.push({ author: '采集任务', reason: String(errMsg) });
       }
-      const accounted = summary.authors.ok + summary.authors.warn + summary.authors.fail + summary.authors.stopped;
+      const accounted = summary.authors.ok + summary.authors.fail + summary.authors.stopped;
       if (summary.authors.total > accounted) summary.authors.stopped += summary.authors.total - accounted;
       summary.works = worksSeen;
       summary.downloaded = downloaded;
@@ -2685,13 +2684,13 @@ app.whenReady().then(async () => {
     }
 
     // 翻页：网络抖动重试；抖音明确空 body/风控时不反复撞接口，换无签名通道试一次后交给上层提示重新登录。
-    const fetchPosts = async (secUid, cursor, diag = {}) => {
+    const fetchPosts = async (secUid, cursor, diag = {}, extra = {}) => {
       let postsError = null;
       for (let attempt = 0; attempt < 3; attempt++) {
         if (stopped()) return null;
         let p = null;
         try {
-          p = await dy.posts(secUid, cursor, 18);
+          p = await dy.posts(secUid, cursor, 18, extra);
         } catch (e) {
           postsError = e;
           if (stopped() || (e && e.cancelled)) break;
@@ -2707,7 +2706,7 @@ app.whenReady().then(async () => {
       if (stopped()) return null;
       // 签名通道超时/空响应/被拦时，统一用页面内无签名通道兜底一次；仍失败再交给上层熔断。
       try {
-        const raw = await dy.postsRaw(secUid, cursor, 18);
+        const raw = await dy.postsRaw(secUid, cursor, 18, extra);
         if (raw && Array.isArray(raw.items) && (raw.items.length || !raw.hasMore)) return raw;
       } catch (e) {
         postsError = postsError || e;
@@ -2838,12 +2837,17 @@ app.whenReady().then(async () => {
         // 明确挂错时由作者页/Excel 链接人工重绑，修复中心仍保留人工核对入口。
         let cursor = 0, seen = 0, fresh = 0, page = 0, stopAuthor = false, oldStreak = 0, authorFailed = 0, lastErrMsg = '';
         let consecutiveDownloadFailures = 0;
-        let lastPage = null, listIncomplete = false, incompleteReason = '', listWarning = '', incrementalCaughtUp = false;
+        let lastPage = null, listIncomplete = false, incompleteReason = '', incrementalCaughtUp = false;
         let knownStreakPages = 0;
+        let cursorStallAttempts = 0, locateResets = 0, locateItemId = '', lastItemId = '';
+        const processedIds = new Set();
         const postDiag = {};
+        const waitOrStop = async (ms) => {
+          for (let left = ms; left > 0 && !stopped(); left -= 250) await sleep(Math.min(250, left));
+        };
         while (!stopAuthor && !stopped() && (!st.maxPages || page < st.maxPages)) {
           page++;
-          let p = await fetchPosts(t.secUid, cursor, postDiag);
+          let p = await fetchPosts(t.secUid, cursor, postDiag, locateItemId ? { locateItemId } : {});
           if (stopped()) { stopAuthor = true; break; }
           const blocked = !!(postDiag.error && postDiag.error.dyBlocked);
           if (!p && page === 1 && t.id && !blocked) {
@@ -2909,6 +2913,10 @@ app.whenReady().then(async () => {
               push({ target: it.awemeId, ok: false, author: authorName, reason });
               break;
             }
+            const itemKey = String(it.awemeId || '');
+            if (itemKey && processedIds.has(itemKey)) continue;
+            if (itemKey) processedIds.add(itemKey);
+            if (!it.isTop && itemKey) lastItemId = itemKey;
             if (limit && fresh >= limit) { stopAuthor = true; break; }
             seen++; worksSeen++;
             // 起始日期之前的作品：帖子按发布时间倒序，连续 3 条都早于起始日期就不再往前翻（置顶除外）
@@ -2964,7 +2972,8 @@ app.whenReady().then(async () => {
             taskUpdate(task, { note: `${full.authorName || t.secUid} · 本次新采 ${fresh}${limit ? '/' + limit : ''} · 累计下载 ${downloaded} · 并行 ${desired} 位作者` });
             await sleep(jitter(pace.itemMin, pace.itemSpan));
           }
-          if (!p.items.length || pageFailed > pageFresh) slowDown(); else speedUp();
+          const cursorStalled = !!p.hasMore && Number(p.cursor || 0) === Number(cursor);
+          if (!p.items.length || pageFailed > pageFresh || cursorStalled) slowDown(); else speedUp();
           emitStats(true);
           // 日常增量：作品按时间倒序，连续 N 页全部已在本地，就认为已追到上次采集位置。
           // 这不能证明更老的历史页无遗漏；需要补漏时由手动「全量补漏」深翻。
@@ -2978,22 +2987,55 @@ app.whenReady().then(async () => {
           } else {
             knownStreakPages = 0;
           }
-          if (!p.hasMore || p.cursor === cursor) break;   // cursor 不前进就别再翻，防止原地打转
-          cursor = p.cursor;
-          if (!stopAuthor) await sleep(jitter(pace.pageMin, pace.pageSpan));
+          if (stopAuthor || !p.hasMore) {
+            cursor = p.cursor || cursor;
+            break;
+          }
+          if (!cursorStalled) {
+            cursorStallAttempts = 0;
+            cursor = p.cursor;
+            if (!stopAuthor) await sleep(jitter(pace.pageMin, pace.pageSpan));
+            continue;
+          }
+
+          const recovery = cursorRecoveryAction({
+            attempt: cursorStallAttempts,
+            locateResets,
+            fullScan,
+            canLocate: !!lastItemId,
+          });
+          if (recovery === 'backoff') {
+            cursorStallAttempts++;
+            if (t.id) authorStateSet(t.id, { status: 'running', page, fresh, skipped: Math.max(0, seen - fresh), failed: authorFailed, reason: `游标暂停，退避重试 ${cursorStallAttempts}/2`, dir: authorDirName });
+            await waitOrStop(jitter(6000, 12000));
+            if (stopped()) break;
+            continue;
+          }
+          if (recovery === 'locate') {
+            locateResets++;
+            cursorStallAttempts = 0;
+            locateItemId = lastItemId;
+            cursor = 0;
+            if (t.id) {
+              lib.auditAuthor(t.id, 'collect-cursor-resume', {
+                field: 'aweme_id', old: lastItemId, source: 'collect:locate_item_id', result: 'retry',
+                detail: `深分页游标停滞，使用最近作品 ID 定位续翻（第 ${locateResets} 次）。`,
+              });
+            }
+            await waitOrStop(jitter(3000, 6000));
+            if (stopped()) break;
+            continue;
+          }
+          break;
         }
         if (!stopped() && !stopAuthor && lastPage) {
           if (st.maxPages && page >= st.maxPages && lastPage.hasMore) {
             listIncomplete = true;
             incompleteReason = `达到设置的最大页数 ${st.maxPages}，作者作品可能未扫完`;
-          } else if (lastPage.hasMore && lastPage.cursor === cursor) {
+          } else if (lastPage.hasMore && Number(lastPage.cursor || 0) === Number(cursor)) {
             const expectedCount = Number(profileWorkCount) || 0;
-            if (classifyCursorStall({ seen, expectedCount }) === 'limit') {
-              listWarning = `抖音网页端在约 ${seen} 条后停止返回下一页（资料显示约 ${expectedCount} 条），通常是网页端分页上限或旧作品已清理；不是下载失败，更早内容可稍后用「全量补漏」重试。`;
-            } else {
-              listIncomplete = true;
-              incompleteReason = `分页游标未继续前进，已处理 ${seen} 条${expectedCount ? ` / 资料约 ${expectedCount} 条` : ''}；通常是限流、登录降级或深分页限制，请降速后重试，或稍后用「全量补漏」继续核对。`;
-            }
+            listIncomplete = true;
+            incompleteReason = `分页游标在第 ${page} 页停止前进，已处理 ${seen} 条${expectedCount ? ` / 资料约 ${expectedCount} 条` : ''}；已退避并重试定位续翻仍未恢复。请降低并发/间隔后重试，或稍后继续全量补漏，不能据此认定已到最后一页。`;
           }
           if (!listIncomplete && page === 1 && seen === 0 && profileWorkCount > 0) {
             listIncomplete = true;
@@ -3013,16 +3055,15 @@ app.whenReady().then(async () => {
         } else {
           const okNew = fresh - authorFailed;
           const finalFail = authorFailed > 0 || listIncomplete;
-          const finalWarn = !interrupted && !finalFail && !!listWarning;
           const caughtReason = incrementalCaughtUp
             ? `增量扫描完成：连续 ${st.incrementalPages} 页均已下载；更早历史可用「全量补漏」校验`
             : '';
           const finalReason = interrupted
             ? '已停止，下次继续'
-            : (authorFailed > 0 ? lastErrMsg : (listIncomplete ? incompleteReason : (listWarning || caughtReason)));
+            : (authorFailed > 0 ? lastErrMsg : (listIncomplete ? incompleteReason : caughtReason));
           if (!interrupted && !listIncomplete) clearRiskStreak();
           if (t.id) authorStateSet(t.id, {
-            status: interrupted ? 'wait' : (finalFail ? 'fail' : (finalWarn ? 'warn' : 'done')),
+            status: interrupted ? 'wait' : (finalFail ? 'fail' : 'done'),
             fresh: okNew, skipped: seen - fresh, failed: authorFailed, reason: finalReason, dir: authorDirName,
           });
           if (listIncomplete) push({ target: t.raw || authorName, ok: false, author: authorName, reason: incompleteReason });
@@ -3030,7 +3071,6 @@ app.whenReady().then(async () => {
           if (interrupted) recordAuthor(authorName, 'stopped', '手动停止，采集中断');
           else if (listIncomplete) recordAuthor(authorName, 'fail', incompleteReason);
           else if (authorFailed > 0) recordAuthor(authorName, 'fail', `${authorFailed} 条作品下载失败：${lastErrMsg || '未知原因'}`);
-          else if (finalWarn) recordAuthor(authorName, 'warn', listWarning);
           else recordAuthor(authorName, 'ok', '');
         }
       };

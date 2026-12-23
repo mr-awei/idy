@@ -17,6 +17,7 @@ const VERSIONS = [
 ];
 // 与 PC 主页真实 aweme/post 请求对齐；缺这些参数时抖音可能在深分页返回重复游标或降级列表。
 const POST_QUERY = {
+  channel: 'channel_pc_web',
   locate_query: 'false',
   show_live_replay_strategy: '1',
   need_time_list: '1',
@@ -24,6 +25,8 @@ const POST_QUERY = {
   whale_cut_token: '',
   cut_version: '1',
   publish_video_strategy_type: '2',
+  from_user_page: '1',
+  update_version_code: '170400',
 };
 const POST_EXTRA_QS = new URLSearchParams(POST_QUERY).toString();
 function commonFor(ver = VERSIONS[0]) {
@@ -312,10 +315,13 @@ class Douyin {
     return this.enqueue(() => this.api('/aweme/v1/web/user/profile/other/', { sec_user_id: secUid })).then((r) => (r && r.user ? normalizeUser(r.user) : null));
   }
 
-  posts(secUid, cursor = 0, count = 18) {
-    return this.enqueue(() => this.api('/aweme/v1/web/aweme/post/', {
-      sec_user_id: secUid, max_cursor: cursor, count, ...POST_QUERY,
-    }))
+  posts(secUid, cursor = 0, count = 18, extra = {}) {
+    const query = { sec_user_id: secUid, max_cursor: cursor, count, ...POST_QUERY };
+    if (extra.locateItemId) {
+      query.locate_item_id = String(extra.locateItemId);
+      query.locate_query = 'false';
+    }
+    return this.enqueue(() => this.api('/aweme/v1/web/aweme/post/', query))
       .then((r) => {
         if (!r) return null;
         // HTTP 200 空 body / 非 0 状态码是风控或登录态降级，不能当成“作者 0 作品”。
@@ -503,11 +509,14 @@ class Douyin {
 
   // 无签名兜底通道：逐个版本试，返回合法 JSON 才算命中；
   // 全部版本只拿到反爬空壳时返回 null，拿到合法但无作品的响应则返回空列表（别让上层误判成风控）
-  postsRaw(secUid, cursor = 0, count = 18) {
-    return this.enqueue(() => this._postsRaw(secUid, cursor, count));
+  postsRaw(secUid, cursor = 0, count = 18, extra = {}) {
+    return this.enqueue(() => this._postsRaw(secUid, cursor, count, extra));
   }
 
-  async _postsRaw(secUid, cursor, count) {
+  async _postsRaw(secUid, cursor, count, extra = {}) {
+    const extraQs = POST_EXTRA_QS + (extra.locateItemId
+      ? '&locate_item_id=' + encodeURIComponent(String(extra.locateItemId)) + '&locate_query=false'
+      : '');
     let empty = null;
     let blocked = null;
     for (const ver of this.versions()) {
@@ -522,7 +531,7 @@ class Douyin {
             const u = '/aweme/v1/web/aweme/post/?' + ${JSON.stringify(commonFor(ver))} +
               '&sec_user_id=' + encodeURIComponent(${JSON.stringify(secUid)}) +
               '&max_cursor=' + ${Number(cursor)} + '&count=' + ${Number(count)} +
-              '&' + ${JSON.stringify(POST_EXTRA_QS)};
+              '&' + ${JSON.stringify(extraQs)};
             const r = await fetch(u, { credentials: 'include', headers: { referer: 'https://www.douyin.com/' }, signal: ac.signal });
             const t = await r.text();
             if (!t || t[0] !== '{') return { items: [], hasMore: false, bad: r.status, bodyLen: t.length, head: t.slice(0, 80) };
@@ -947,13 +956,13 @@ function feedMissingKnownLatest(local, items, toleranceMs = 6 * 3600 * 1000) {
   return Number(local.createTime) - remoteNewest > toleranceMs;
 }
 
-// 抖音末页也可能保留 has_more=1 并返回相同 max_cursor。扫描量已接近资料作品数时按平台分页上限处理，
-// 明显偏少时仍按限流/降级失败处理，避免把深分页被截断伪装成完整扫完。
-function classifyCursorStall({ seen = 0, expectedCount = 0 } = {}) {
-  const expected = Number(expectedCount) || 0;
-  if (seen >= 30 && expected > 0 && seen / expected >= 0.85) return 'limit';
-  return 'incomplete';
+// 游标不动时先退避重试；全量补漏再用最近处理到的作品 ID 做一次定位续翻。
+// 仍失败就明确标记未扫完，不能把抖音提前断页解释成“已到最后一页”。
+function cursorRecoveryAction({ attempt = 0, locateResets = 0, fullScan = false, canLocate = false } = {}) {
+  if (attempt < 2) return 'backoff';
+  if (fullScan && canLocate && locateResets < 1) return 'locate';
+  return 'fail';
 }
 
-module.exports = { Douyin, UA, isTopOf, VERSIONS, commonFor, feedMissingKnownLatest, classifyCursorStall };
+module.exports = { Douyin, UA, isTopOf, VERSIONS, commonFor, feedMissingKnownLatest, cursorRecoveryAction };
 module.exports.default = new Douyin();
