@@ -104,6 +104,7 @@ async function renderCollect() {
       if (!a.fresh) return ['ok', `采集完毕，没有新作品${a.failed ? `（失败 ${a.failed}）` : ''}`];
       return ['ok', `采集完毕，共 ${a.fresh} 新作品，下载成功 ${a.fresh} 个${a.failed ? `（失败 ${a.failed}）` : ''}`];
     }
+    if (a.status === 'warn') return ['warn', `⚠ ${String(a.reason || '分页提前停止').slice(0, 60)}`];
     if (a.status === 'fail') return ['bad', `✕ ${String(a.reason || '失败').slice(0, 60)}`];
     return ['', '等待采集'];
   };
@@ -119,7 +120,8 @@ async function renderCollect() {
       const visible = caItems.filter((a) => !a.hidden);
       const runPos = visible.findIndex((a) => a.status === 'running');
       const runText = runPos >= 0 ? ` · 当前第 ${runPos + 1}/${visible.length} 位` : '';
-      sum.textContent = `共 ${live.length} 位 · 可采 ${avail.length} · 屏蔽 ${blockedN}${deletedN ? ` · 已移除 ${deletedN}` : ''} · 完成 ${avail.filter((a) => a.status === 'done').length} · 失败 ${avail.filter((a) => a.status === 'fail').length}${runText}`;
+      const warnN = avail.filter((a) => a.status === 'warn').length;
+      sum.textContent = `共 ${live.length} 位 · 可采 ${avail.length} · 屏蔽 ${blockedN}${deletedN ? ` · 已移除 ${deletedN}` : ''} · 完成 ${avail.filter((a) => a.status === 'done').length}${warnN ? ` · 分页上限 ${warnN}` : ''} · 失败 ${avail.filter((a) => a.status === 'fail').length}${runText}`;
     }
     const pickedAvail = avail.filter((a) => picked.has(a.id));
     const ps = $('#clPickSum');
@@ -178,7 +180,7 @@ async function renderCollect() {
       nmS.title = a.secUid || '';
       nm.appendChild(nmT); nm.appendChild(nmS);
       const st = document.createElement('div');
-      st.className = 'stt ' + (cls === 'ok' ? 'cl-st-ok' : cls === 'run' ? 'cl-st-run' : cls === 'bad' ? 'cl-st-bad' : 'cl-st-wait');
+      st.className = 'stt ' + (cls === 'ok' ? 'cl-st-ok' : (cls === 'run' || cls === 'warn') ? 'cl-st-run' : cls === 'bad' ? 'cl-st-bad' : 'cl-st-wait');
       st.textContent = txt; st.title = txt;
       row.appendChild(idx); row.appendChild(cb); row.appendChild(nm); row.appendChild(st);
       rows.appendChild(row);
@@ -1792,10 +1794,11 @@ async function renderProjects() {
     if (a.status === 'running') return ['running', `采集中 第 ${a.page || 1} 页`];
     if (a.status === 'wait') return ['wait', '等待采集'];
     if (a.status === 'done') return ['done', a.fresh ? `采集完成 新采 ${a.fresh}` : '采集完成'];
+    if (a.status === 'warn') return ['warn', a.reason || '分页提前停止'];
     if (a.status === 'fail') return ['fail', '采集失败'];
     return ['need', '需采集'];
   };
-  const sRank = { running: 0, wait: 1, need: 2, fail: 3, done: 4, nosec: 5, blocked: 6, group: 7, deleted: 8 };
+  const sRank = { running: 0, wait: 1, need: 2, fail: 3, warn: 4, done: 5, nosec: 6, blocked: 7, group: 8, deleted: 9 };
   const cRank = { 作者作品: 0, 喜欢作品: 1, 收藏作品: 2 };
 
   let pjItems = [];

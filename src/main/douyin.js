@@ -10,11 +10,22 @@ const REQUEST_TIMEOUT_MS = 15000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const COMMON_TAIL = '&cookie_enabled=true&screen_width=1280&screen_height=900&browser_language=zh-CN&browser_platform=Win32' +
   '&browser_name=Chrome&browser_version=131.0.0.0&platform=PC&downlink=10&effective_type=4g&round_trip_time=50';
-// 先试已知可用的旧版本，空壳时自动换新版，避免版本号过期导致整条链路失效
+// 优先使用实测 PC 版本，空壳时自动回退旧版本，避免版本号过期导致整条链路失效
 const VERSIONS = [
-  { code: '190500', name: '19.5.0' },
-  { code: '290100', name: '29.1.0' }
+  { code: '290100', name: '29.1.0' },
+  { code: '190500', name: '19.5.0' }
 ];
+// 与 PC 主页真实 aweme/post 请求对齐；缺这些参数时抖音可能在深分页返回重复游标或降级列表。
+const POST_QUERY = {
+  locate_query: 'false',
+  show_live_replay_strategy: '1',
+  need_time_list: '1',
+  time_list_query: '0',
+  whale_cut_token: '',
+  cut_version: '1',
+  publish_video_strategy_type: '2',
+};
+const POST_EXTRA_QS = new URLSearchParams(POST_QUERY).toString();
 function commonFor(ver = VERSIONS[0]) {
   return `aid=6383&device_platform=web&pc_client_type=1&version_code=${ver.code}&version_name=${ver.name}${COMMON_TAIL}`;
 }
@@ -302,7 +313,9 @@ class Douyin {
   }
 
   posts(secUid, cursor = 0, count = 18) {
-    return this.enqueue(() => this.api('/aweme/v1/web/aweme/post/', { sec_user_id: secUid, max_cursor: cursor, count }))
+    return this.enqueue(() => this.api('/aweme/v1/web/aweme/post/', {
+      sec_user_id: secUid, max_cursor: cursor, count, ...POST_QUERY,
+    }))
       .then((r) => {
         if (!r) return null;
         // HTTP 200 空 body / 非 0 状态码是风控或登录态降级，不能当成“作者 0 作品”。
@@ -508,7 +521,8 @@ class Douyin {
           try {
             const u = '/aweme/v1/web/aweme/post/?' + ${JSON.stringify(commonFor(ver))} +
               '&sec_user_id=' + encodeURIComponent(${JSON.stringify(secUid)}) +
-              '&max_cursor=' + ${Number(cursor)} + '&count=' + ${Number(count)};
+              '&max_cursor=' + ${Number(cursor)} + '&count=' + ${Number(count)} +
+              '&' + ${JSON.stringify(POST_EXTRA_QS)};
             const r = await fetch(u, { credentials: 'include', headers: { referer: 'https://www.douyin.com/' }, signal: ac.signal });
             const t = await r.text();
             if (!t || t[0] !== '{') return { items: [], hasMore: false, bad: r.status, bodyLen: t.length, head: t.slice(0, 80) };
@@ -933,5 +947,13 @@ function feedMissingKnownLatest(local, items, toleranceMs = 6 * 3600 * 1000) {
   return Number(local.createTime) - remoteNewest > toleranceMs;
 }
 
-module.exports = { Douyin, UA, isTopOf, VERSIONS, commonFor, feedMissingKnownLatest };
+// 抖音末页也可能保留 has_more=1 并返回相同 max_cursor。扫描量已接近资料作品数时按平台分页上限处理，
+// 明显偏少时仍按限流/降级失败处理，避免把深分页被截断伪装成完整扫完。
+function classifyCursorStall({ seen = 0, expectedCount = 0 } = {}) {
+  const expected = Number(expectedCount) || 0;
+  if (seen >= 30 && expected > 0 && seen / expected >= 0.85) return 'limit';
+  return 'incomplete';
+}
+
+module.exports = { Douyin, UA, isTopOf, VERSIONS, commonFor, feedMissingKnownLatest, classifyCursorStall };
 module.exports.default = new Douyin();
