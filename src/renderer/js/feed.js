@@ -155,8 +155,8 @@ function pageShell(title, sub, extra = '', back = false) {
 }
 
 function feedPage(mode) {
-  const title = mode === 'featured' ? '精选' : '推荐';
-  const sub = mode === 'featured' ? '每位作者取最新 4 条，每次进入重新洗牌' : '每次进入重新洗牌 · 没看过的优先 · 看完的降权';
+  const title = mode === 'featured' ? '新作速览' : '本地作品';
+  const sub = mode === 'featured' ? '每位作者取最新 4 条，每次进入重新洗牌' : '全部已入库作品 · 每次进入重新洗牌 · 没看过的优先 · 看完的降权';
   return `<div class="feed-head"><div class="feed-title"><h2>${title}</h2><div class="desc">${sub}</div>
     <div class="right-tools"><span class="muted" id="feedCount"></span>
       <div class="seg"><button data-density="dense">密</button><button data-density="std">标准</button><button data-density="loose">疏</button></div>

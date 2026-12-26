@@ -686,7 +686,7 @@ async function renderAuthors() {
   const page = $('#page');
   const head = await window.idy.authors({ ...authorFilter, limit: 1 }).catch(() => ({ total: 0, items: [] }));
   if (!routeAlive(epoch)) return;
-  page.innerHTML = pageShell('关注', '本地作者库 · 可多选作者批量采集其全部作品', `<span class="muted" id="authorTotal">${fmtCount(head.total || 0)} 位作者</span>
+  page.innerHTML = pageShell('作者库', '待采集与已入库作者 · 可多选批量采集全部作品', `<span class="muted" id="authorTotal">${fmtCount(head.total || 0)} 位作者</span>
     <button class="btn sm ghost" id="authorRefreshProfiles">刷新抖音数据</button>
     <button class="btn sm ghost" id="authorCatchUp">检查更新</button>
     <button class="btn sm ghost" id="authorPickMode">多选采集</button>`) +
@@ -983,17 +983,17 @@ async function renderAuthors() {
       const on = r;
       s.textContent = on ? '已关注' : '关注';
       s.classList.toggle('ghost', !on);
-      toast(on ? '已关注，新作品会在首页提示' : '已取消关注');
+      toast(on ? '已订阅，新作品会在作品页提示' : '已取消订阅');
       return;
     }
     const h = e.target.closest('[data-ahide]');
     if (h) {
       e.preventDefault(); e.stopPropagation();
-      if (!confirm('从关注作者列表移除这位作者？\n\n· 已有作品不会删除或移入回收站，仍可搜索和打开\n· 本地扫描暂时跳过该作者目录\n· 之后可在「作者项目管理 → 显示已删除」里恢复')) return;
+      if (!confirm('从作者列表移除这位作者？\n\n· 已有作品不会删除或移入回收站，仍可搜索和打开\n· 本地扫描暂时跳过该作者目录\n· 之后可在「作者项目管理 → 显示已删除」里恢复')) return;
       const r = await window.idy.authorHide(h.dataset.ahide, true).catch((err) => ({ ok: false, error: err.message }));
       if (!r || !r.ok) return toast('移除失败：' + ((r && r.error) || ''));
       if (!routeAlive(epoch)) return;
-      toast('已从关注列表移除，作品保留；可在作者项目管理恢复');
+      toast('已移出作者列表，作品保留；可在作者项目管理恢复');
       renderAuthors();
     }
   };
@@ -1068,7 +1068,7 @@ async function renderAuthor(id) {
     $('#subBtn').onclick = async () => {
       const v = await window.idy.subAuthor(a.id).catch((e) => { toast('操作失败：' + e.message); return null; });
       if (v === null || !routeAlive(epoch)) return;
-      toast(v ? '已订阅，首页会提示该作者新作品' : '已取消订阅');
+      toast(v ? '已订阅，作品页会提示该作者新作品' : '已取消订阅');
       renderAuthor(id);
     };
     if ($('#secBtn')) $('#secBtn').onclick = async () => {
@@ -1994,7 +1994,7 @@ async function renderProjects() {
     if (!ids.length) return toast('先勾选项目');
     if (op === 'del') {
       if (collectRunningGuard()) return;
-      if (!confirm(`删除选中的 ${ids.length} 个采集项目？\n\n· 只是移出采集列表，今后不再自动采集\n· 已有作品不会进回收站，仍可在首页、搜索和作者页正常查看\n· 勾选“显示已删除”后可双击工作状态恢复采集`)) return;
+      if (!confirm(`删除选中的 ${ids.length} 个采集项目？\n\n· 只是移出采集列表，今后不再自动采集\n· 已有作品不会进回收站，仍可在作品页、搜索和作者页正常查看\n· 勾选“显示已删除”后可双击工作状态恢复采集`)) return;
       let ok = 0;
       for (const id of ids) { const r = await window.idy.collectAuthorDelete(id).catch(() => null); if (r && r.ok) ok++; }
       toast(`已移出采集列表 ${ok} 个项目，本地作品保留`);
@@ -2027,10 +2027,10 @@ async function renderProjects() {
       await refreshProjects();
     } else if (op === 'purge') {
       if (collectRunningGuard()) return;
-      if (!confirm(`彻底删除选中的 ${ids.length} 个采集项目？\n\n· 只从采集列表和项目管理列表移除，不再自动/批量采集\n· 不删除磁盘文件、作品索引和作者资料\n· 作品仍可在首页、搜索、作者页、收藏和历史正常查看，关注页也保留该作者\n· 列表中不再显示；如需恢复采集，请重新添加作者链接/SEC_UID`)) return;
+      if (!confirm(`彻底删除选中的 ${ids.length} 个采集项目？\n\n· 只从采集列表和项目管理列表移除，不再自动/批量采集\n· 不删除磁盘文件、作品索引和作者资料\n· 作品仍可在作品页、搜索、作者页、收藏和历史正常查看，作者库也保留该作者\n· 列表中不再显示；如需恢复采集，请重新添加作者链接/SEC_UID`)) return;
       const r = await window.idy.projectsPurge(ids, false).catch((e) => ({ ok: false, error: e.message }));
       if (!r || !r.ok) return toast('彻底删除项目失败：' + ((r && r.error) || ''));
-      toast(`已从采集列表彻底移除 ${r.removed} 个项目，作品和关注页均保留${r.failed ? `，失败 ${r.failed}：${r.errors[0] || ''}` : ''}`);
+      toast(`已从采集列表彻底移除 ${r.removed} 个项目，作品和作者库均保留${r.failed ? `，失败 ${r.failed}：${r.errors[0] || ''}` : ''}`);
       pjDupIds = new Set();
       await refreshProjects();
     } else if (op === 'clear') {

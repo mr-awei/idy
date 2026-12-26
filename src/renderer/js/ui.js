@@ -180,7 +180,7 @@ async function selAction(act) {
     toast(`置顶成功 ${ok}${fail ? ` · 失败 ${fail}（每作者上限 10）` : ''}`);
   } else if (act === 'seen') {
     for (const id of ids) await window.idy.saveWatch(id, 1000, 1000, true).catch(() => { });
-    toast(`已标记 ${ids.length} 条看过，首页会降权`);
+    toast(`已标记 ${ids.length} 条看过，作品页会降权`);
   } else if (act === 'col') {
     const name = await askText('新建合集（选中作品都会加入）', { value: '批量合集' });
     if (!name) return;
@@ -259,7 +259,7 @@ document.addEventListener('contextmenu', async (e) => {
       toast(r.pinned ? `已置顶（${r.count}/10）` : '已取消置顶');
       if (routeAlive(epoch)) renderRoute();
     } }] : []),
-    { label: '标记为已看过', hint: '推荐降权', run: async () => { await window.idy.saveWatch(id, 1000, 1000, true); toast('已标记，首页会更少出现'); } },
+    { label: '标记为已看过', hint: '排序降权', run: async () => { await window.idy.saveWatch(id, 1000, 1000, true); toast('已标记，作品页会更少出现'); } },
     ...(authorId && !inAuthor ? [{ label: '去该作者主页', run: () => { location.hash = '#/author/' + authorId; } }] : []),
     { sep: true },
     { label: '查看评论', run: () => showComments(id) },
