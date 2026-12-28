@@ -7,7 +7,7 @@ const path = require('node:path');
 process.env.IDY_DATA_DIR = process.env.IDY_DATA_DIR || path.join(__dirname, '..', 'data');
 
 const { parseName, cleanTitle, idOf, isInside } = require('../src/main/library');
-const { isTopOf, feedMissingKnownLatest, cursorRecoveryAction, isAuthDyCode, isRetryablePostError, riskBackoffMs } = require('../src/main/douyin');
+const { isTopOf, feedMissingKnownLatest, cursorRecoveryAction, isAuthDyCode, isRetryablePostError, riskBackoffMs, Douyin } = require('../src/main/douyin');
 
 test('parseName 识别抖音 ID 与标题', () => {
   assert.deepEqual(parseName('7585769948145290536_你好世界.mp4'), { id: '7585769948145290536', title: '你好世界' });
@@ -66,4 +66,23 @@ test('抖音错误码区分登录失效与退避时长', () => {
   assert.equal(riskBackoffMs(1), 8000);
   assert.equal(riskBackoffMs(3), 32000);
   assert.equal(riskBackoffMs(99), 90000);
+});
+
+test('风控空壳不当成版本错误重试，并只在冷却窗口外翻倍', () => {
+  assert.equal(Douyin.versionBad({ _bad: 200 }), false);
+  assert.equal(Douyin.versionBad({ _bad: 403 }), false);
+  assert.equal(Douyin.versionBad({ status_code: 2154 }), true);
+  const d = new Douyin();
+  d.noteRisk(200);
+  assert.ok(d.cooldownLeft() > 15000 && d.cooldownLeft() <= 20000);
+  const base = d.riskBackoff;
+  assert.equal(base, 20000);
+  d.noteRisk(200);
+  assert.equal(d.riskBackoff, base);
+  d.cooldownUntil = Date.now() - 1;
+  d.noteRisk(200);
+  assert.equal(d.riskBackoff, 40000);
+  d.cooldownUntil = Date.now() - 1;
+  d.noteRisk(403);
+  assert.equal(d.riskBackoff, 80000);
 });

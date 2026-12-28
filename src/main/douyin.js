@@ -15,6 +15,11 @@ const VERSIONS = [
   { code: '290100', name: '29.1.0' },
   { code: '190500', name: '19.5.0' }
 ];
+// 抖音的风控/游客降级主要绑定在匿名设备标识上（ttwid/UIFID），登录态则保存在 sessionid 等 cookie 里。
+// 只清这些设备指纹类 cookie、不动登录 cookie，站点会重新签发一套设备标识，常用于把“空响应/旧列表”原地恢复成正常列表。
+const DEVICE_COOKIES = new Set([
+  'ttwid', 'UIFID', 'UIFID_TEMP', 'odin_tt', 'msToken', 's_v_web_id', '__ac_nonce', '__ac_signature', 'IsDouyinActive'
+]);
 // 与 PC 主页真实 aweme/post 请求对齐；缺这些参数时抖音可能在深分页返回重复游标或降级列表。
 const POST_QUERY = {
   channel: 'channel_pc_web',
@@ -60,8 +65,11 @@ class Douyin {
     this.version = GOOD_VERSION;
     this.badStreak = 0;
     this.minGap = 260;     // 两次请求之间的最小间隔，批量采集时会被临时调大
-    this.riskBackoff = 0;  // 403/429 后的指数退避毫秒数
+    this.riskBackoff = 0;  // 200 空响应 / 403 / 429 后的指数退避毫秒数
     this.cooldownUntil = 0;
+    this.rotating = null;
+    this.lastRotateAt = 0; // 上次重置设备标识的时间，避免短时间内反复换身份
+    this.rotateCount = 0;
     this.authAt = 0;
     this.authCache = null;
     this.authPromise = null;
@@ -88,16 +96,22 @@ class Douyin {
     return this.minGap;
   }
 
-  // 403/429 或 200 空壳都是站点要求降速/会话被拦；队列统一等待，避免多作者并发继续撞墙。
+  // 200 空壳 / 403 / 429 都是站点要求降速或会话被拦；队列统一等待，避免多作者并发继续撞墙。
+  // 冷却窗口内不重复翻倍：并发作者在同一窗口里连续撞墙时，不该把退避瞬间拉满。
   noteRisk(status) {
     const code = Number(status) || 0;
     const hard = code === 403 || code === 429;
     const emptyShell = code === 200;
     if (!hard && !emptyShell) return;
-    const base = hard ? 4000 : 2500;
-    const max = hard ? 120000 : 45000;
+    if (Date.now() < this.cooldownUntil) return;
+    const base = emptyShell ? 20000 : 15000;
+    const max = 180000;
     this.riskBackoff = Math.min(max, Math.max(base, (this.riskBackoff || base / 2) * 2));
     this.cooldownUntil = Date.now() + this.riskBackoff;
+  }
+
+  cooldownLeft() {
+    return Math.max(0, this.cooldownUntil - Date.now());
   }
 
   // 不清除登录 Cookie，只重建隐藏页面和登录态缓存，让后续请求重新生成页面环境。
@@ -107,6 +121,38 @@ class Douyin {
     this.authCache = null;
     this.authPromise = null;
     return this.ensure().catch(() => false);
+  }
+
+  // 风控自愈：只清匿名设备 cookie（ttwid/UIFID 等），保留登录态，重载页面让站点重新签发设备标识。
+  // 同一时间窗口内只允许一次，且必须排在串行队列里执行，避免和正在进行的请求抢页面。
+  rotateSession() {
+    return this.enqueue(() => this._rotateSession());
+  }
+
+  async _rotateSession() {
+    const now = Date.now();
+    if (now - this.lastRotateAt < 60000) return false;
+    if (this.rotating) return this.rotating;
+    this.rotating = (async () => {
+      try {
+        const cookies = await this.ses.cookies.get({ domain: '.douyin.com' }).catch(() => []);
+        for (const c of cookies) {
+          if (!DEVICE_COOKIES.has(c.name)) continue;
+          const host = String(c.domain || 'www.douyin.com').replace(/^\./, '');
+          await this.ses.cookies.remove('https://' + host + (c.path || '/'), c.name).catch(() => { });
+        }
+        this.lastRotateAt = Date.now();
+        this.rotateCount++;
+        this.riskBackoff = 0;
+        this.cooldownUntil = 0;
+        this.ready = false;
+        await this.boot();
+        return !!this.ready;
+      } catch {
+        return false;
+      }
+    })().finally(() => { this.rotating = null; });
+    return this.rotating;
   }
 
   noteHealthy() {
@@ -179,8 +225,10 @@ class Douyin {
         e.cancelled = true;
         throw e;
       }
+      // 固定节拍本身也像脚本；给最小间隔加 ±20% 抖动，冷却时间不受影响
+      const pace = this.minGap * (0.8 + Math.random() * 0.4);
       const gap = Math.max(
-        this.minGap - (Date.now() - this.lastAt),
+        pace - (Date.now() - this.lastAt),
         this.cooldownUntil - Date.now(),
       );
       const until = Date.now() + Math.max(0, gap);
@@ -218,10 +266,11 @@ class Douyin {
     return false;
   }
 
-  // 版本相关的 JSON 错误码：参数过期/签名不符，换版本才有意义
+  // 版本相关的 JSON 错误码：参数过期/签名不符，换版本才有意义。
+  // 注意非 JSON 空响应（out._bad，如 200 空壳 / 403 / 429）是风控或降级，不是版本问题：
+  // 换版本重发只会把请求数翻倍、把风控撞得更死，交给 noteRisk 全局冷却处理。
   static versionBad(out) {
-    if (!out || typeof out !== 'object') return false;
-    if (out._bad) return true;
+    if (!out || typeof out !== 'object' || out._bad) return false;
     const code = Number(out.status_code || 0);
     return code === 2154 || code === 8 || code === 9 || code === 15;
   }
@@ -245,8 +294,9 @@ class Douyin {
               credentials: 'include', headers: { referer: 'https://www.douyin.com/' }, signal: ac.signal
             });
             const text = await r.text();
-            if (!text || text[0] !== '{') return { _bad: r.status || 0, _head: text.slice(0, 120) };
-            return JSON.parse(text);
+            const body = String(text || '').replace(/^\uFEFF/, '');
+            if (!body.trim() || body.trimStart()[0] !== '{') return { _bad: r.status || 0, _head: body.slice(0, 120) };
+            return JSON.parse(body);
           } finally {
             clearTimeout(tm);
             window.__idyACs.delete(ac);
@@ -262,17 +312,22 @@ class Douyin {
         await this.ensure().catch(() => { });
         throw e;
       }
-      if (out && out._bad) this.noteRisk(out._bad);
+      if (out && out._bad) {
+        // 200 空壳 / 403 / 429 是风控或降级信号：直接交给全局冷却，不再换版本立刻重发
+        this.noteRisk(out._bad);
+        lastBad = out;
+        break;
+      }
       if (Douyin.versionBad(out)) { lastBad = out; continue; }
       this.badStreak = 0;
       this.noteHealthy();
       this.version = GOOD_VERSION = order[vi];
       return out;
     }
-    // 所有版本都失败：既是版本问题也可能是整条链路被拦，先做存活探测
     this.badStreak++;
-    const hard = lastBad && (lastBad._bad === 403 || lastBad._bad === 429);
-    if (this.badStreak >= 5 || hard) {
+    const blockedBad = !!(lastBad && lastBad._bad);
+    if (!blockedBad && lastErr && this.badStreak >= 5) {
+      // 只有非风控的连续异常（页面环境损坏等）才做存活探测/重建，避免风控期间多打请求
       this.badStreak = 0;
       const alive = await this.alive();
       if (!alive) { this.ready = false; await this.ensure().catch(() => { }); }
@@ -283,7 +338,10 @@ class Douyin {
 
   // 供任务中心/诊断用的一行状态
   state() {
-    return { busy: this.busy, pending: this.pending, version: this.version.name, badStreak: this.badStreak };
+    return {
+      busy: this.busy, pending: this.pending, version: this.version.name, badStreak: this.badStreak,
+      cooldownLeft: this.cooldownLeft(), rotateCount: this.rotateCount,
+    };
   }
 
   detail(awemeId) {
@@ -291,6 +349,34 @@ class Douyin {
       const d = r && r.aweme_detail;
       return d ? normalizeAweme(d) : null;
     });
+  }
+
+  // 用公开作品页 HTML 判断某条作品是否仍可见：true=仍公开 / false=已删除或不可见 / null=无法确认。
+  // 不用 aweme/detail 接口，因为详情接口本身经常受签名校验/风控返回空，会把“被拦”误判成“已删除”。
+  awemeAlive(awemeId) {
+    return this.enqueue(() => this._awemeAlive(awemeId));
+  }
+
+  async _awemeAlive(awemeId) {
+    try {
+      await this.ensure();
+      const r = await this.evaluate(`(async () => {
+        try {
+          const ac = new AbortController();
+          const tm = setTimeout(() => ac.abort(), 8000);
+          const r = await fetch('/video/' + encodeURIComponent(${JSON.stringify(String(awemeId))}), { credentials: 'include', headers: { accept: 'text/html' }, signal: ac.signal });
+          const t = await r.text();
+          clearTimeout(tm);
+          if (!t || t.length < 400) return 'unknown';
+          if (/作品不存在|该作品已删除|作品已删除|作品已失效|内容无法查看|该作品暂时无法播放|暂不支持查看/.test(t)) return 'gone';
+          if (/MS4wLjABAAAA|"aweme_id"|\\\\"aweme_id\\\\"/.test(t)) return 'alive';
+          return 'unknown';
+        } catch (e) { return 'unknown'; }
+      })()`);
+      if (r === 'gone') return false;
+      if (r === 'alive') return true;
+      return null;
+    } catch { return null; }
   }
 
   // aweme/detail 现在被签名校验拦成空 body；但带 cookie 抓图文页 HTML，
@@ -340,10 +426,12 @@ class Douyin {
         // HTTP 200 空 body / 非 0 状态码是风控或登录态降级，不能当成“作者 0 作品”。
         if (r._bad || (r.status_code !== undefined && Number(r.status_code) !== 0)) {
           const code = r._bad || r.status_code;
-          const msg = r.status_msg || r.message || (r._bad ? '作品接口返回空响应' : '作品接口返回错误');
-          const e = new Error(`${msg}（${code}）`);
+          const head = String(r._head || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+          const base = r.status_msg || r.message || (r._bad ? '作品接口返回空响应' : '作品接口返回错误');
+          const e = new Error(`${base}（${code}）${head ? '：' + head : ''}`);
           e.dyBlocked = true;
           e.dyCode = code;
+          e.dyHead = head;
           throw e;
         }
         return { items: (r.aweme_list || []).map(normalizeAweme), hasMore: !!r.has_more, cursor: r.max_cursor || 0 };
@@ -547,8 +635,9 @@ class Douyin {
               '&' + ${JSON.stringify(extraQs)};
             const r = await fetch(u, { credentials: 'include', headers: { referer: 'https://www.douyin.com/' }, signal: ac.signal });
             const t = await r.text();
-            if (!t || t[0] !== '{') return { items: [], hasMore: false, bad: r.status, bodyLen: t.length, head: t.slice(0, 80) };
-            const j = JSON.parse(t);
+            const body = String(t || '').replace(/^\uFEFF/, '');
+            if (!body.trim() || body.trimStart()[0] !== '{') return { items: [], hasMore: false, bad: r.status, bodyLen: body.length, head: body.slice(0, 80) };
+            const j = JSON.parse(body);
             const items = (j.aweme_list || []).map((a) => ({
               awemeId: a.aweme_id, desc: a.desc || '', isTop: __isTop(a),
               createTime: (a.create_time || 0) * 1000,
@@ -572,15 +661,20 @@ class Douyin {
         })()`);
         if (out && (out.bad || (out.statusCode !== undefined && Number(out.statusCode) !== 0))) {
           const code = out.bad || out.statusCode;
-          if (out.bad) this.noteRisk(out.bad);
-          blocked = new Error(out.statusMsg || (out.bad ? '作品接口返回空响应' : '作品接口返回错误') + `（${code}）`);
+          if (out.bad) { this.noteRisk(out.bad); blocked = new Error('作品接口返回空响应' + `（${code}）` + (out.head ? '：' + String(out.head).replace(/\s+/g, ' ').trim() : '')); }
+          else blocked = new Error((out.statusMsg || '作品接口返回错误') + `（${code}）`);
           blocked.dyBlocked = true;
           blocked.dyCode = code;
+          // 非 JSON 空壳/403/429 是风控信号，换版本重发只会加倍触发风控；JSON 版本错误码才回退下一版本
+          if (out.bad || !Douyin.versionBad({ status_code: out.statusCode })) break;
           continue;
         }
-        if (out && !out.bad && out.items && out.items.length) { this.version = GOOD_VERSION = ver; return { items: out.items, hasMore: out.hasMore, cursor: out.cursor }; }
-        // 合法 JSON 但空列表：可能是该版本返回的裁剪结果，继续试下一个版本，同时留作兜底
-        if (out && !out.bad && out.items && !empty) { empty = { items: [], hasMore: !!out.hasMore, cursor: out.cursor || 0 }; this.version = GOOD_VERSION = ver; }
+        if (out && !out.bad && out.items) {
+          // 合法 JSON（含空列表）即为权威结果，不再为了“空列表可能被裁剪”多打一个版本
+          if (out.items.length) this.version = GOOD_VERSION = ver;
+          return { items: out.items, hasMore: !!out.hasMore, cursor: out.cursor || 0 };
+        }
+        if (!empty) empty = { items: [], hasMore: false, cursor: 0 };
       } catch (e) {
         if (typeof this.cancelGate === 'function' && this.cancelGate()) { e.cancelled = true; throw e; }
       }

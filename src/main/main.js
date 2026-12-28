@@ -10,7 +10,7 @@ const { Library } = require('./library');
 const { Config } = require('./config');
 const { init: initLog, logError, readRecent, stats: logStats, clear: logClear } = require('./log');
 const dy = require('./douyin').default;
-const { feedMissingKnownLatest, cursorRecoveryAction, isAuthDyCode, isRetryablePostError, riskBackoffMs } = require('./douyin');
+const { feedMissingKnownLatest, cursorRecoveryAction, isAuthDyCode, isRetryablePostError } = require('./douyin');
 const { MpvEngine } = require('./mpv');
 const { ComponentManager } = require('./components');
 let config = null;
@@ -1603,8 +1603,9 @@ app.whenReady().then(async () => {
     const auto = config.get('autoDownload', false);
     catchUpStop = false;
     const task = taskStart('dyCatchUp', requestedIds.length ? '关注页检查更新' : '关注作者追更', { total: authors.length });
-    let found = 0, downloaded = 0, failed = 0;
+    let found = 0, downloaded = 0, failed = 0, blockedStreak = 0;
     const errors = [];
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     try {
       for (let i = 0; i < authors.length; i++) {
         if (catchUpStop) break;
@@ -1614,19 +1615,54 @@ app.whenReady().then(async () => {
           const chk = await verifyAuthorBinding(a);
           if (!chk.ok) { failed++; errors.push(`${a.name}：${chk.reason || '身份核验失败'}`); continue; }
           if (chk.secUid) a.sec_uid = chk.secUid;
+          const cool = dy.cooldownLeft ? dy.cooldownLeft() : 0;
+          for (let left = Math.min(cool, 60000); left > 0 && !catchUpStop; left -= 500) await sleep(500);
+          if (catchUpStop) break;
+          const latestLocal = lib.db.prepare(`
+            SELECT douyin_id AS id, dy_create_time AS createTime FROM work
+            WHERE author_id=? AND status='ok' AND douyin_id!='' AND dy_create_time>0
+            ORDER BY dy_create_time DESC LIMIT 1`).get(a.id);
           let posts = null;
+          const fetchOne = () => Promise.race([
+            dy.posts(a.sec_uid, 0, 12),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('作品列表请求超时')), 20000)),
+          ]);
           try {
-            posts = await Promise.race([
-              dy.posts(a.sec_uid, 0, 12),
-              new Promise((_, reject) => setTimeout(() => reject(new Error('作品列表请求超时')), 20000)),
-            ]);
+            posts = await fetchOne();
           } catch (err) {
             failed++;
+            const blockedErr = !!(err && err.dyBlocked);
+            if (blockedErr) {
+              blockedStreak++;
+              if (dy.rotateSession) await dy.rotateSession().catch(() => false);
+              if (blockedStreak >= 3) {
+                if (errors.length < 8) errors.push(`${a.name}：${err.message || '拉取失败'}（连续风控，已暂停追更）`);
+                break;
+              }
+            } else blockedStreak = 0;
             if (errors.length < 8) errors.push(`${a.name}：${err.message || '拉取失败'}`);
-            await new Promise((r) => setTimeout(r, 1200));
+            await sleep(1200);
             continue;
           }
           if (!posts || !Array.isArray(posts.items)) { failed++; continue; }
+          blockedStreak = 0;
+          if (feedMissingKnownLatest(latestLocal, posts.items)) {
+            // 旧列表（游客/风控降级）：确认本地最新作品未删除后，重置匿名设备标识重拉一次
+            let alive = null;
+            try { alive = dy.awemeAlive ? await dy.awemeAlive(latestLocal.id) : null; } catch { }
+            if (alive !== false && !catchUpStop && dy.rotateSession) {
+              const rotated = await dy.rotateSession().catch(() => false);
+              if (rotated) {
+                const again = await fetchOne().catch(() => null);
+                if (again && Array.isArray(again.items) && !feedMissingKnownLatest(latestLocal, again.items)) posts = again;
+              }
+            }
+            if (feedMissingKnownLatest(latestLocal, posts.items)) {
+              failed++;
+              if (errors.length < 8) errors.push(`${a.name}：作品列表停留在旧作品（游客/风控降级），重置会话后仍未恢复，已跳过`);
+              continue;
+            }
+          }
           const fresh = posts.items.filter((w) => {
             if (!w.awemeId || !w.secUid || w.secUid !== a.sec_uid) return false;
             const had = lib.db.prepare('SELECT 1 FROM work WHERE douyin_id=?').get(w.awemeId);
@@ -1646,7 +1682,7 @@ app.whenReady().then(async () => {
           failed++;
           if (errors.length < 8) errors.push(`${a.name}：${err.message || '检查失败'}`);
         }
-        if (i < authors.length - 1) await new Promise((r) => setTimeout(r, 900 + Math.round(Math.random() * 900)));
+        if (i < authors.length - 1) await sleep(900 + Math.round(Math.random() * 900));
       }
       taskFinish(task, catchUpStop ? 'cancelled' : (failed ? 'error' : 'done'), `新作品 ${found} 条 · 下载 ${downloaded} 条 · 失败 ${failed}`);
       if (downloaded) broadcast('library:reloaded', { at: Date.now(), reason: 'catchup' });
@@ -2555,8 +2591,8 @@ app.whenReady().then(async () => {
     // 采集节奏系数：设置里的「请求间隔」越大越慢（1200ms = 原来的默认节奏）
     const gapK = Math.max(0.35, Math.min(6, st.gap / 1200));
     const pace = { pageMin: PACE.pageMin * gapK, pageSpan: PACE.pageSpan * gapK, itemMin: PACE.itemMin * gapK, itemSpan: PACE.itemSpan * gapK, authorMin: PACE.authorMin * gapK, authorSpan: PACE.authorSpan * gapK };
-    // 采集期间把抖音请求的最小间隔拉大，结束再恢复
-    if (dy.setPacing) dy.setPacing(650 * gapK);
+    // 采集期间把抖音请求的最小间隔拉大，结束再恢复；默认 1200ms 设置对应约 1.8s 一次请求
+    if (dy.setPacing) dy.setPacing(Math.round(st.gap * 1.5));
     const task = taskStart('collect', `采集 ${targets.length} 个目标`, { total: targets.length, cancelable: true });
     const report = [];
     let downloaded = 0, skipped = 0, failed = 0, downloadFailed = 0, pending = 0, worksSeen = 0;
@@ -2688,12 +2724,20 @@ app.whenReady().then(async () => {
       push({ target: '登录状态', ok: false, reason: auth.reason || '暂时无法确认抖音登录态，作品列表可能不完整' });
     }
 
-    // 翻页：限流/空壳/超时先指数退避并重建隐藏会话，再换无签名通道兜底；明确登录失效才停止。
+    // 翻页：风控/空壳/超时先进入全局冷却，并重置匿名设备标识（保留登录态）后重试一次。
+    // 不在这里反复换版本/换无签名通道：两条通道打的是同一个已签名接口，重发只会把一次失败放大成十几条请求继续撞风控。
     const fetchPosts = async (secUid, cursor, diag = {}, extra = {}, onStatus = null) => {
       let postsError = null;
-      for (let attempt = 0; attempt < 3; attempt++) {
+      for (let attempt = 0; attempt < 2; attempt++) {
         if (stopped()) return null;
+        const cool = dy.cooldownLeft ? dy.cooldownLeft() : 0;
+        if (cool > 0) {
+          onStatus && onStatus(`抖音风控冷却中，${Math.ceil(cool / 1000)} 秒后自动继续`);
+          await waitStoppable(cool + jitter(600, 1600));
+          if (stopped()) return null;
+        }
         let p = null;
+        postsError = null;
         try {
           p = await dy.posts(secUid, cursor, 18, extra);
         } catch (e) {
@@ -2705,31 +2749,24 @@ app.whenReady().then(async () => {
           if (attempt > 0) slowDown();
           return p;
         }
-
-        const code = postsError && postsError.dyCode;
+        const code = Number(postsError && postsError.dyCode) || 0;
         if (isAuthDyCode(code)) {
           collectState.riskAbort = true;
           collectState.riskReason = '抖音登录态已失效，作品列表被降级；请在设置中重新登录后继续。';
           collectState.stop = true;
           break;
         }
-        if (attempt >= 2 || !isRetryablePostError(postsError)) break;
+        if (attempt >= 1 || !isRetryablePostError(postsError)) break;
         slowDown();
-        const ms = riskBackoffMs(attempt + 1);
-        onStatus && onStatus(`抖音暂时限流或网络异常，${Math.round(ms / 1000)} 秒后自动重试 ${attempt + 1}/2`);
-        await waitStoppable(ms);
+        onStatus && onStatus('抖音返回空列表/限流，正在重置会话标识并冷却后重试…');
+        const rotated = dy.rotateSession ? await dy.rotateSession().catch(() => false) : false;
         if (stopped()) return null;
-        if (attempt === 1 && dy.recoverSession) await dy.recoverSession();
+        if (!rotated) break;
+        const left = dy.cooldownLeft ? dy.cooldownLeft() : 0;
+        if (left > 0) await waitStoppable(left + jitter(600, 1600));
       }
       if (stopped()) return null;
-      // 签名通道超时/空响应/被拦时，统一用页面内无签名通道兜底一次；仍失败再交给上层熔断。
-      try {
-        const raw = await dy.postsRaw(secUid, cursor, 18, extra);
-        if (raw && Array.isArray(raw.items) && (raw.items.length || !raw.hasMore)) return raw;
-      } catch (e) {
-        postsError = postsError || e;
-      }
-      diag.error = postsError;
+      diag.error = postsError || diag.error;
       slowDown();
       return null;
     };
@@ -2882,7 +2919,7 @@ app.whenReady().then(async () => {
           if (!p) {
             listIncomplete = true;
             incompleteReason = blocked
-              ? `抖音作品接口拒绝返回列表（${postDiag.error.message || '空响应/风控'}）；账号资料接口仍可访问，通常是登录态被降级或请求被风控。请在设置中重新登录抖音、降低采集频率或稍后再试。已停止该作者，不会自动改绑 SEC_UID。`
+              ? `抖音作品接口拒绝返回列表（${postDiag.error.message || '空响应/风控'}）；已自动重置会话标识重试仍失败，通常是登录态被降级或请求被风控。已停止该作者，不会自动改绑 SEC_UID；请稍后重试、降低采集频率或重新登录抖音。`
               : '作品列表拉取失败或返回不完整，可能触发风控、需要登录，或该账号已清空/隐藏作品。已停止且不会自动改绑 SEC_UID；请稍后重试，或用 Excel/正确主页链接人工核对绑定。';
             lastErrMsg = incompleteReason;
             logError('collect.posts', postDiag.error || new Error(incompleteReason));
@@ -2895,12 +2932,28 @@ app.whenReady().then(async () => {
           if (page === 1 && t.id && t.secUid) {
             const localLatest = latestLocalWorkStmt.get(t.id);
             if (feedMissingKnownLatest(localLatest, p.items)) {
-              let live = null;
-              try { live = await dy.detail(localLatest.id); } catch { }
-              // 作者删除/私密旧作时详情会拿不到，这是正常本地残留，不能误判成登录降级。
-              if (live && (!live.secUid || live.secUid === t.secUid)) {
+              // 首页整体停在旧作品：先用公开作品页 HTML 确认本地最新那条是否已删/私密，
+              // 不依赖经常被签名校验/风控拦空的 aweme/detail 接口，否则会把降级旧列表当成“没有更新”。
+              let alive = null;
+              try { alive = dy.awemeAlive ? await dy.awemeAlive(localLatest.id) : null; } catch { }
+              if (alive !== false && !stopped()) {
+                // 典型是游客/风控降级返回了旧列表：保留登录态、只换匿名设备标识后重拉首页一次
+                authorStateSet(t.id, { status: 'running', page, fresh, skipped: Math.max(0, seen - fresh), failed: authorFailed, reason: '首页疑似旧列表，正在重置会话标识并重拉…', dir: authorDirName });
+                const rotated = dy.rotateSession ? await dy.rotateSession().catch(() => false) : false;
+                if (rotated && !stopped()) {
+                  postDiag.error = null;
+                  const again = await fetchPosts(t.secUid, 0, postDiag, {}, (reason) => {
+                    if (t.id) authorStateSet(t.id, { status: 'running', page, fresh, skipped: Math.max(0, seen - fresh), failed: authorFailed, reason, dir: authorDirName });
+                  });
+                  if (again && !feedMissingKnownLatest(localLatest, again.items)) {
+                    p = again;
+                    lastPage = p;
+                  }
+                }
+              }
+              if (alive !== false && !stopped() && feedMissingKnownLatest(localLatest, p.items)) {
                 listIncomplete = true;
-                incompleteReason = `作品列表疑似被抖音降级：本地最新作品 ${localLatest.id} 仍公开且属于该作者，但接口首页未返回，不能判定为“没有更新”。通常是登录态失效、游客限制或风控，请重新登录抖音/降低频率后重试；不会自动改绑 SEC_UID。`;
+                incompleteReason = `作品列表疑似被抖音降级：本地最新作品 ${localLatest.id} 仍公开且属于该作者，但接口首页未返回，重置会话标识后仍未恢复；已停止该作者，不会把旧列表当成“没有更新”，也不会自动改绑 SEC_UID。请稍后重试或重新登录抖音。`;
                 lastErrMsg = incompleteReason;
                 stopAuthor = true;
                 if (t.id) {
@@ -2916,7 +2969,7 @@ app.whenReady().then(async () => {
               }
             }
           }
-          let pageFresh = 0, pageFailed = 0, pageExisting = 0;
+          let pageFresh = 0, pageFailed = 0, pageExisting = 0, pageDup = 0;
           for (const it of p.items) {
             if (stopped() || stopAuthor) break;
             const itemSec = String(it.secUid || '').trim();
@@ -2937,7 +2990,7 @@ app.whenReady().then(async () => {
               break;
             }
             const itemKey = String(it.awemeId || '');
-            if (itemKey && processedIds.has(itemKey)) continue;
+            if (itemKey && processedIds.has(itemKey)) { pageDup++; continue; }
             if (itemKey) processedIds.add(itemKey);
             if (!it.isTop && itemKey) lastItemId = itemKey;
             if (limit && fresh >= limit) { stopAuthor = true; break; }
@@ -2995,12 +3048,15 @@ app.whenReady().then(async () => {
             taskUpdate(task, { note: `${full.authorName || t.secUid} · 本次新采 ${fresh}${limit ? '/' + limit : ''} · 累计下载 ${downloaded} · 并行 ${desired} 位作者` });
             await waitStoppable(jitter(pace.itemMin, pace.itemSpan));
           }
+          // 降级响应可能游标在动但整页都是重复作品：同样按停滞处理，否则会空转继续撞接口
+          const pageDuplicated = p.items.length > 0 && pageDup === p.items.length;
           const cursorStalled = !!p.hasMore && Number(p.cursor || 0) === Number(cursor);
-          if (!p.items.length || pageFailed > pageFresh || cursorStalled) slowDown(); else speedUp();
+          const stalledPage = cursorStalled || pageDuplicated;
+          if (!p.items.length || pageFailed > pageFresh || stalledPage) slowDown(); else speedUp();
           emitStats(true);
           // 日常增量：作品按时间倒序，连续 N 页全部已在本地，就认为已追到上次采集位置。
           // 这不能证明更老的历史页无遗漏；需要补漏时由手动「全量补漏」深翻。
-          if (incremental && skipExisting && !stopAuthor && !pageFailed
+          if (incremental && skipExisting && !stopAuthor && !pageFailed && !pageDuplicated
             && p.items.length > 0 && pageExisting === p.items.length) {
             knownStreakPages++;
             if (knownStreakPages >= st.incrementalPages) {
@@ -3014,7 +3070,7 @@ app.whenReady().then(async () => {
             cursor = p.cursor || cursor;
             break;
           }
-          if (!cursorStalled) {
+          if (!stalledPage) {
             cursorStallAttempts = 0;
             cursor = p.cursor;
             if (!stopAuthor) await waitStoppable(jitter(pace.pageMin, pace.pageSpan));
@@ -3029,7 +3085,7 @@ app.whenReady().then(async () => {
           });
           if (recovery === 'backoff') {
             cursorStallAttempts++;
-            if (t.id) authorStateSet(t.id, { status: 'running', page, fresh, skipped: Math.max(0, seen - fresh), failed: authorFailed, reason: `游标暂停，退避重试 ${cursorStallAttempts}/2`, dir: authorDirName });
+            if (t.id) authorStateSet(t.id, { status: 'running', page, fresh, skipped: Math.max(0, seen - fresh), failed: authorFailed, reason: `${pageDuplicated ? '接口返回重复页' : '游标暂停'}，退避重试 ${cursorStallAttempts}/2`, dir: authorDirName });
             await waitStoppable(jitter(6000, 12000));
             if (stopped()) break;
             continue;
@@ -3048,6 +3104,13 @@ app.whenReady().then(async () => {
             await waitStoppable(jitter(3000, 6000));
             if (stopped()) break;
             continue;
+          }
+          if (!listIncomplete) {
+            listIncomplete = true;
+            incompleteReason = pageDuplicated
+              ? `接口在第 ${page} 页返回整页重复作品（疑似游客/风控降级），退避重试${fullScan ? '并定位续翻' : ''}仍未恢复，已停止该作者；请稍后重试或降低采集频率。`
+              : `分页游标在第 ${page} 页停止前进，已处理 ${seen} 条；已退避重试${fullScan ? '并定位续翻' : ''}仍未恢复，不能据此认定已到最后一页。`;
+            lastErrMsg = incompleteReason;
           }
           break;
         }
