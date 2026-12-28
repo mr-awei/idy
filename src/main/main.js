@@ -10,7 +10,7 @@ const { Library, SINGLE_WORK_DIR, singleWorkRoot, virtualGroupOf } = require('./
 const { Config } = require('./config');
 const { init: initLog, logError, readRecent, stats: logStats, clear: logClear } = require('./log');
 const dy = require('./douyin').default;
-const { feedMissingKnownLatest, cursorRecoveryAction, isAuthDyCode, isRetryablePostError } = require('./douyin');
+const { feedMissingKnownLatest, cursorRecoveryAction, isAuthDyCode, isRetryablePostError, parseDouyinTarget } = require('./douyin');
 const { MpvEngine } = require('./mpv');
 const { ComponentManager } = require('./components');
 let config = null;
@@ -2476,33 +2476,17 @@ app.whenReady().then(async () => {
     }).catch(() => { });
     return { ok: true, total: list.length, started: targets.length };
   });
-  function extractUrl(line) {
-    const s = String(line || '').trim();
-    if (!s) return '';
-    const m = s.match(/https?:\/\/[^\s，,。、"']+/);
-    if (m) return m[0];
-    if (/^(v\.douyin\.com|www\.douyin\.com|douyin\.com)\//i.test(s)) return 'https://' + s;
-    return s;
-  }
-  function parseTarget(line) {
-    const url = extractUrl(line);
-    if (!url) return null;
-    const user = url.match(/douyin\.com\/(?:share\/)?user\/([A-Za-z0-9_\-]+)/i);
-    if (user) return { type: 'author', secUid: user[1], raw: line };
-    const aw = url.match(/douyin\.com\/(?:share\/)?(?:video|note|slides)\/(\d{6,25})/i);
-    if (aw) return { type: 'video', awemeId: aw[1], raw: line };
-    // 电脑版复制出来的链接常是 discover?modal_id=xxx
-    const modal = url.match(/[?&]modal_id=(\d{6,25})/i);
-    if (modal) return { type: 'video', awemeId: modal[1], raw: line };
-    if (/^MS4wLjAB[A-Za-z0-9_\-]{20,}$/.test(url)) return { type: 'author', secUid: url, raw: line };
-    if (/^\d{15,25}$/.test(url)) return { type: 'video', awemeId: url, raw: line };
-    if (/v\.douyin\.com\//i.test(url)) return { type: 'short', url, raw: line };
-    return { type: 'unknown', raw: line };
-  }
+  const parseTarget = parseDouyinTarget;
   async function resolveShort(url) {
     try {
       const res = await electronNetFetch(url);
-      return (res && res.url) || '';
+      const finalUrl = (res && res.url) || '';
+      if (finalUrl && parseTarget(finalUrl).type !== 'short') return finalUrl;
+      // 个别风控/中间页不发 302，只在 HTML 里给 canonical/aweme_id；从正文兜底提取。
+      const html = await (res && res.text ? res.text() : Promise.resolve('')).catch(() => '');
+      const m = String(html || '').match(/(?:video|note|slides)\/(\d{6,25})|[?&](?:modal_id|aweme_id|item_id)=(\d{6,25})/);
+      if (m) return `https://www.douyin.com/video/${m[1] || m[2]}`;
+      return finalUrl;
     } catch { return ''; }
   }
   // 作者在库里已有目录（比如旧工具建的「49」）就沿用它，采集不会另起一个同名目录

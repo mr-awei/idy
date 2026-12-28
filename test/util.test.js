@@ -7,7 +7,10 @@ const path = require('node:path');
 process.env.IDY_DATA_DIR = process.env.IDY_DATA_DIR || path.join(__dirname, '..', 'data');
 
 const { parseName, cleanTitle, idOf, isInside, singleWorkRoot, virtualGroupOf } = require('../src/main/library');
-const { isTopOf, feedMissingKnownLatest, cursorRecoveryAction, isAuthDyCode, isRetryablePostError, riskBackoffMs, Douyin } = require('../src/main/douyin');
+const {
+  isTopOf, feedMissingKnownLatest, cursorRecoveryAction, isAuthDyCode, isRetryablePostError,
+  riskBackoffMs, Douyin, parseDouyinTarget, pickVideoSources,
+} = require('../src/main/douyin');
 
 test('parseName 识别抖音 ID 与标题', () => {
   assert.deepEqual(parseName('7585769948145290536_你好世界.mp4'), { id: '7585769948145290536', title: '你好世界' });
@@ -93,4 +96,39 @@ test('风控空壳不当成版本错误重试，并只在冷却窗口外翻倍',
   d.cooldownUntil = Date.now() - 1;
   d.noteRisk(403);
   assert.equal(d.riskBackoff, 80000);
+});
+
+test('parseDouyinTarget 识别整段分享文案和 iesdouyin 分享页', () => {
+  const share = '3.82 g@o.DH 军人吃太甜的不好? https://v.douyin.com/5NkKvAEpNfg/ 复制此链接，打开Dou音搜索';
+  assert.deepEqual(
+    (({ type, awemeId, url }) => ({ type, awemeId, url }))(parseDouyinTarget(share)),
+    { type: 'short', awemeId: undefined, url: 'https://v.douyin.com/5NkKvAEpNfg/' }
+  );
+  const web = parseDouyinTarget('https://www.iesdouyin.com/share/video/7722423693170789675/?from=share');
+  assert.equal(web.type, 'video');
+  assert.equal(web.awemeId, '7722423693170789675');
+  const modal = parseDouyinTarget('https://www.douyin.com/discover?modal_id=7722423693170789675');
+  assert.equal(modal.awemeId, '7722423693170789675');
+});
+
+test('pickVideoSources 按 4K/2K/1080p 清晰度降级排序', () => {
+  const url = (id) => `https://cdn.example/${id}.mp4`;
+  const picked = pickVideoSources({
+    width: 720,
+    height: 1280,
+    play_addr: { width: 720, height: 1280, url_list: [url('top-low')] },
+    bit_rate: [
+      { bit_rate: 900000, gear_name: 'lower_720', play_addr: { width: 720, height: 1280, url_list: [url('720')] } },
+      { bit_rate: 4000000, gear_name: 'normal_1080', play_addr: { width: 1080, height: 1920, url_list: [url('1080')] } },
+      { bit_rate: 12000000, gear_name: 'adapt_4k', play_addr: { width: 2160, height: 3840, url_list: [url('4k-a'), url('4k-b')] } },
+    ],
+  });
+  assert.equal(picked.height, 3840);
+  assert.deepEqual(picked.urls.slice(0, 3), [url('4k-a'), url('4k-b'), url('1080')]);
+
+  const inferred = pickVideoSources({
+    bit_rate: [{ bit_rate: 1, gear_name: 'adapt_2k', play_addr: { url_list: [url('2k')] } }],
+  });
+  assert.equal(inferred.height, 1440);
+  assert.equal(inferred.url, url('2k'));
 });

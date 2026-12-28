@@ -49,6 +49,43 @@ const IS_TOP_JS = `(a) => {
 }`;
 const isTopOf = new Function('return ' + IS_TOP_JS)();
 
+const DOUYIN_HOST_RE = '(?:[a-z0-9-]+\\.)*(?:douyin|iesdouyin)\\.com';
+const SEC_UID_RE = /MS4w[A-Za-z0-9_-]{20,}/;
+
+// 从整段分享文案里抠 URL；允许没有 http 前缀，也不把中文标点/右括号带进路径。
+function extractDouyinUrl(line) {
+  const s = String(line || '').trim();
+  if (!s) return '';
+  const m = s.match(new RegExp(
+    '(?:https?://)?' + DOUYIN_HOST_RE + '/[^\\s，,。、；：！？“”‘’（）()【】\\[\\]《》"\']+',
+    'i'
+  ));
+  if (m) return m[0].replace(/[.,!?;:，。、；：！？]+$/, '');
+  return s;
+}
+
+function parseDouyinTarget(line) {
+  const raw = String(line || '');
+  const url = extractDouyinUrl(raw);
+  if (!url) return null;
+
+  const video = url.match(new RegExp(DOUYIN_HOST_RE + '/(?:share/)?(?:video|note|slides)/(\\d{6,25})', 'i'));
+  if (video) return { type: 'video', awemeId: video[1], raw };
+
+  const modal = url.match(/[?&](?:modal_id|item_id|aweme_id)=(\d{6,25})/i);
+  if (modal) return { type: 'video', awemeId: modal[1], raw };
+
+  const user = url.match(new RegExp(DOUYIN_HOST_RE + '/(?:share/)?user/([A-Za-z0-9_-]+)', 'i'));
+  if (user) return { type: 'author', secUid: user[1], raw };
+
+  const sec = url.match(SEC_UID_RE);
+  if (sec) return { type: 'author', secUid: sec[0], raw };
+
+  if (/^\d{15,25}$/.test(url.trim())) return { type: 'video', awemeId: url.trim(), raw };
+  if (/v\.douyin\.com\//i.test(url)) return { type: 'short', url, raw };
+  return { type: 'unknown', raw };
+}
+
 // 命中过的可用版本，下次优先用它，减少一半无效请求
 let GOOD_VERSION = VERSIONS[0];
 
@@ -957,15 +994,27 @@ class Douyin {
   }
 }
 
-// 优先取最高清晰度：遍历所有码率档位（bit_rate）与 H.264/H.265 地址，按分辨率→码率→文件大小排序
+// 优先取最高清晰度：4K/2K/1080p... 逐级降级；同分辨率再比码率、体积和画质档位。
 function pickVideoSources(video) {
   const cands = [];
+  const inferHeight = (...texts) => {
+    const text = texts.filter(Boolean).join(' ').toLowerCase();
+    const explicit = text.match(/(\d{3,4})\s*p?\b/);
+    if (explicit) return Number(explicit[1]);
+    if (/4k|2160/.test(text)) return 2160;
+    if (/2k|1440/.test(text)) return 1440;
+    return 0;
+  };
   const addAddr = (addr, meta = {}) => {
     if (!addr || !Array.isArray(addr.url_list)) return;
     const urls = addr.url_list.filter((u) => typeof u === 'string' && /^https?:\/\//.test(u));
     if (!urls.length) return;
-    const w = Number(addr.width || addr.width_size || 0);
-    const h = Number(addr.height || 0);
+    const firstUrl = urls[0];
+    let urlRatio = '';
+    try { urlRatio = new URL(firstUrl).searchParams.get('ratio') || ''; } catch { }
+    const w = Number(addr.width || addr.width_size || meta.width || 0);
+    const h = Number(addr.height || addr.height_size || meta.height || 0)
+      || inferHeight(addr.height, meta.height, addr.gear_name, meta.gearName, addr.ratio, urlRatio);
     const bitrate = Number(meta.bitrate || addr.bit_rate || 0);
     const size = Number(addr.data_size || 0);
     const quality = Number(meta.quality || addr.quality_type || 0);
@@ -974,17 +1023,29 @@ function pickVideoSources(video) {
   const list = Array.isArray(video.bit_rate) ? video.bit_rate : [];
   for (const b of list) {
     if (!b) continue;
-    const meta = { bitrate: Number(b.bit_rate) || 0, quality: Number(b.quality_type) || 0 };
-    addAddr(b.play_addr, meta);
-    addAddr(b.play_addr_h264, meta);
-    addAddr(b.play_addr_265, meta);
-    addAddr(b.play_addr_bytevc1, meta);
+    const meta = {
+      bitrate: Number(b.bit_rate) || 0,
+      quality: Number(b.quality_type) || 0,
+      gearName: b.gear_name || '',
+      width: Number(b.width) || 0,
+      height: Number(b.height) || 0,
+    };
+    for (const k of ['play_addr', 'play_addr_h264', 'play_addr_265', 'play_addr_bytevc1']) addAddr(b[k], meta);
   }
   for (const k of ['play_addr_h264', 'play_addr_265', 'play_addr_bytevc1', 'play_addr']) {
     const a = video[k];
-    if (a) addAddr(a, { bitrate: Number(a.bit_rate) || 0, quality: Number(a.quality_type) || 0 });
+    if (a) {
+      addAddr(a, {
+        bitrate: Number(a.bit_rate) || 0,
+        quality: Number(a.quality_type) || 0,
+        gearName: a.gear_name || video.gear_name || '',
+        width: Number(video.width) || 0,
+        height: Number(video.height) || 0,
+      });
+    }
   }
-  cands.sort((a, b) => (b.area - a.area) || (b.bitrate - a.bitrate) || (b.size - a.size) || (b.quality - a.quality));
+  cands.sort((a, b) =>
+    (b.h - a.h) || (b.area - a.area) || (b.bitrate - a.bitrate) || (b.size - a.size) || (b.quality - a.quality));
   const urls = [], seen = new Set();
   for (const c of cands) for (const u of c.urls) { if (!seen.has(u)) { seen.add(u); urls.push(u); } }
   const top = cands[0] || null;
@@ -1089,5 +1150,8 @@ function riskBackoffMs(streak = 1) {
   return Math.min(90000, 8000 * (2 ** Math.min(n - 1, 4)));
 }
 
-module.exports = { Douyin, UA, isTopOf, VERSIONS, commonFor, feedMissingKnownLatest, cursorRecoveryAction, isAuthDyCode, isRetryablePostError, riskBackoffMs };
+module.exports = {
+  Douyin, UA, isTopOf, VERSIONS, commonFor, feedMissingKnownLatest, cursorRecoveryAction,
+  isAuthDyCode, isRetryablePostError, riskBackoffMs, parseDouyinTarget, extractDouyinUrl, pickVideoSources,
+};
 module.exports.default = new Douyin();
