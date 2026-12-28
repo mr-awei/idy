@@ -2,11 +2,15 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
+const Module = require('node:module');
+const { Readable } = require('node:stream');
 
 process.env.IDY_DATA_DIR = process.env.IDY_DATA_DIR || path.join(__dirname, '..', 'data');
 
-const { parseName, cleanTitle, idOf, isInside, singleWorkRoot, virtualGroupOf, authorIdentityError } = require('../src/main/library');
+const { Library, parseName, cleanTitle, idOf, isInside, singleWorkRoot, virtualGroupOf, authorIdentityError } = require('../src/main/library');
 const {
   isTopOf, feedMissingKnownLatest, cursorRecoveryAction, isAuthDyCode, isRetryablePostError,
   riskBackoffMs, Douyin, parseDouyinTarget, pickVideoSources,
@@ -119,6 +123,46 @@ test('作者下载身份按 SEC/UID/抖音号硬校验', () => {
   assert.match(authorIdentityError({}, { requireStableIdentity: true }), /缺少 SEC_UID/);
   assert.equal(authorIdentityError({ shortId: 'dy1' }, { expectedDouyinId: 'dy1', requireStableIdentity: true }), '');
   assert.equal(authorIdentityError({}, {}), '');
+});
+
+test('图集补下载成功后把 missing 记录恢复为 ok', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'idy-album-restore-'));
+  const sourceRoot = path.join(tmp, '作品');
+  fs.mkdirSync(sourceRoot, { recursive: true });
+  const lib = new Library(path.join(tmp, 'data'), { sourceRoot });
+  const awemeId = '7722423693170789675';
+  const author = '作者A';
+  const base = Library.fileBase({ desc: '图集标题', createTime: 0 }, awemeId, {});
+  const relPath = path.join(author, base, '0001.jpg');
+  const absPath = path.join(sourceRoot, relPath);
+  const workId = idOf('album:' + author + '/' + path.join(base, '0001.jpg'));
+  const authorId = idOf('author:' + author);
+  lib.db.prepare('INSERT INTO author(id,name,dir_rel) VALUES(?,?,?)').run(authorId, author, author);
+  lib.db.prepare(`INSERT INTO work(id,author_id,author_name,douyin_id,kind,title,filename,rel_path,abs_path,status,created_at)
+    VALUES(?,?,?,?, 'album', ?, ?, ?, ?, 'missing', 0)`)
+    .run(workId, authorId, author, awemeId, base, '0001.jpg', relPath, absPath);
+
+  const originalLoad = Module._load;
+  Module._load = function (request, parent, isMain) {
+    if (request === 'electron') {
+      return { net: { fetch: async () => ({ ok: true, status: 200, body: Readable.toWeb(Readable.from([Buffer.from('img')])) }) } };
+    }
+    return originalLoad.call(this, request, parent, isMain);
+  };
+  try {
+    await lib.downloadAweme({
+      awemeId, desc: '图集标题', createTime: 0,
+      imageUrls: ['https://cdn.example/1.jpg'], imageUrlSets: [['https://cdn.example/1.jpg']],
+    }, () => { }, { dirRel: author });
+    const row = lib.db.prepare('SELECT status,abs_path FROM work WHERE id=?').get(workId);
+    assert.equal(row.status, 'ok');
+    assert.equal(row.abs_path, absPath);
+    assert.ok(fs.existsSync(absPath));
+  } finally {
+    Module._load = originalLoad;
+    lib.db.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test('pickVideoSources 按 4K/2K/1080p 清晰度降级排序', () => {

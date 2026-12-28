@@ -1341,7 +1341,10 @@ class Library {
       const bytes = images.reduce((s, x) => s + x.size, 0);
       this.db.prepare(`INSERT INTO work(id,author_id,author_name,douyin_id,kind,title,filename,rel_path,abs_path,size,mtime,mix_id,created_at,status,year,quarter,dy_create_time,duration_ms)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'ok',?,?,?,?)
-        ON CONFLICT(id) DO UPDATE SET size=excluded.size, mtime=excluded.mtime`)
+        ON CONFLICT(id) DO UPDATE SET
+          size=excluded.size, mtime=excluded.mtime, status='ok',
+          filename=excluded.filename, rel_path=excluded.rel_path, abs_path=excluded.abs_path,
+          douyin_id=excluded.douyin_id`)
         .run(workId, authorId, authorName, awemeId, 'album', title, first, relPrefix + path.join(relSub, dirName, first),
           path.join(dir, first), bytes, Date.now(), mixId, ct, yq[0], yq[1], ct, 0);
       this.db.prepare('DELETE FROM work_image WHERE work_id=?').run(workId);

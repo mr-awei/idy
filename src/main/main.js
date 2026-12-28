@@ -3121,6 +3121,9 @@ app.whenReady().then(async () => {
             slowDown();
             break;
           }
+          // locate_item_id 只用于把游标一次性拉回指定作品；后续页恢复普通 max_cursor，
+          // 避免每页重复锚定同一条作品，再次造成游标停滞/整页重复。
+          if (locateItemId) locateItemId = '';
           lastPage = p;
           if (t.id) authorStateSet(t.id, { status: 'running', page, fresh, skipped: Math.max(0, seen - fresh), failed: authorFailed, dir: authorDirName, reason: '' });
           if (page === 1 && t.id && t.secUid) {
