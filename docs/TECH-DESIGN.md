@@ -5,11 +5,38 @@
 > 范围：只读素材目录 `F:\抖音工具x64\作品\作者作品`，所有产物只写 `E:\idy` 与安装后的用户数据目录，不往素材目录写任何文件。
 > 本文只解决「怎么做到」，不重复 PRD 的功能清单；功能编号（F-xxx）与验收编号（AC-xxx）直接引用 PRD v4.0。
 
-> **当前实现说明（v0.3.2，2026-12-23）**：本文是首版技术设计基线，部分方案已被后续实现替换。当前实际技术栈为 Electron 45 + 原生 JavaScript + Node.js SQLite，视频播放已接入 mpv，抖音扫码登录、采集下载、作者身份裁决、文件对账、任务中心和进度条预览均已落地。
->
-> v0.3.2 的采集/下载链路以 `collect:all`、`dy:collect`、`dy:collectAuthors`、`collect:retryRecent` 和 `collect:recentClear` 为边界：采集范围与下载方式分离，`downloadMode=auto|collect` 控制边采边下或仅采集；仅采集项以 `wait` 状态写入 `collect-recent.json`，`collect:retryRecent({pending:true})` 消费待办。下载层使用 `.part` 临时文件、停滞/低速/超时中断、视频/图片/原声多 URL 回退，并在重试前通过作品 ID 刷新过期地址；作品列表签名通道失败时可回退页面内通道。进度预览通过 `seek:preview` 调用 ffmpeg 输出 `.jpg` 临时帧并经 `idy://seek/` 只读协议加载。
->
-> 当前功能、数据目录、快捷键、IPC 边界和发布方式以 `README.md`、`CHANGELOG.md` 与 `src/` 源码为准；本文保留用于表结构、索引和早期架构决策参考。
+> **当前实现说明（v0.3.3，2026-12-28）**：本文前半部分是首版技术设计基线；实际交付已采用 Electron 45 + 原生 JavaScript + Node.js 内置 SQLite + mpv，早期 Rust sidecar、多源 UUID 分库、React 和共享纹理方案未落地。当前功能、数据目录、快捷键、IPC 边界和发布方式以 `README.md`、`CHANGELOG.md` 与 `src/` 源码为准。
+
+## 当前实现基线（v0.3.3）
+
+### 目录与扫描
+
+- 作者素材根目录来自 `meta.source_root`，开发机当前为 `F:\抖音工具x64\作品\作者作品`；扫描器把根目录下每个一级目录视为一个作者目录，并解析 `作者信息.txt`、头像、年份/季度子目录、合集子目录、视频和图集。
+- `我的点赞`、`我的收藏` 是扁平虚拟分组；`单个作品` 是 v0.3.3 新增的同级单链接下载分组。当素材根为 `作品\作者作品` 时，其物理目录解析为 `作品\单个作品`；其他根目录下回退为 `<sourceRoot>\单个作品`。
+- 外部 `单个作品` 目录会作为额外扫描项进入同一套作品 ID、文件指纹、图集图片和缺失文件对账逻辑，但通过 `virtualGroupOf()` 排除在作者库、采集作者选择、资料刷新、作者信息回填、头像回填和年份自动归档之外。
+- 作品主表为 `work`，图集子项为 `work_image`，作者为 `author`，合集为 `mix`；扫描采用 `keep_work/keep_author/keep_mix/rw_work` 临时表和增量目录签名，避免未变动作者全量重写。
+
+### 采集、下载与恢复
+
+- 采集入口包括 `dy:collect`（文本/链接）、`dy:collectAuthors`（作者库多选）、`dy:catchUp`（订阅更新）和 `collect:retryRecent`（待下载/失败重试）。采集范围 `incremental|pending|full` 与下载模式 `auto|collect|download` 分离。
+- `collect-authors.json` 保存每位作者的断点/运行状态，`collect-recent.json` 保存本次及最近的 `wait/downloading/done/fail` 下载队列；停止信号必须能中断在途 HTTP、翻页等待和下载重试等待。
+- `Douyin.posts()` / `_postsRaw()` 负责作品列表。游标是不透明值，只能原样回传；`cursorRecoveryAction()` 规定先退避，全量模式且存在最近作品 ID 时最多使用一次 `locate_item_id` 定位续翻。重复页、游标不前进、空响应、403、429、5xx、超时和签名版本错误分别归类，不能统一解释为末页。
+- `Douyin.noteRisk()` 维护全局冷却，`recoverSession()` 只重建隐藏会话，`rotateSession()` 只清理匿名设备 Cookie（如 `ttwid`、`UIFID`、`msToken`）并保留登录 Cookie；`awemeAlive()` 通过公开作品页 HTML 区分“作品不可见”和“详情接口被风控”。
+- `Library.downloadAweme()` 统一落盘。作者采集可传 `expectedSecUid + requireAuthorMatch`，SEC 缺失或不一致时拒绝写入；单作品分组只改变目录，不削弱 SEC 冲突校验。
+- 视频下载使用 `.part` 临时文件、无数据/低速/总超时看门狗、最多 12 个播放候选 URL；图集逐图、原声和文案落盘，重试前可按作品 ID 刷新详情。
+
+### 播放与渲染
+
+- 播放由主进程 `MpvEngine` 管理，渲染层通过 IPC/协议控制；支持进度记忆、连播、帧步进、`Z/X/C` 倍速微调、音量、全屏、小窗、截帧和 GIF 等入口。
+- 进度条悬停预览由 `seek:preview` 调用 ffmpeg 生成 `.jpg` 临时帧，并通过只读媒体协议交给渲染层；找不到 ffmpeg 时只禁用预览抽帧。
+- 左侧路由为 `#/featured`（新作速览）、`#/home`（本地作品）、`#/authors`（作者库）、`#/collect`（采集）等；旧路由重定向保留。
+
+### 质量与发布
+
+- `npm run lint` 检查主进程/渲染脚本和 IPC 通道；`npm test` 使用 Node 内置 test runner。v0.3.3 发布前为 10 个测试、32 个检查文件、186 个 IPC 通道、12 个渲染脚本。
+- Windows 安装包由 electron-builder 输出到 `release/IDY Setup <version>.exe`；发布附件包含安装包与 `SHA256SUMS.txt`。Gitee 单附件限制为 100 MB，超过限制时只上传校验文件和源码自动包，并在发布说明中注明。
+
+---
 
 ---
 
