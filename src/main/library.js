@@ -1326,6 +1326,9 @@ class Library {
         onProgress({ phase: 'image', done: i + 1, total: item.imageUrls.length });
       }
       if (!images.length) throw new Error('图片全部下载失败');
+      if (images.length < item.imageUrls.length) {
+        throw new Error(`图集仅下载成功 ${images.length}/${item.imageUrls.length} 张，未写入完整索引，可重试补齐`);
+      }
       // 图集原声放同一目录，切歌、整理都能一起搬走
       let musicSize = 0;
       const musicUrls = [...new Set([...(Array.isArray(item.musicUrls) ? item.musicUrls : []), item.musicUrl].filter(Boolean))];

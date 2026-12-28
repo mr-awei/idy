@@ -409,17 +409,24 @@ async function renderCollect() {
         if (r && dlFailed(r)) dlPicked.add(rid);
       }
     }
-    if (!hasRids && !recentRows.some(dlFailed)) return toast('没有失败的下载记录');
-    if (hasRids && !rids.some((rid) => dlPicked.has(rid))) return toast('请选择失败记录');
+    let ids = hasRids ? rids : recentRows.filter(dlFailed).map((r) => r.rid);
+    if (hasRids) ids = ids.filter((rid) => dlPicked.has(rid));
+    if (!ids.length) return toast(hasRids ? '请选择失败记录' : '没有失败的下载记录');
     dlRunning = true; updateDlTools();
+    let success = 0, failed = 0, cancelled = false, error = '';
     try {
-      const opt = hasRids ? { rids: rids.filter((rid) => dlPicked.has(rid)) } : {};
-      const res = await window.idy.collectRetryRecent(opt).catch((err) => ({ ok: false, error: err.message }));
-      if (!res || !res.ok) { toast((res && res.error) || '重试失败'); return; }
-      dlPicked.clear();
-      toast(`重试完成：成功 ${res.success} 条${res.failed ? `，仍失败 ${res.failed} 条` : ''}${res.truncated ? '；单次最多 100 条，可再次点击继续' : ''}`);
+      for (let i = 0; i < ids.length; i += 100) {
+        const res = await window.idy.collectRetryRecent({ rids: ids.slice(i, i + 100) })
+          .catch((err) => ({ ok: false, error: err.message }));
+        if (!res || !res.ok) { error = (res && res.error) || '重试失败'; break; }
+        success += Number(res.success) || 0;
+        failed += Number(res.failed) || 0;
+        if (res.cancelled) { cancelled = true; break; }
+      }
+      if (!cancelled && !error) dlPicked.clear();
+      toast(error || `${cancelled ? '已停止' : '重试完成'}：成功 ${success} 条${failed ? `，仍失败 ${failed} 条` : ''}`);
       await refreshRecent();
-      if (res.success) await refreshAuthors();
+      if (success) await refreshAuthors();
     } finally {
       dlRunning = false;
       updateDlTools();
