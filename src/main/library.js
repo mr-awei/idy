@@ -39,6 +39,22 @@ function isInside(root, file) {
   return f.startsWith(r + path.sep) || f === r;
 }
 
+const SINGLE_WORK_DIR = '单个作品';
+const VIRTUAL_DIR_RE = /^(我的点赞|我的收藏|单个作品)(?:\/|$)/;
+
+function virtualGroupOf(dirRel) {
+  const m = String(dirRel || '').match(VIRTUAL_DIR_RE);
+  return m ? m[1] : '';
+}
+
+// 当前素材库固定为「作品/作者作品」；单链接下载按用户要求放到同级「作品/单个作品」。
+function singleWorkRoot(sourceRoot) {
+  const root = path.resolve(String(sourceRoot || ''));
+  return path.basename(root) === '作者作品'
+    ? path.join(path.dirname(root), SINGLE_WORK_DIR)
+    : path.join(root, SINGLE_WORK_DIR);
+}
+
 function idOf(text) {
   return crypto.createHash('sha1').update(text).digest('hex').slice(0, 16);
 }
@@ -354,10 +370,14 @@ class Library {
       const hiddenNames = new Set(this.db.prepare('SELECT dir_rel,name FROM author WHERE COALESCE(hidden,0)=1').all().map((r) => r.dir_rel || r.name));
 
       const rootEntries = await fsp.readdir(this.sourceRoot, { withFileTypes: true });
-      // 「我的点赞 / 我的收藏」按普通作者目录处理：下载直接落这一层，不再套一层作者目录
+      // 「我的点赞 / 我的收藏 / 单个作品」按扁平分组处理：作品直接铺在分组目录下。
       const entries = rootEntries
         .filter((e) => e.isDirectory())
         .map((e) => ({ name: e.name, dir: path.join(this.sourceRoot, e.name), key: e.name }));
+      const singleRoot = singleWorkRoot(this.sourceRoot);
+      if (singleRoot !== path.join(this.sourceRoot, SINGLE_WORK_DIR) && fs.existsSync(singleRoot)) {
+        entries.push({ name: SINGLE_WORK_DIR, dir: singleRoot, key: SINGLE_WORK_DIR });
+      }
       const totalDirs = entries.length;
       let doneDirs = 0;
       let stopped = false;
@@ -791,7 +811,7 @@ class Library {
       (SELECT COUNT(*) FROM work w WHERE w.author_id=a.id AND w.status='ok') AS local_work_count
       FROM author a WHERE a.id=?`).get(authorId);
     if (!a) return { skipped: 'author-missing' };
-    if (/^(我的点赞|我的收藏)(?:\/|$)/.test(a.dir_rel || '')) return { skipped: 'virtual-group' };
+    if (virtualGroupOf(a.dir_rel)) return { skipped: 'virtual-group' };
     const dir = path.join(this.sourceRoot, a.dir_rel || a.name);
     if (!isInside(this.sourceRoot, dir)) return { skipped: 'bad-dir' };
     if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return { skipped: 'dir-missing' };
@@ -805,6 +825,7 @@ class Library {
   backfillAuthorInfoFiles(opt = {}) {
     const rows = this.db.prepare(`SELECT id,name,dir_rel FROM author
       WHERE dir_rel NOT LIKE '我的点赞%' AND dir_rel NOT LIKE '我的收藏%'
+        AND dir_rel NOT LIKE '单个作品%'
       ORDER BY name COLLATE NOCASE`).all();
     const result = { total: rows.length, written: 0, skipped: 0, errors: [] };
     for (const a of rows) {
@@ -835,7 +856,7 @@ class Library {
   saveAvatarToAuthorDir(authorId, sourceFile = '') {
     const a = this.db.prepare('SELECT id,name,dir_rel,avatar_path FROM author WHERE id=?').get(authorId);
     if (!a) return { skipped: 'author-missing' };
-    if (/^(我的点赞|我的收藏)(?:\/|$)/.test(a.dir_rel || '')) return { skipped: 'virtual-group' };
+    if (virtualGroupOf(a.dir_rel)) return { skipped: 'virtual-group' };
     const dir = path.join(this.sourceRoot, a.dir_rel || a.name);
     if (!isInside(this.sourceRoot, dir)) return { skipped: 'bad-dir' };
     const existing = ['作者头像.jpg', '作者头像.png']
@@ -856,6 +877,7 @@ class Library {
   backfillAuthorAvatarFiles(opt = {}) {
     const rows = this.db.prepare(`SELECT id,name,dir_rel,avatar_path FROM author
       WHERE dir_rel NOT LIKE '我的点赞%' AND dir_rel NOT LIKE '我的收藏%'
+        AND dir_rel NOT LIKE '单个作品%'
       ORDER BY name COLLATE NOCASE`).all();
     const result = { total: rows.length, written: 0, skipped: 0, missing: 0, errors: [] };
     for (const a of rows) {
@@ -991,7 +1013,7 @@ class Library {
   // 作者库：支持搜索、排序、只看已关注、只看有新作品，并返回真实总数（虚拟分组「我的点赞/我的收藏」不算作者）
   listAuthors({ offset = 0, limit = 60, q: kw = '', sort = 'recent', subscribedOnly = false, hasNew = false } = {}) {
     const like = '%' + String(kw || '').trim() + '%';
-    const where = ["COALESCE(hidden,0)=0", "dir_rel <> '我的点赞'", "dir_rel NOT LIKE '我的点赞/%'", "dir_rel <> '我的收藏'", "dir_rel NOT LIKE '我的收藏/%'"];
+    const where = ["COALESCE(hidden,0)=0", "dir_rel <> '我的点赞'", "dir_rel NOT LIKE '我的点赞/%'", "dir_rel <> '我的收藏'", "dir_rel NOT LIKE '我的收藏/%'", "dir_rel <> '单个作品'", "dir_rel NOT LIKE '单个作品/%'"];
     const args = [];
     if (String(kw || '').trim()) { where.push('(name LIKE ? OR dy_nickname LIKE ? OR douyin_id LIKE ?)'); args.push(like, like, like); }
     if (subscribedOnly) where.push('subscribed=1');
@@ -1012,7 +1034,7 @@ class Library {
   // 多选采集用：把当前筛选条件下的全部作者 ID 一次取出来（不受分页限制）
   authorIds({ q: kw = '', sort = 'recent', subscribedOnly = false, hasNew = false, limit = 5000 } = {}) {
     const like = '%' + String(kw || '').trim() + '%';
-    const where = ["COALESCE(hidden,0)=0", "dir_rel <> '我的点赞'", "dir_rel NOT LIKE '我的点赞/%'", "dir_rel <> '我的收藏'", "dir_rel NOT LIKE '我的收藏/%'"];
+    const where = ["COALESCE(hidden,0)=0", "dir_rel <> '我的点赞'", "dir_rel NOT LIKE '我的点赞/%'", "dir_rel <> '我的收藏'", "dir_rel NOT LIKE '我的收藏/%'", "dir_rel <> '单个作品'", "dir_rel NOT LIKE '单个作品/%'"];
     const args = [];
     if (String(kw || '').trim()) { where.push('(name LIKE ? OR dy_nickname LIKE ? OR douyin_id LIKE ?)'); args.push(like, like, like); }
     if (subscribedOnly) where.push('subscribed=1');
@@ -1163,15 +1185,17 @@ class Library {
     const group = ['我的点赞', '我的收藏'].includes(opts.group) ? opts.group : '';
     const relPrefix = '';
     const dirRel = String(opts.dirRel || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-    const subParts = dirRel ? dirRel.split('/').slice(1) : [];
+    const flatSingle = dirRel.split('/')[0] === SINGLE_WORK_DIR;
+    const subParts = flatSingle ? [] : (dirRel ? dirRel.split('/').slice(1) : []);
     const relSub = subParts.length ? path.join(...subParts) : '';
-    // 不再按作者再分一层：我的点赞 / 我的收藏 本身就是作者目录，作品直接铺在里面
+    // 虚拟分组本身就是落盘目录；单个作品固定扁平保存，不再按作者/年季分层。
     // opts.authorDir：库里已有的作者目录，采集时沿用它，避免同一个作者出现两个文件夹
-    const authorName = dirRel ? dirRel.split('/')[0] : (group
-      || (opts.authorDir ? String(opts.authorDir) : (Library.safeName(item.nickname || item.authorName || '抖音下载') || '抖音下载')));
-    const authorDir = path.join(this.sourceRoot, authorName);
+    const authorName = flatSingle ? SINGLE_WORK_DIR : (dirRel ? dirRel.split('/')[0] : (group
+      || (opts.authorDir ? String(opts.authorDir) : (Library.safeName(item.nickname || item.authorName || '抖音下载') || '抖音下载'))));
+    const allowedRoot = flatSingle ? singleWorkRoot(this.sourceRoot) : this.sourceRoot;
+    const authorDir = flatSingle ? allowedRoot : path.join(this.sourceRoot, authorName);
     const outDir = relSub ? path.join(authorDir, relSub) : authorDir;
-    if (!isInside(this.sourceRoot, authorDir) || !isInside(this.sourceRoot, outDir)) throw new Error('作者目录不合法');
+    if (!isInside(allowedRoot, authorDir) || !isInside(allowedRoot, outDir)) throw new Error('下载目录不合法');
     await fsp.mkdir(outDir, { recursive: true });
     const rawDesc = String(item.desc || item.title || '').trim();
     const title = Library.safeName(rawDesc) || '无文案';
@@ -1357,6 +1381,10 @@ class Library {
       // 作者实际目录（点赞/收藏分组下是「我的点赞/作者A」），归档要放进同一个位置
       const ar = this.db.prepare('SELECT dir_rel FROM author WHERE id=?').get(row.author_id);
       const authorDirRel = (ar && ar.dir_rel) || Library.safeName(row.author_name) || '未分组';
+      if (virtualGroupOf(authorDirRel) === SINGLE_WORK_DIR) {
+        skipped.push({ id: row.id, reason: '单个作品目录保持扁平结构' });
+        continue;
+      }
       const isGroup = /^(我的点赞|我的收藏)(?:\/|$)/.test(authorDirRel);
       const authorDir = path.join(this.sourceRoot, authorDirRel);
       const yearDir = path.join(authorDir, year + '年');
@@ -1664,7 +1692,7 @@ figcaption p{flex-basis:100%;margin:6px 0 0;color:#374151;white-space:pre-wrap}<
     const a = this.db.prepare('SELECT id,name,dir_rel FROM author WHERE id=?').get(authorId);
     if (!a) return { ok: false, error: '作者不存在' };
     const oldRel = String(a.dir_rel || a.name || '');
-    if (!oldRel || /[\\/]/.test(oldRel)) return { ok: false, error: '虚拟分组目录不能修改保存位置' };
+    if (virtualGroupOf(oldRel) || !oldRel || /[\\/]/.test(oldRel)) return { ok: false, error: '虚拟分组目录不能修改保存位置' };
     const newName = String(rawNewName || '').trim();
     if (!newName) return { ok: false, error: '新目录名不能为空' };
     if (/[\\/:*?"<>|]/.test(newName) || newName === '.' || newName === '..' || newName.length > 80) return { ok: false, error: '目录名包含非法字符（\\ / : * ? " < > |）或过长' };
@@ -3339,7 +3367,7 @@ function cleanTitle(name) {
 function mapAuthor(a) {
   return {
     id: a.id, name: a.name, localName: a.name, dirRel: a.dir_rel || a.name,
-    group: /^(我的点赞|我的收藏)(?:\/|$)/.test(a.dir_rel || '') ? a.dir_rel.split('/')[0] : '',
+    group: virtualGroupOf(a.dir_rel),
     dyName: a.dy_nickname || '', avatar: a.avatar_path,
     uid: a.uid, douyin_id: a.douyin_id, secUid: a.sec_uid, signature: a.dy_signature || a.signature,
     workCount: a.work_count, likeCount: a.like_count, followerCount: a.follower_count, followingCount: a.following_count,
@@ -3366,4 +3394,7 @@ function mapWork(w) {
   };
 }
 
-module.exports = { Library, SOURCE_ROOT, DEFAULT_SOURCE_ROOT, parseName, cleanTitle, idOf, isInside };
+module.exports = {
+  Library, SOURCE_ROOT, DEFAULT_SOURCE_ROOT, SINGLE_WORK_DIR,
+  parseName, cleanTitle, idOf, isInside, singleWorkRoot, virtualGroupOf,
+};

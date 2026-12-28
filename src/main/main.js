@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { Readable } = require('node:stream');
-const { Library } = require('./library');
+const { Library, SINGLE_WORK_DIR, singleWorkRoot, virtualGroupOf } = require('./library');
 const { Config } = require('./config');
 const { init: initLog, logError, readRecent, stats: logStats, clear: logClear } = require('./log');
 const dy = require('./douyin').default;
@@ -1587,6 +1587,7 @@ app.whenReady().then(async () => {
     const visibleWhere = `COALESCE(hidden,0)=0
       AND dir_rel <> '我的点赞' AND dir_rel NOT LIKE '我的点赞/%'
       AND dir_rel <> '我的收藏' AND dir_rel NOT LIKE '我的收藏/%'
+      AND dir_rel <> '单个作品' AND dir_rel NOT LIKE '单个作品/%'
       AND sec_uid<>''`;
     let authors;
     if (requestedIds.length) {
@@ -1706,6 +1707,7 @@ app.whenReady().then(async () => {
     const where = `COALESCE(hidden,0)=0
       AND dir_rel <> '我的点赞' AND dir_rel NOT LIKE '我的点赞/%'
       AND dir_rel <> '我的收藏' AND dir_rel NOT LIKE '我的收藏/%'
+      AND dir_rel <> '单个作品' AND dir_rel NOT LIKE '单个作品/%'
       AND sec_uid<>''`;
     let authors;
     if (requestedIds.length) {
@@ -1952,10 +1954,12 @@ app.whenReady().then(async () => {
   function collectAuthorsList() {
     const rows = lib.db.prepare("SELECT id,name,alias,sec_uid,dir_rel,work_count,blocked,hidden,collect_removed,collect_dismissed,dy_nickname,dy_follower_count FROM author WHERE COALESCE(collect_dismissed,0)=0 ORDER BY name COLLATE NOCASE").all();
     return rows.map((r) => {
-      const group = /^(我的点赞|我的收藏)(?:\/|$)/.test(r.dir_rel || '');
+      const group = virtualGroupOf(r.dir_rel);
       return {
         id: r.id, name: r.name, alias: r.alias || '', displayName: r.alias || r.name, secUid: r.sec_uid || '',
-        dirRel: group ? '' : (r.dir_rel || ''), absDir: r.dir_rel || '', group: group ? r.dir_rel.split('/')[0] : '', workCount: r.work_count || 0,
+        dirRel: group ? '' : (r.dir_rel || ''),
+        absDir: group === SINGLE_WORK_DIR ? singleWorkRoot(lib.sourceRoot) : (r.dir_rel || ''),
+        group, workCount: r.work_count || 0,
         dyName: r.dy_nickname || '', followerCount: r.dy_follower_count || 0,
         blocked: !!r.blocked, hidden: !!(r.hidden || r.collect_removed), collectRemoved: !!r.collect_removed, libraryHidden: !!r.hidden, ...(authorStateMap[r.id] || {})
       };
@@ -3221,7 +3225,7 @@ app.whenReady().then(async () => {
           if (!item) { push({ target: t.raw, ok: false, reason: '拿不到作品详情（可能需要登录或作品已删除）' }); failed++; continue; }
           worksSeen++;
           if (skipExisting && hasLocal(item.awemeId)) { push({ target: t.raw, ok: true, skipped: true, title: item.desc }); skipped++; continue; }
-          const singleDir = dirFor(existingAuthorDir(item.secUid, item.nickname) || Library.safeName(item.nickname || '抖音下载') || '抖音下载', item);
+          const singleDir = { dirRel: SINGLE_WORK_DIR, year: 0, quarter: 0 };
           if (downloadMode === 'collect') {
             if (!queuedIds.has(String(item.awemeId))) {
               queuedIds.add(String(item.awemeId));

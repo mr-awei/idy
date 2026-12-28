@@ -1778,11 +1778,13 @@ async function renderProjects() {
   </div>`;
 
   const joinRoot = (rel) => {
+    const r = String(rel || '').replace(/\//g, '\\');
+    if (/^[A-Za-z]:[\\/]/.test(r)) return r;
     const root = String(STATE.sourceRoot || '').replace(/[\\/]+$/, '');
-    const r = String(rel || '').replace(/\//g, '\\').replace(/^\\+/, '');
-    return root && r ? root + '\\' + r : (root || '');
+    const clean = r.replace(/^\\+/, '');
+    return root && clean ? root + '\\' + clean : (root || '');
   };
-  const catOf = (a) => (a.group ? (a.group === '我的点赞' ? '喜欢作品' : '收藏作品') : '作者作品');
+  const catOf = (a) => (a.group === '单个作品' ? '单作品' : a.group ? (a.group === '我的点赞' ? '喜欢作品' : '收藏作品') : '作者作品');
   const origName = (a) => a.dyName || a.name || '';
   const statusOf = (a) => {
     if (a.hidden) return ['deleted', '已删除'];
@@ -1796,7 +1798,7 @@ async function renderProjects() {
     return ['need', '需采集'];
   };
   const sRank = { running: 0, wait: 1, need: 2, fail: 3, done: 4, nosec: 5, blocked: 6, group: 7, deleted: 8 };
-  const cRank = { 作者作品: 0, 喜欢作品: 1, 收藏作品: 2 };
+  const cRank = { 作者作品: 0, 喜欢作品: 1, 收藏作品: 2, 单作品: 3 };
 
   let pjItems = [];
   let pjPick = new Set();

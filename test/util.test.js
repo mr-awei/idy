@@ -6,7 +6,7 @@ const path = require('node:path');
 
 process.env.IDY_DATA_DIR = process.env.IDY_DATA_DIR || path.join(__dirname, '..', 'data');
 
-const { parseName, cleanTitle, idOf, isInside } = require('../src/main/library');
+const { parseName, cleanTitle, idOf, isInside, singleWorkRoot, virtualGroupOf } = require('../src/main/library');
 const { isTopOf, feedMissingKnownLatest, cursorRecoveryAction, isAuthDyCode, isRetryablePostError, riskBackoffMs, Douyin } = require('../src/main/douyin');
 
 test('parseName 识别抖音 ID 与标题', () => {
@@ -38,6 +38,14 @@ test('idOf 稳定且 16 位', () => {
 test('isInside 防越界', () => {
   assert.equal(isInside('F:\\root', 'F:\\root\\a\\b.mp4'), true);
   assert.equal(isInside('F:\\root', 'F:\\other\\b.mp4'), false);
+});
+
+test('单作品目录固定在作者作品同级', () => {
+  assert.equal(singleWorkRoot('F:\\抖音工具x64\\作品\\作者作品'), path.join('F:\\抖音工具x64\\作品', '单个作品'));
+  assert.equal(singleWorkRoot('F:\\库'), path.join('F:\\库', '单个作品'));
+  assert.equal(virtualGroupOf('单个作品'), '单个作品');
+  assert.equal(virtualGroupOf('单个作品/子目录'), '单个作品');
+  assert.equal(virtualGroupOf('作者A'), '');
 });
 
 test('feedMissingKnownLatest 识别游客旧列表', () => {
