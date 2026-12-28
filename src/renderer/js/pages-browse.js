@@ -43,6 +43,7 @@ async function renderCollect() {
           <div class="cl-run-stats" id="dlRunStats">本次已采集 <b>0</b> 个 · 成功下载 <b class="ok">0</b> · 下载失败 <b class="bad">0</b> · 跳过 <b>0</b></div>
           <div class="cl-tools">
             <button class="btn sm ghost" id="dlSelectFail" type="button">一键选中失败</button>
+            <button class="btn sm ghost" id="dlRepairMissing" type="button">补回缺失文件</button>
             <button class="btn sm ghost" id="dlClearSel" type="button">清空选择</button>
             <span class="muted" id="dlPickSum">选中 0</span>
             <span style="flex:1"></span>
@@ -76,6 +77,7 @@ async function renderCollect() {
   let caRunning = false;
   let runStats = { seen: 0, downloaded: 0, failed: 0, skipped: 0, pending: 0 };
   let pendingN = 0;
+  let pendingTotal = null;
   const paintRunStats = () => {
     const el = $('#dlRunStats');
     if (!el) return;
@@ -191,13 +193,18 @@ async function renderCollect() {
     const first = !caItems.length;
     caItems = r.items || [];
     caRunning = !!r.running;
+    if (Number.isFinite(Number(r.pendingCount))) pendingTotal = Number(r.pendingCount);
     if (r.stats) { runStats = r.stats; paintRunStats(); }
     if (first) for (const a of caItems) if (selectable(a)) picked.add(a.id);
     const ids = new Set(caItems.filter(selectable).map((a) => a.id));
     for (const id of [...picked]) if (!ids.has(id)) picked.delete(id);
-    $('#caStop').disabled = !caRunning;
+    const stopBtn = $('#caStop');
+    if (stopBtn) {
+      stopBtn.disabled = !(caRunning || dlRunning);
+      stopBtn.textContent = dlRunning ? '停止下载' : '停止';
+    }
     const cs = $('#colState');
-    if (cs) cs.textContent = caRunning ? '采集中…' : '空闲';
+    if (cs) cs.textContent = caRunning ? '采集中…' : (dlRunning ? '下载中…' : '空闲');
     paintAuthors();
   };
   $('#caList').onclick = (e) => {
@@ -325,10 +332,15 @@ async function renderCollect() {
   const updateDlTools = () => {
     const failRows = recentRows.filter(dlFailed);
     const pendingRows = recentRows.filter((r) => r && r.status === 'wait' && r.awemeId);
-    pendingN = pendingRows.length;
+    pendingN = pendingTotal === null ? pendingRows.length : pendingTotal;
     for (const rid of [...dlPicked]) if (!failRows.some((r) => r.rid === rid)) dlPicked.delete(rid);
     const count = $('#dlCount');
-    if (count) count.textContent = `共 ${recentRows.length} 条 · 待下载 ${pendingRows.length} · 失败 ${failRows.length}`;
+    if (count) count.textContent = `显示最近 ${recentRows.length} 条 · 待下载 ${pendingN} · 失败 ${failRows.length}`;
+    const stopBtn = $('#caStop');
+    if (stopBtn) {
+      stopBtn.disabled = !(caRunning || dlRunning);
+      stopBtn.textContent = dlRunning ? '停止下载' : '停止';
+    }
     const startBtn = $('#caStart');
     if (startBtn && dlMode() === 'download') {
       startBtn.textContent = dlRunning ? '下载中…' : `下载待办 ${pendingN}`;
@@ -347,6 +359,8 @@ async function renderCollect() {
     if (selBtn) { selBtn.disabled = dlRunning || !dlPicked.size; selBtn.textContent = dlRunning ? '重试中…' : `重试选中${dlPicked.size ? `（${dlPicked.size}）` : ''}`; }
     const allBtn = $('#dlRetryFail');
     if (allBtn) { allBtn.disabled = dlRunning || !failRows.length; allBtn.textContent = dlRunning ? '重试中…' : `重试全部失败${failRows.length ? `（${failRows.length}）` : ''}`; }
+    const repairBtn = $('#dlRepairMissing');
+    if (repairBtn) repairBtn.disabled = dlRunning || caRunning;
   };
   const paintRecent = () => {
     const box = $('#collectList'), rows = $('#clRows');
@@ -382,6 +396,8 @@ async function renderCollect() {
   };
   const refreshRecent = async () => {
     recentRows = (await window.idy.collectRecent().catch(() => [])) || [];
+    const pc = await window.idy.collectPendingCount().catch(() => null);
+    if (pc && Number.isFinite(Number(pc.count))) pendingTotal = Number(pc.count);
     if ($('#collectList')) paintRecent();
   };
   const retryDownloads = async (rids) => {
@@ -411,14 +427,23 @@ async function renderCollect() {
   };
   const downloadPending = async () => {
     if (dlRunning) return;
-    if (!recentRows.some((r) => r.status === 'wait' && r.awemeId)) return toast('没有待下载内容');
+    if (!pendingN && !recentRows.some((r) => r.status === 'wait' && r.awemeId)) return toast('没有待下载内容');
     dlRunning = true; updateDlTools();
+    let success = 0, failed = 0, cancelled = false, remaining = 0;
     try {
-      const res = await window.idy.collectRetryRecent({ pending: true }).catch((err) => ({ ok: false, error: err.message }));
-      if (!res || !res.ok) return toast((res && res.error) || '下载失败');
-      toast(`待办下载完成：成功 ${res.success} 条${res.failed ? `，失败 ${res.failed} 条` : ''}`);
+      for (let batch = 0; batch < 1000; batch++) {
+        const res = await window.idy.collectRetryRecent({ pending: true, limit: 100 })
+          .catch((err) => ({ ok: false, error: err.message }));
+        if (!res || !res.ok) { toast((res && res.error) || '下载失败'); break; }
+        success += Number(res.success) || 0;
+        failed += Number(res.failed) || 0;
+        remaining = Number(res.remaining) || 0;
+        if (res.cancelled) { cancelled = true; break; }
+        if (!res.total || remaining <= 0) break;
+      }
+      toast(`${cancelled ? '已停止' : '待办下载完成'}：成功 ${success} 条${failed ? `，失败 ${failed} 条` : ''}${remaining ? `，剩余 ${remaining} 条` : ''}`);
       await refreshRecent();
-      if (res.success) await refreshAuthors();
+      if (success) await refreshAuthors();
     } finally {
       dlRunning = false; updateDlTools(); paintAuthors();
     }
@@ -429,6 +454,41 @@ async function renderCollect() {
     dlPicked.clear();
     for (const r of recentRows.filter(dlFailed)) if (r.rid) dlPicked.add(r.rid);
     paintRecent();
+  };
+  $('#dlRepairMissing').onclick = async () => {
+    const btn = $('#dlRepairMissing');
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    try {
+      const r = await window.idy.collectEnqueueMissing().catch((e) => ({ ok: false, error: e.message }));
+      if (!r || !r.ok) return toast((r && r.error) || '补下载入队失败');
+      if (!r.queued) return toast('没有带作品 ID 的缺失记录可补下载');
+      toast(`已加入 ${r.queued} 条缺失作品，开始下载`);
+      const modeSel = $('#dlMode');
+      if (modeSel) modeSel.value = 'download';
+      localStorage.setItem('idy-dl-mode', 'download');
+      dlRunning = true; updateDlTools();
+      let success = 0, failed = 0, cancelled = false;
+      try {
+        for (let i = 0; i < r.rids.length; i += 100) {
+          const res = await window.idy.collectRetryRecent({ rids: r.rids.slice(i, i + 100) })
+            .catch((e) => ({ ok: false, error: e.message }));
+          if (!res || !res.ok) { toast((res && res.error) || '补下载失败'); break; }
+          success += Number(res.success) || 0;
+          failed += Number(res.failed) || 0;
+          if (res.cancelled) { cancelled = true; break; }
+        }
+        toast(`${cancelled ? '已停止' : '缺失补下载完成'}：成功 ${success} 条${failed ? `，失败 ${failed} 条` : ''}`);
+      } finally {
+        dlRunning = false;
+        await refreshRecent();
+        if (success) await refreshAuthors();
+        updateDlTools(); paintAuthors();
+      }
+    } finally {
+      btn.disabled = false;
+      updateDlTools();
+    }
   };
   $('#dlClearSel').onclick = () => {
     dlPicked.clear();
@@ -488,6 +548,7 @@ async function renderCollect() {
   });
   onLeave(window.idy.onCollectItem((e) => {
     if (!$('#collectList') || !e) return;
+    if (Number.isFinite(Number(e.pendingTotal))) pendingTotal = Number(e.pendingTotal);
     const i = recentRows.findIndex((x) => x.rid && x.rid === e.rid);
     if (i >= 0) recentRows[i] = e; else recentRows.unshift(e);
     if (recentRows.length > 400) recentRows.length = 400;
@@ -595,8 +656,13 @@ async function renderCollect() {
     btn.disabled = true;
     btn.textContent = '停止中…';
     $('#colState').textContent = '正在停止…';
+    if (dlRunning) {
+      await window.idy.collectRetryStop().catch(() => { });
+      toast('正在停止当前下载');
+      return;
+    }
     await window.idy.dyCollectStop().catch(() => { });
-    toast('正在停止，已中断卡住的抖音请求');
+    toast('正在停止，已中断当前请求和文件下载');
   };
   $('#caReset').onclick = async () => {
     if (!confirm('重置所有作者的采集状态？（不会删除已下载作品）')) return;

@@ -1555,9 +1555,10 @@ app.whenReady().then(async () => {
         try {
           await lib.downloadAweme(it, (p) => {
             if (p.phase === 'image' && p.total) taskUpdate(task, { note: `图集 ${p.done}/${p.total}` });
-          }, { group: typeof group === 'string' ? group : '' });
+          }, { group: typeof group === 'string' ? group : '', shouldStop: () => downloadStop });
           ok++;
         } catch (err) {
+          if (downloadStop || (err && err.cancelled)) break;
           fail++;
           failures.push({ id: it.awemeId || it.dyId, reason: err.message });
         }
@@ -1841,101 +1842,268 @@ app.whenReady().then(async () => {
     config.set('collectSettings', merged);
     return collectSettings();
   });
-  // 「下载列表」= 最近 400 条采集/下载记录，落盘，重启还能看；每条带 rid，供界面按条实时更新。
-  // ponytail: 待下载队列暂复用该列表；若单次仅采集超过 400 条，再拆独立 collect_queue 表/文件。
+  // 完成/失败记录只保留最近 400 条；wait/downloading 是待下载队列，落 SQLite，不能被截断。
   const RECENT_FILE = path.join(DATA_DIR, 'collect-recent.json');
   let collectRecent = [];
   try { collectRecent = JSON.parse(fs.readFileSync(RECENT_FILE, 'utf8')) || []; } catch { collectRecent = []; }
-  // 上次异常退出时残留的「下载中」改成失败，别一直转圈
-  for (const r of collectRecent) if (r && r.status === 'downloading') { r.status = 'fail'; r.reason = '上次下载中断'; }
   let recentDirty = false;
   let recentSeq = 0;
-  function recentPush(row) {
-    const e = { rid: 'r' + (++recentSeq) + '_' + Date.now(), at: Date.now(), ...row };
+  let recentStop = false;
+  let retryRunning = false;
+
+  const queueGetStmt = lib.db.prepare('SELECT * FROM collect_queue WHERE rid=?');
+  const queueGetByAwemeStmt = lib.db.prepare('SELECT * FROM collect_queue WHERE aweme_id=?');
+  const queueListStmt = lib.db.prepare('SELECT * FROM collect_queue WHERE status=? ORDER BY updated_at DESC LIMIT ?');
+  const queueCountStmt = lib.db.prepare("SELECT COUNT(*) n FROM collect_queue WHERE status='wait'");
+  const queueAllActiveStmt = lib.db.prepare("SELECT aweme_id FROM collect_queue WHERE status IN ('wait','downloading')");
+  const queueUpsertStmt = lib.db.prepare(`
+    INSERT INTO collect_queue(rid,aweme_id,author,desc_text,duration_ms,kind,dir_rel,sec_uid,status,reason,created_at,updated_at)
+    VALUES(@rid,@awemeId,@author,@desc,@durationMs,@kind,@dir,@secUid,@status,@reason,@now,@now)
+    ON CONFLICT(aweme_id) DO UPDATE SET
+      author=excluded.author, desc_text=excluded.desc_text, duration_ms=excluded.duration_ms,
+      kind=excluded.kind, dir_rel=excluded.dir_rel, sec_uid=excluded.sec_uid,
+      status=excluded.status, reason=excluded.reason, updated_at=excluded.updated_at
+  `);
+  const queueDeleteRidStmt = lib.db.prepare('DELETE FROM collect_queue WHERE rid=?');
+  const queueDeleteAwemeStmt = lib.db.prepare('DELETE FROM collect_queue WHERE aweme_id=?');
+  lib.db.prepare("UPDATE collect_queue SET status='wait', reason='上次下载中断，待继续下载' WHERE status='downloading'").run();
+
+  function queueMap(r) {
+    if (!r) return null;
+    return {
+      rid: r.rid, awemeId: r.aweme_id, author: r.author || '', desc: r.desc_text || '',
+      durationMs: Number(r.duration_ms) || 0, kind: r.kind || 'video', dir: r.dir_rel || '',
+      secUid: r.sec_uid || '', status: r.status || 'wait', reason: r.reason || '', queued: true,
+    };
+  }
+  const queueCount = () => queueCountStmt.get().n;
+  const queueList = (limit = 200, status = 'wait') => queueListStmt.all(status, Math.max(1, Math.min(1000, limit))).map(queueMap);
+  function queueGet(rid, awemeId) {
+    return (rid && queueGetStmt.get(String(rid))) || (awemeId && queueGetByAwemeStmt.get(String(awemeId))) || null;
+  }
+  function queueRemove(rid, awemeId) {
+    if (rid) queueDeleteRidStmt.run(String(rid));
+    if (awemeId) queueDeleteAwemeStmt.run(String(awemeId));
+  }
+  function emitCollectItem(row) {
+    try { broadcast('collect:item', { ...row, pendingTotal: queueCount() }); } catch { }
+  }
+  function queueUpsert(row, opt = {}) {
+    const awemeId = String(row.awemeId || '');
+    if (!awemeId) return null;
+    const old = queueGet(row.rid, awemeId);
+    const e = {
+      rid: old ? old.rid : (row.rid || 'q' + (++recentSeq) + '_' + Date.now()),
+      awemeId,
+      author: String(row.author || ''),
+      desc: String(row.desc || ''),
+      durationMs: Number(row.durationMs) || 0,
+      kind: String(row.kind || 'video'),
+      dir: String(row.dir || ''),
+      secUid: String(row.secUid || ''),
+      status: ['wait', 'downloading'].includes(row.status) ? row.status : 'wait',
+      reason: String(row.reason || ''),
+    };
+    queueUpsertStmt.run({ ...e, now: Date.now() });
+    const out = queueMap(queueGet(e.rid, awemeId));
+    if (!opt.silent) emitCollectItem(out);
+    return out;
+  }
+  function terminalPush(row) {
+    const e = { rid: row.rid || 'r' + (++recentSeq) + '_' + Date.now(), at: Date.now(), ...row, queued: false };
+    delete e.item;
     collectRecent.unshift(e);
     if (collectRecent.length > 400) collectRecent.length = 400;
     recentDirty = true;
-    try { broadcast('collect:item', { ...e }); } catch { }
+    emitCollectItem(e);
     return e;
+  }
+  function recentPush(row) {
+    if (row && (row.status === 'wait' || row.status === 'downloading')) return queueUpsert(row);
+    return terminalPush(row || {});
   }
   function recentUpdate(e, patch) {
     if (!e) return;
-    Object.assign(e, patch, { at: Date.now() });
+    const next = { ...e, ...patch, at: Date.now() };
+    const active = next.status === 'wait' || next.status === 'downloading';
+    const q = queueGet(next.rid, next.awemeId);
+    if (active) {
+      const idx = collectRecent.findIndex((r) => r.rid === next.rid);
+      if (idx >= 0) collectRecent.splice(idx, 1);
+      return queueUpsert(next);
+    }
+    if (q) {
+      queueRemove(q.rid, next.awemeId);
+      return terminalPush(next);
+    }
+    Object.assign(e, patch, { at: next.at });
     recentDirty = true;
-    try { broadcast('collect:item', { ...e }); } catch { }
+    emitCollectItem(e);
   }
   function recentSave() {
     if (!recentDirty) return;
     recentDirty = false;
     try { fs.writeFileSync(RECENT_FILE, JSON.stringify(collectRecent)); } catch { }
   }
-  rpc('collect:recent', () => collectRecent.slice(0, 400));
-  rpc('collect:recentClear', (_e, opt = {}) => {
-    // 每次开新采集清空本轮完成/失败记录，但「仅采集」留下的待下载队列必须保留。
-    collectRecent = opt.keepPending ? collectRecent.filter((r) => r && r.status === 'wait') : [];
+
+  // 旧版本把待下载混在最近列表里：一次性迁入独立队列，最近列表只留完成/失败。
+  for (const r of collectRecent) {
+    if (r && r.awemeId && (r.status === 'wait' || r.status === 'downloading')) {
+      queueUpsert({
+        ...r,
+        status: 'wait',
+        reason: r.status === 'downloading' ? '上次下载中断，待继续下载' : (r.reason || '等待下载'),
+      }, { silent: true });
+    }
+  }
+  collectRecent = collectRecent.filter((r) => r && r.status !== 'wait' && r.status !== 'downloading');
+  recentDirty = true;
+  recentSave();
+
+  rpc('collect:recent', () => [...queueList(200), ...collectRecent.slice(0, 400)]);
+  rpc('collect:pendingCount', () => ({ count: queueCount() }));
+  rpc('collect:recentClear', () => {
+    // 只清本轮完成/失败记录；wait 是持久待下载队列，不能被新采集清掉。
+    collectRecent = [];
     if (!collectState.running) collectState.stats = emptyCollectStats();
     recentDirty = true;
     recentSave();
     return true;
   });
+  rpc('collect:retryStop', () => {
+    recentStop = true;
+    try { dy.abortFetches(); } catch { }
+    return true;
+  });
 
-  // 失败重试 / 仅采集待下载：优先用采集时缓存的作品地址，地址失效再按 ID 拉详情；单次最多 100 条。
+  function dirYearQuarter(dirRel) {
+    const ym = String(dirRel || '').match(/(\d{4})年/);
+    const qm = String(dirRel || '').match(/第\s*([1-4])\s*季度/);
+    return { year: ym ? Number(ym[1]) : 0, quarter: qm ? Number(qm[1]) : 0 };
+  }
+
+  async function downloadQueuedEntry(entry, st) {
+    let item = entry.item && (entry.item.videoUrl || entry.item.videoUrls?.length || entry.item.imageUrls?.length)
+      ? entry.item : null;
+    if (!item || (!item.videoUrls?.length && !item.imageUrls?.length)) {
+      item = await dy.detail(entry.awemeId);
+    } else if (Date.now() - Number(entry.at || entry.updatedAt || 0) > 30 * 60 * 1000) {
+      const fresh = await dy.detail(entry.awemeId).catch(() => null);
+      if (fresh) item = fresh;
+    }
+    if (!item) throw new Error('拿不到作品详情（可能需要登录、触发风控或作品已删除）');
+
+    let dirRel = String(entry.dir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    let expectedSecUid = String(entry.secUid || item.secUid || '');
+    if (!dirRel || !expectedSecUid) {
+      const a = entry.author
+        ? lib.db.prepare('SELECT dir_rel,sec_uid FROM author WHERE name=? OR alias=? ORDER BY CASE WHEN dir_rel=? THEN 0 ELSE 1 END LIMIT 1')
+          .get(entry.author, entry.author, dirRel.split('/')[0] || '')
+        : null;
+      if (a) {
+        if (!dirRel && a.dir_rel) dirRel = a.dir_rel;
+        if (!expectedSecUid) expectedSecUid = a.sec_uid || '';
+      }
+    }
+    if (!dirRel) dirRel = Library.safeName(item.nickname || entry.author || '抖音下载') || '抖音下载';
+    const yq = dirYearQuarter(dirRel);
+    return lib.downloadAweme(item, () => { }, {
+      group: '', dirRel, tpl: st.tpl, descLen: st.descLen, strip: st.strip,
+      setFileTime: st.setFileTime, cover: st.cover, music: st.music,
+      year: yq.year, quarter: yq.quarter, expectedSecUid,
+      requireAuthorMatch: !!expectedSecUid,
+      shouldStop: () => recentStop,
+    });
+  }
+
+  // 失败重试 / 待下载队列：每批最多 100 条；前端可按 remaining 连续发起，停止会中断当前文件。
   rpc('collect:retryRecent', async (_e, opt = {}) => {
     if (collectState.running) return { ok: false, error: '采集任务运行中，请停止后再下载列表项' };
-    const ridSet = new Set((Array.isArray(opt.rids) ? opt.rids : []).map(String).filter(Boolean));
-    const wantStatus = opt.pending ? 'wait' : 'fail';
-    let rows = collectRecent.filter((r) => r && r.awemeId
-      && (ridSet.size ? ridSet.has(String(r.rid)) : r.status === wantStatus));
-    if (ridSet.size) rows = rows.filter((r) => r.status === 'fail' || r.status === 'wait' || opt.includeDone);
-    const available = collectRecent.filter((r) => r && r.awemeId && (r.status === 'fail' || r.status === 'wait')).length;
-    rows = rows.slice(0, 100);
-    if (!rows.length) return { ok: false, error: opt.pending ? '没有待下载记录' : '没有可重试的失败下载记录' };
-
-    const st = collectSettings();
-    let success = 0, failed = 0;
-    for (const entry of rows) {
-      recentUpdate(entry, { status: 'downloading', reason: '', retryAt: Date.now() });
-      try {
-        let item = entry.item && (entry.item.videoUrl || entry.item.videoUrls?.length || entry.item.imageUrls?.length)
-          ? entry.item : null;
-        if (!item || (!item.videoUrls?.length && !item.imageUrls?.length)) {
-          item = await dy.detail(entry.awemeId);
-        } else if (Date.now() - Number(entry.at || 0) > 30 * 60 * 1000) {
-          const fresh = await dy.detail(entry.awemeId).catch(() => null);
-          if (fresh) item = fresh;
-        }
-        if (!item) throw new Error('拿不到作品详情（可能需要登录、触发风控或作品已删除）');
-        let dirRel = String(entry.dir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-        let expectedSecUid = String(entry.secUid || item.secUid || '');
-        if (!dirRel || !expectedSecUid) {
-          const a = entry.author
-            ? lib.db.prepare('SELECT dir_rel,sec_uid FROM author WHERE name=? OR alias=? ORDER BY CASE WHEN dir_rel=? THEN 0 ELSE 1 END LIMIT 1')
-              .get(entry.author, entry.author, dirRel.split('/')[0] || '')
-            : null;
-          if (a) {
-            if (!dirRel && a.dir_rel) dirRel = a.dir_rel;
-            if (!expectedSecUid) expectedSecUid = a.sec_uid || '';
-          }
-        }
-        if (!dirRel) dirRel = Library.safeName(item.nickname || entry.author || '抖音下载') || '抖音下载';
-        const res = await lib.downloadAweme(item, () => { }, {
-          group: '', dirRel, tpl: st.tpl, descLen: st.descLen, strip: st.strip,
-          setFileTime: st.setFileTime, cover: st.cover, music: st.music,
-          expectedSecUid,
-          requireAuthorMatch: !!expectedSecUid,
-        });
-        recentUpdate(entry, { status: 'done', file: (res && res.file) || entry.file || '', reason: '', item: undefined });
-        success++;
-      } catch (err) {
-        const msg = (err && err.message) || '下载失败';
-        recentUpdate(entry, { status: 'fail', reason: msg });
-        failed++;
+    if (retryRunning) return { ok: false, error: '下载任务运行中' };
+    retryRunning = true;
+    recentStop = false;
+    try {
+      const st = collectSettings();
+      const ridSet = new Set((Array.isArray(opt.rids) ? opt.rids : []).map(String).filter(Boolean));
+      const batchSize = Math.max(1, Math.min(100, Number(opt.limit) || 100));
+      let rows = [];
+      if (ridSet.size) {
+        rows = [
+          ...[...ridSet].map((id) => queueMap(queueGetStmt.get(id))).filter(Boolean),
+          ...collectRecent.filter((r) => r && r.awemeId && ridSet.has(String(r.rid))
+            && (r.status === 'fail' || r.status === 'wait' || opt.includeDone)),
+        ];
+      } else if (opt.pending) {
+        rows = queueList(batchSize, 'wait');
+      } else {
+        rows = collectRecent.filter((r) => r && r.awemeId && r.status === 'fail').slice(0, batchSize);
       }
-      recentSave();
-      await new Promise((r) => setTimeout(r, 650));
+      if (!rows.length) {
+        return { ok: false, error: opt.pending ? '没有待下载记录' : '没有可重试的失败下载记录' };
+      }
+
+      let success = 0, failed = 0, cancelled = false;
+      for (const entry of rows) {
+        if (recentStop) { cancelled = true; break; }
+        recentUpdate(entry, { status: 'downloading', reason: '', retryAt: Date.now() });
+        try {
+          const res = await downloadQueuedEntry(entry, st);
+          recentUpdate(entry, { status: 'done', file: (res && res.file) || entry.file || '', reason: '' });
+          success++;
+        } catch (err) {
+          if (recentStop || (err && err.cancelled)) {
+            recentUpdate(entry, { status: 'wait', reason: '已停止，可继续下载' });
+            cancelled = true;
+            break;
+          }
+          recentUpdate(entry, { status: 'fail', reason: (err && err.message) || '下载失败' });
+          failed++;
+        }
+        recentSave();
+        for (let left = 650; left > 0 && !recentStop; left -= 100) await sleep(100);
+      }
+      if (success) broadcast('library:reloaded', { at: Date.now(), reason: 'collect-retry' });
+      return {
+        ok: true, success, failed, total: rows.length, cancelled,
+        remaining: queueCount(),
+        truncated: !ridSet.size && !opt.pending && collectRecent.some((r) => r.status === 'fail'),
+      };
+    } finally {
+      retryRunning = false;
+      recentStop = false;
     }
-    if (success) broadcast('library:reloaded', { at: Date.now(), reason: 'collect-retry' });
-    return { ok: true, success, failed, total: rows.length, truncated: !ridSet.size && available > rows.length };
+  });
+
+  // 资源管理器删掉的旧作品：按数据库 douyin_id + 原作者/年季目录重新入队，不依赖增量翻页能否翻到。
+  rpc('collect:enqueueMissing', async () => {
+    if (collectState.running || retryRunning) return { ok: false, error: '采集或下载任务运行中，请停止后再补下载' };
+    const rows = lib.db.prepare(`
+      SELECT w.douyin_id AS awemeId, w.author_name AS author, w.dy_desc AS desc,
+             w.duration_ms AS durationMs, w.kind, w.rel_path AS relPath, w.abs_path AS absPath,
+             a.dir_rel AS dirRel, a.sec_uid AS secUid
+      FROM work w LEFT JOIN author a ON a.id=w.author_id
+      WHERE w.status='missing' AND w.douyin_id!=''
+    `).all();
+    let queued = 0;
+    const rids = [];
+    for (const r of rows) {
+      let dirRel = String(r.dirRel || r.author || '').replace(/\\/g, '/');
+      const abs = String(r.absPath || '');
+      if (abs.includes(path.sep + SINGLE_WORK_DIR + path.sep)) {
+        dirRel = SINGLE_WORK_DIR;
+      } else if (r.absPath && lib.sourceRoot) {
+        let rel = path.relative(lib.sourceRoot, abs).replace(/\\/g, '/');
+        let dir = path.posix.dirname(rel);
+        if (r.kind === 'album') dir = path.posix.dirname(dir); // rel 指向图集内第一张图
+        if (dir && dir !== '.') dirRel = dir;
+      }
+      const e = queueUpsert({
+        awemeId: r.awemeId, author: r.author, desc: r.desc || '', durationMs: r.durationMs,
+        kind: r.kind, dir: dirRel, secUid: r.secUid || '', status: 'wait', reason: '本地文件缺失，待补下载',
+      });
+      if (e) { queued++; rids.push(e.rid); }
+    }
+    return { ok: true, total: rows.length, queued, rids, skipped: 0 };
   });
 
   // 采集列表（作者）状态：每位作者上次采集结果，落 data/collect-authors.json，断点续采靠它
@@ -1965,7 +2133,12 @@ app.whenReady().then(async () => {
       };
     });
   }
-  rpc('collect:list', () => ({ running: collectState.running, items: collectAuthorsList(), stats: collectState.stats }));
+  rpc('collect:list', () => ({
+    running: collectState.running,
+    items: collectAuthorsList(),
+    stats: collectState.stats,
+    pendingCount: queueCount(),
+  }));
   rpc('collect:stateReset', (_e, id) => {
     if (id) { delete authorStateMap[id]; broadcast('collect:author', { id }); }
     else authorStateMap = {};
@@ -2645,9 +2818,7 @@ app.whenReady().then(async () => {
       if (!row || row.status !== 'ok' || !row.abs_path) return false;
       return fs.existsSync(row.abs_path);
     };
-    const queuedIds = new Set(collectRecent
-      .filter((r) => r && r.awemeId && ['wait', 'downloading'].includes(r.status))
-      .map((r) => String(r.awemeId)));
+    const queuedIds = new Set(queueAllActiveStmt.all().map((r) => String(r.aweme_id)));
     const latestLocalWorkStmt = lib.db.prepare(`
       SELECT douyin_id AS id, dy_create_time AS createTime
       FROM work
@@ -2768,7 +2939,7 @@ app.whenReady().then(async () => {
           return await lib.downloadAweme(item, () => { }, {
             group, dirRel: dir.dirRel, tpl: st.tpl, descLen: st.descLen, strip: st.strip,
             setFileTime: st.setFileTime, cover: st.cover, music: st.music, year: dir.year, quarter: dir.quarter,
-            expectedSecUid, requireAuthorMatch,
+            expectedSecUid, requireAuthorMatch, shouldStop: stopped,
           });
         } catch (e) {
           lastErr = e;
@@ -3020,6 +3191,10 @@ app.whenReady().then(async () => {
               recentUpdate(entry, { status: 'done', file: res && res.file });
               push({ target: it.awemeId, ok: true, author: full.authorName, title: it.desc });
             } catch (err) {
+              if (stopped() || (err && err.cancelled)) {
+                recentUpdate(entry, { status: 'wait', reason: '已停止，可继续下载' });
+                break;
+              }
               failed++; downloadFailed++; fresh++; pageFresh++; authorFailed++; pageFailed++; lastErrMsg = err.message;
               consecutiveDownloadFailures++;
               recentUpdate(entry, { status: 'fail', reason: err.message });
@@ -3231,10 +3406,14 @@ app.whenReady().then(async () => {
             recentSave();
             push({ target: t.raw, ok: true, title: item.desc, author: item.nickname });
           } catch (err) {
-            failed++; downloadFailed++;
-            recentUpdate(sEntry, { status: 'fail', reason: err.message });
+            if (stopped() || (err && err.cancelled)) {
+              recentUpdate(sEntry, { status: 'wait', reason: '已停止，可继续下载' });
+            } else {
+              failed++; downloadFailed++;
+              recentUpdate(sEntry, { status: 'fail', reason: err.message });
+              push({ target: t.raw, ok: false, reason: err.message });
+            }
             recentSave();
-            push({ target: t.raw, ok: false, reason: err.message });
           }
           finishTarget();
           await waitStoppable(jitter(pace.itemMin, pace.itemSpan));

@@ -253,6 +253,22 @@ class Library {
         action TEXT, field TEXT, old_value TEXT, new_value TEXT, source TEXT, result TEXT, detail TEXT
       );
       CREATE INDEX IF NOT EXISTS ix_author_audit ON author_audit(author_id, at DESC);
+
+      CREATE TABLE IF NOT EXISTS collect_queue(
+        rid TEXT PRIMARY KEY,
+        aweme_id TEXT NOT NULL UNIQUE,
+        author TEXT DEFAULT '',
+        desc_text TEXT DEFAULT '',
+        duration_ms INTEGER DEFAULT 0,
+        kind TEXT DEFAULT 'video',
+        dir_rel TEXT DEFAULT '',
+        sec_uid TEXT DEFAULT '',
+        status TEXT DEFAULT 'wait',
+        reason TEXT DEFAULT '',
+        created_at INTEGER,
+        updated_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS ix_collect_queue_status ON collect_queue(status, updated_at DESC);
     `);
 
     this.ensureColumns('author', [
@@ -1206,6 +1222,10 @@ class Library {
       VALUES(?,?,?,0,0,0,0,0,?) ON CONFLICT(id) DO UPDATE SET last_at=excluded.last_at`)
       .run(authorId, authorName, relPrefix + authorName, stamp);
 
+    const stopNow = () => !!(opts.shouldStop && opts.shouldStop());
+    const cancelledError = () => Object.assign(new Error('已停止'), { cancelled: true });
+    if (stopNow()) throw cancelledError();
+
     const net = electronNet();
     if (!net || !net.fetch) throw new Error('当前环境不支持下载');
     // 单地址下载：临时文件落盘；20 秒无数据或连续低速就中断，交给上层切换下一个 CDN/刷新地址。
@@ -1219,6 +1239,7 @@ class Library {
       const fail = (msg) => { abortReason = msg; try { ctrl.abort(); } catch { } };
       const watchdog = setInterval(() => {
         const now = Date.now();
+        if (stopNow()) return fail('已停止');
         if (now - lastDataAt > 20000) return fail('下载停滞，切换备用地址');
         if (now - windowAt >= 8000 && bytes > 512 * 1024) {
           const speed = (bytes - windowBytes) * 1000 / Math.max(1, now - windowAt);
@@ -1226,7 +1247,7 @@ class Library {
           if (lowStreak >= 2) return fail('下载速度过低，切换备用地址');
           windowAt = now; windowBytes = bytes;
         }
-      }, 2000);
+      }, 500);
       const maxTimer = setTimeout(() => fail('下载超时，切换备用地址'), 600000);
       let res;
       try {
@@ -1242,6 +1263,7 @@ class Library {
         return size;
       } catch (e) {
         await fsp.rm(tmp, { force: true }).catch(() => { });
+        if (abortReason === '已停止' || stopNow()) throw cancelledError();
         throw new Error(abortReason || (e && e.message) || '下载失败');
       } finally {
         clearInterval(watchdog);
@@ -1261,7 +1283,7 @@ class Library {
         await fsp.mkdir(dir, { recursive: true });
         const dest = path.join(dir, awemeId + '.jpg');
         return (await get(item.coverUrl, dest)) ? dest : null;
-      } catch { return null; }
+      } catch (e) { if (e && e.cancelled) throw e; return null; }
     };
     // 只有特别长（超过 100 字）或带换行的文案才另存 md，常规文案就用文件名承载
     const needMd = rawDesc.length > 100 || /\n/.test(rawDesc);
@@ -1289,6 +1311,7 @@ class Library {
       await fsp.mkdir(dir, { recursive: true });
       const images = [];
       for (let i = 0; i < item.imageUrls.length; i++) {
+        if (stopNow()) throw cancelledError();
         const name = String(i + 1).padStart(4, '0') + '.jpg';
         const candidates = [
           ...(Array.isArray(item.imageUrlSets) && Array.isArray(item.imageUrlSets[i]) ? item.imageUrlSets[i] : []),
@@ -1296,7 +1319,8 @@ class Library {
         ].filter(Boolean);
         let size = 0;
         for (const u of [...new Set(candidates)]) {
-          try { size = await get(u, path.join(dir, name)); if (size) break; } catch { }
+          try { size = await get(u, path.join(dir, name)); if (size) break; }
+          catch (e) { if (e && e.cancelled) throw e; }
         }
         if (size) { images.push({ idx: i, name, size }); await fixTime(path.join(dir, name)); }
         onProgress({ phase: 'image', done: i + 1, total: item.imageUrls.length });
@@ -1306,7 +1330,8 @@ class Library {
       let musicSize = 0;
       const musicUrls = [...new Set([...(Array.isArray(item.musicUrls) ? item.musicUrls : []), item.musicUrl].filter(Boolean))];
       for (const u of musicUrls) {
-        try { musicSize = await get(u, path.join(dir, '原声.mp3')); if (musicSize) break; } catch { }
+        try { musicSize = await get(u, path.join(dir, '原声.mp3')); if (musicSize) break; }
+        catch (e) { if (e && e.cancelled) throw e; }
       }
       if (needMd) await fsp.writeFile(path.join(dir, '文案.md'), mdText, 'utf8').catch(() => { });
       const first = images[0].name;
@@ -1341,7 +1366,10 @@ class Library {
       try {
         const n = await get(u, file);
         if (n) { size = n; usedUrl = u; break; }
-      } catch (e) { lastGetError = e; }
+      } catch (e) {
+        lastGetError = e;
+        if (e && e.cancelled) throw e;
+      }
     }
     if (!size) throw new Error('所有视频地址均下载失败：' + ((lastGetError && lastGetError.message) || '文件为空'));
     const url = usedUrl;
@@ -1351,7 +1379,8 @@ class Library {
     if (opts.music) {
       const musicUrls = [...new Set([...(Array.isArray(item.musicUrls) ? item.musicUrls : []), item.musicUrl].filter(Boolean))];
       for (const u of musicUrls) {
-        try { if (await get(u, path.join(outDir, base + '.mp3'))) break; } catch { }
+        try { if (await get(u, path.join(outDir, base + '.mp3'))) break; }
+        catch (e) { if (e && e.cancelled) throw e; }
       }
     }
     const coverPath = await saveCover();
