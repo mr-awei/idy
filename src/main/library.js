@@ -1187,17 +1187,9 @@ class Library {
     if (!this.sourceRoot) throw new Error('尚未设置素材根目录');
     const awemeId = String(item.awemeId || item.dyId || '').replace(/\D/g, '');
     if (!awemeId) throw new Error('缺少作品 ID');
-    // 采集防串作者：作者采集必须拿到接口返回的作品 SEC，且与目标 SEC 完全一致。
-    // 缺 SEC 也拒绝落盘（fail closed），避免接口结构异常或风控降级时把陌生作品写进作者目录。
-    const expectSec = String(opts.expectedSecUid || '').trim();
-    const itemSec = String(item.secUid || '').trim();
-    if (opts.requireAuthorMatch) {
-      if (!expectSec) throw new Error('缺少目标作者 SEC_UID，已拒绝下载');
-      if (!itemSec) throw new Error('接口作品未返回作者 SEC_UID，已拒绝下载');
-      if (itemSec !== expectSec) throw new Error('作品作者与目标 SEC_UID 不一致，已拒绝下载');
-    } else if (expectSec && itemSec && itemSec !== expectSec) {
-      throw new Error('作者身份不一致，已拒绝下载');
-    }
+    // 采集防串作者：SEC/UID/抖音号任一稳定字段冲突即拒绝；作者目录补下载可要求至少一个可信身份。
+    const identityError = authorIdentityError(item, opts);
+    if (identityError) throw new Error(identityError);
     const group = ['我的点赞', '我的收藏'].includes(opts.group) ? opts.group : '';
     const relPrefix = '';
     const dirRel = String(opts.dirRel || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
@@ -3426,7 +3418,42 @@ function mapWork(w) {
   };
 }
 
+function authorIdentityError(item = {}, opts = {}) {
+  const expectSec = String(opts.expectedSecUid || '').trim();
+  const expectUid = String(opts.expectedUid || '').trim();
+  const expectDouyin = String(opts.expectedDouyinId || '').trim();
+  const itemSec = String(item.secUid || '').trim();
+  const itemUid = String(item.uid || '').trim();
+  const itemDouyinIds = [item.douyinId, item.shortId].map((x) => String(x || '').trim()).filter(Boolean);
+
+  if (opts.requireAuthorMatch) {
+    if (!expectSec) return '缺少目标作者 SEC_UID，已拒绝下载';
+    if (!itemSec) return '接口作品未返回作者 SEC_UID，已拒绝下载';
+    if (itemSec !== expectSec) return '作品作者与目标 SEC_UID 不一致，已拒绝下载';
+  } else if (expectSec && itemSec && itemSec !== expectSec) {
+    return '作者身份不一致，已拒绝下载';
+  }
+
+  if (expectUid && itemUid && expectUid !== itemUid) {
+    return '作品作者与目标 UID 不一致，已拒绝下载';
+  }
+  if (expectDouyin && itemDouyinIds.length && !itemDouyinIds.includes(expectDouyin)) {
+    return '作品作者与目标抖音号不一致，已拒绝下载';
+  }
+
+  if (opts.requireStableIdentity && !expectSec && !expectUid && !expectDouyin) {
+    return '本地缺少 SEC_UID / UID / 抖音号，无法确认作者，已拒绝下载；请先绑定作者主页或补全作者信息.txt';
+  }
+  if (opts.requireStableIdentity && !expectSec && expectUid && !itemUid) {
+    return '接口作品未返回作者 UID，已拒绝下载';
+  }
+  if (opts.requireStableIdentity && !expectSec && !expectUid && expectDouyin && !itemDouyinIds.length) {
+    return '接口作品未返回作者抖音号，已拒绝下载';
+  }
+  return '';
+}
+
 module.exports = {
   Library, SOURCE_ROOT, DEFAULT_SOURCE_ROOT, SINGLE_WORK_DIR,
-  parseName, cleanTitle, idOf, isInside, singleWorkRoot, virtualGroupOf,
+  parseName, cleanTitle, idOf, isInside, singleWorkRoot, virtualGroupOf, authorIdentityError,
 };

@@ -469,8 +469,10 @@ async function renderCollect() {
     try {
       const r = await window.idy.collectEnqueueMissing().catch((e) => ({ ok: false, error: e.message }));
       if (!r || !r.ok) return toast((r && r.error) || '补下载入队失败');
-      if (!r.queued) return toast('没有带作品 ID 的缺失记录可补下载');
-      toast(`已加入 ${r.queued} 条缺失作品，开始下载`);
+      if (!r.queued) {
+        return toast(r.noIdentity ? `${r.noIdentity} 条缺少稳定作者身份，请先绑定作者主页或补全作者信息.txt` : '没有带作品 ID 的缺失记录可补下载');
+      }
+      toast(`已加入 ${r.queued} 条缺失作品，开始下载${r.noIdentity ? `；${r.noIdentity} 条缺少稳定身份已跳过` : ''}`);
       const modeSel = $('#dlMode');
       if (modeSel) modeSel.value = 'download';
       localStorage.setItem('idy-dl-mode', 'download');

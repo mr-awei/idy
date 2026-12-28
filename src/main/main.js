@@ -1997,24 +1997,35 @@ app.whenReady().then(async () => {
     if (!item) throw new Error('拿不到作品详情（可能需要登录、触发风控或作品已删除）');
 
     let dirRel = String(entry.dir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-    let expectedSecUid = String(entry.secUid || item.secUid || '');
-    if (!dirRel || !expectedSecUid) {
-      const a = entry.author
-        ? lib.db.prepare('SELECT dir_rel,sec_uid FROM author WHERE name=? OR alias=? ORDER BY CASE WHEN dir_rel=? THEN 0 ELSE 1 END LIMIT 1')
-          .get(entry.author, entry.author, dirRel.split('/')[0] || '')
-        : null;
-      if (a) {
-        if (!dirRel && a.dir_rel) dirRel = a.dir_rel;
-        if (!expectedSecUid) expectedSecUid = a.sec_uid || '';
-      }
+    let expectedSecUid = String(entry.secUid || '');
+    let expectedUid = '';
+    let expectedDouyinId = '';
+    const dirBase = dirRel.split('/')[0] || '';
+    const authorName = String(entry.author || '');
+    const a = (authorName || dirBase)
+      ? lib.db.prepare('SELECT dir_rel,sec_uid,uid,douyin_id FROM author WHERE name=? OR alias=? OR dir_rel=? ORDER BY CASE WHEN dir_rel=? THEN 0 ELSE 1 END LIMIT 1')
+        .get(authorName, authorName, dirBase, dirBase)
+      : null;
+    if (a) {
+      if (!dirRel && a.dir_rel) dirRel = a.dir_rel;
+      expectedSecUid = expectedSecUid || a.sec_uid || '';
+      expectedUid = a.uid || '';
+      expectedDouyinId = a.douyin_id || '';
     }
-    if (!dirRel) dirRel = Library.safeName(item.nickname || entry.author || '抖音下载') || '抖音下载';
+    const firstDir = dirRel.split('/')[0] || '';
+    const single = firstDir === SINGLE_WORK_DIR;
+    const boundAuthor = !single && !!(authorName || firstDir || expectedSecUid || expectedUid || expectedDouyinId);
+    if (!dirRel) {
+      dirRel = boundAuthor
+        ? (Library.safeName(item.nickname || entry.author || '抖音下载') || '抖音下载')
+        : SINGLE_WORK_DIR;
+    }
     const yq = dirYearQuarter(dirRel);
     return lib.downloadAweme(item, () => { }, {
       group: '', dirRel, tpl: st.tpl, descLen: st.descLen, strip: st.strip,
       setFileTime: st.setFileTime, cover: st.cover, music: st.music,
-      year: yq.year, quarter: yq.quarter, expectedSecUid,
-      requireAuthorMatch: !!expectedSecUid,
+      year: yq.year, quarter: yq.quarter, expectedSecUid, expectedUid, expectedDouyinId,
+      requireStableIdentity: boundAuthor,
       shouldStop: () => recentStop,
     });
   }
@@ -2087,18 +2098,24 @@ app.whenReady().then(async () => {
     const rows = lib.db.prepare(`
       SELECT w.douyin_id AS awemeId, w.author_name AS author, w.dy_desc AS desc,
              w.duration_ms AS durationMs, w.kind, w.rel_path AS relPath, w.abs_path AS absPath,
-             a.dir_rel AS dirRel, a.sec_uid AS secUid
+             a.dir_rel AS dirRel, a.sec_uid AS secUid, a.uid AS uid, a.douyin_id AS douyinId
       FROM work w LEFT JOIN author a ON a.id=w.author_id
       WHERE w.status='missing' AND w.douyin_id!=''
     `).all();
     let queued = 0;
+    let noIdentity = 0;
     const rids = [];
     for (const r of rows) {
       let dirRel = String(r.dirRel || r.author || '').replace(/\\/g, '/');
       const abs = String(r.absPath || '');
-      if (abs.includes(path.sep + SINGLE_WORK_DIR + path.sep)) {
+      const isSingle = abs.includes(path.sep + SINGLE_WORK_DIR + path.sep);
+      if (isSingle) {
         dirRel = SINGLE_WORK_DIR;
-      } else if (r.absPath && lib.sourceRoot) {
+      } else if (!r.secUid && !r.uid && !r.douyinId) {
+        noIdentity++;
+        continue;
+      }
+      if (!isSingle && r.absPath && lib.sourceRoot) {
         let rel = path.relative(lib.sourceRoot, abs).replace(/\\/g, '/');
         let dir = path.posix.dirname(rel);
         if (r.kind === 'album') dir = path.posix.dirname(dir); // rel 指向图集内第一张图
@@ -2110,7 +2127,7 @@ app.whenReady().then(async () => {
       });
       if (e) { queued++; rids.push(e.rid); }
     }
-    return { ok: true, total: rows.length, queued, rids, skipped: 0 };
+    return { ok: true, total: rows.length, queued, rids, skipped: rows.length - queued, noIdentity };
   });
 
   // 采集列表（作者）状态：每位作者上次采集结果，落 data/collect-authors.json，断点续采靠它

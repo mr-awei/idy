@@ -6,7 +6,7 @@ const path = require('node:path');
 
 process.env.IDY_DATA_DIR = process.env.IDY_DATA_DIR || path.join(__dirname, '..', 'data');
 
-const { parseName, cleanTitle, idOf, isInside, singleWorkRoot, virtualGroupOf } = require('../src/main/library');
+const { parseName, cleanTitle, idOf, isInside, singleWorkRoot, virtualGroupOf, authorIdentityError } = require('../src/main/library');
 const {
   isTopOf, feedMissingKnownLatest, cursorRecoveryAction, isAuthDyCode, isRetryablePostError,
   riskBackoffMs, Douyin, parseDouyinTarget, pickVideoSources,
@@ -109,6 +109,16 @@ test('parseDouyinTarget 识别整段分享文案和 iesdouyin 分享页', () => 
   assert.equal(web.awemeId, '7722423693170789675');
   const modal = parseDouyinTarget('https://www.douyin.com/discover?modal_id=7722423693170789675');
   assert.equal(modal.awemeId, '7722423693170789675');
+});
+
+test('作者下载身份按 SEC/UID/抖音号硬校验', () => {
+  assert.equal(authorIdentityError({ secUid: 'a' }, { expectedSecUid: 'a', requireAuthorMatch: true }), '');
+  assert.match(authorIdentityError({ secUid: 'b' }, { expectedSecUid: 'a', requireAuthorMatch: true }), /SEC_UID/);
+  assert.match(authorIdentityError({ uid: '2' }, { expectedUid: '1', requireStableIdentity: true }), /UID/);
+  assert.match(authorIdentityError({ shortId: 'dy2' }, { expectedDouyinId: 'dy1', requireStableIdentity: true }), /抖音号/);
+  assert.match(authorIdentityError({}, { requireStableIdentity: true }), /缺少 SEC_UID/);
+  assert.equal(authorIdentityError({ shortId: 'dy1' }, { expectedDouyinId: 'dy1', requireStableIdentity: true }), '');
+  assert.equal(authorIdentityError({}, {}), '');
 });
 
 test('pickVideoSources 按 4K/2K/1080p 清晰度降级排序', () => {
