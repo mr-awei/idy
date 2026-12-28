@@ -12,7 +12,9 @@ async function renderCollect() {
     <button class="btn sm ghost" id="colSettingsBtn">采集设置</button>`) +
     `<div class="cl-wrap">
       <div class="cl-bar">
-        <label><input id="clAllChk" type="checkbox" checked> 全选</label>
+        <button class="btn sm ghost" id="caSelectAll" type="button">全选</button>
+        <button class="btn sm ghost" id="caInvertSel" type="button">反选</button>
+        <button class="btn sm ghost" id="caSelectFail" type="button">选中失败</button>
         <span class="muted" id="clPickSum">选中 0 / 0</span>
         <select class="select sm" id="caMode" title="采集范围">
           <option value="incremental">增量追新</option>
@@ -124,8 +126,15 @@ async function renderCollect() {
       sum.textContent = `共 ${live.length} 位 · 可采 ${avail.length} · 屏蔽 ${blockedN}${deletedN ? ` · 已移除 ${deletedN}` : ''} · 完成 ${avail.filter((a) => a.status === 'done').length} · 失败 ${avail.filter((a) => a.status === 'fail').length}${runText}`;
     }
     const pickedAvail = avail.filter((a) => picked.has(a.id));
+    const failedAvail = avail.filter((a) => a.status === 'fail' || Number(a.failed) > 0);
     const ps = $('#clPickSum');
     if (ps) ps.textContent = `选中 ${pickedAvail.length} / ${avail.length}`;
+    for (const [id, disabled] of [['caSelectAll', !avail.length], ['caInvertSel', !avail.length], ['caSelectFail', !failedAvail.length]]) {
+      const btn = $('#' + id);
+      if (btn) btn.disabled = disabled;
+    }
+    const failBtn = $('#caSelectFail');
+    if (failBtn) failBtn.textContent = failedAvail.length ? `选中失败 ${failedAvail.length}` : '选中失败';
     const mode = caMode();
     const pendingAvail = (pickedAvail.length ? pickedAvail : avail).filter((a) => a.status !== 'done');
     const startBtn = $('#caStart');
@@ -151,8 +160,6 @@ async function renderCollect() {
       dlSel.value = dlMode();
       dlSel.disabled = caRunning || dlRunning;
     }
-    const chk = $('#clAllChk');
-    if (chk) chk.checked = avail.length > 0 && avail.every((a) => picked.has(a.id));
     const kw = '';
     const view = caItems.filter((a) => !a.hidden);
     const top = box.scrollTop;
@@ -216,9 +223,23 @@ async function renderCollect() {
     if (on) picked.add(a.id); else picked.delete(a.id);
     paintAuthors();
   };
-  $('#clAllChk').onchange = (e) => {
+  $('#caSelectAll').onclick = () => {
     picked.clear();
-    if (e.target.checked) for (const a of caItems) if (selectable(a)) picked.add(a.id);
+    for (const a of caItems) if (selectable(a)) picked.add(a.id);
+    paintAuthors();
+  };
+  $('#caInvertSel').onclick = () => {
+    for (const a of caItems) {
+      if (!selectable(a)) continue;
+      if (picked.has(a.id)) picked.delete(a.id); else picked.add(a.id);
+    }
+    paintAuthors();
+  };
+  $('#caSelectFail').onclick = () => {
+    picked.clear();
+    for (const a of caItems) {
+      if (selectable(a) && (a.status === 'fail' || Number(a.failed) > 0)) picked.add(a.id);
+    }
     paintAuthors();
   };
   $('#caMode').onchange = () => {
