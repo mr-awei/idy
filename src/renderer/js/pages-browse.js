@@ -350,6 +350,21 @@ async function renderCollect() {
   const dlPicked = new Set();
   let dlRunning = false;
   const dlFailed = (r) => r && r.status === 'fail' && !!r.awemeId;
+  const fmtDlBytes = (n) => {
+    n = Number(n) || 0;
+    return n >= 1048576 ? `${(n / 1048576).toFixed(1)}MB` : `${Math.max(0, Math.round(n / 1024))}KB`;
+  };
+  const dlProgressText = (r) => {
+    const p = r && r.progress;
+    if (p && p.phase === 'image' && p.total) return `图片 ${p.done}/${p.total}`;
+    if (p && p.phase === 'download') {
+      const pct = Math.max(0, Math.min(100, Math.round(Number(p.percent) || 0)));
+      const head = pct > 0 ? `${pct}%` : (p.received ? fmtDlBytes(p.received) : '下载中…');
+      const speed = Number(p.speed) > 50 * 1024 ? ` · ${fmtDlBytes(p.speed)}/s` : '';
+      return head + speed;
+    }
+    return '下载中…';
+  };
   const updateDlTools = () => {
     const failRows = recentRows.filter(dlFailed);
     const pendingRows = recentRows.filter((r) => r && r.status === 'wait' && r.awemeId);
@@ -392,7 +407,7 @@ async function renderCollect() {
     const shown = recentRows.slice(0, 200);
     shown.forEach((r, offset) => {
       const idxNo = recentRows.indexOf(r) + 1;
-      const row = document.createElement('div'); row.className = 'cl-row'; row.dataset.rid = r.rid || '';
+      const row = document.createElement('div'); row.className = 'cl-row'; row.dataset.rid = r.rid || ''; row.dataset.aweme = r.awemeId || '';
       const idx = document.createElement('span'); idx.className = 'idx'; idx.textContent = String(idxNo || offset + 1);
       const cb = document.createElement('input');
       cb.type = 'checkbox'; cb.className = 'pi dl-chk';
@@ -404,7 +419,7 @@ async function renderCollect() {
       ds.title = r.desc || '';
       const du = document.createElement('div'); du.className = 'du'; du.textContent = fmtDur(r.durationMs);
       const st = document.createElement('div');
-      let txt = '下载中…', cls = 'cl-st-run';
+      let txt = dlProgressText(r), cls = 'cl-st-run';
       if (r.status === 'done') { txt = '下载成功'; cls = 'cl-st-ok'; }
       else if (r.status === 'wait') { txt = r.reason || '待下载'; cls = 'cl-st-wait'; }
       else if (r.status === 'fail') { txt = r.reason ? `失败：${r.reason}` : '下载失败'; cls = 'cl-st-bad'; }
@@ -583,6 +598,14 @@ async function renderCollect() {
     if (i >= 0) recentRows[i] = e; else recentRows.unshift(e);
     if (recentRows.length > 400) recentRows.length = 400;
     paintRecent();
+  }));
+  onLeave(window.idy.onCollectProgress && window.idy.onCollectProgress((p) => {
+    if (!$('#collectList') || !p || !p.awemeId) return;
+    const r = recentRows.find((x) => String(x.awemeId) === String(p.awemeId) && x.status === 'downloading');
+    if (!r) return;
+    r.progress = p;
+    const row = $('#clRows').querySelector(`.cl-row[data-aweme="${CSS.escape(String(p.awemeId))}"] .stt2`);
+    if (row) { const txt = dlProgressText(r); row.textContent = txt; row.title = txt; }
   }));
   onLeave(window.idy.onCollectAuthor((a) => {
     if (!$('#caList') || !a || !a.id) return;

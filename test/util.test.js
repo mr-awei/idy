@@ -145,7 +145,7 @@ test('图集补下载成功后把 missing 记录恢复为 ok', async () => {
   const originalLoad = Module._load;
   Module._load = function (request, parent, isMain) {
     if (request === 'electron') {
-      return { net: { fetch: async () => ({ ok: true, status: 200, body: Readable.toWeb(Readable.from([Buffer.from('img')])) }) } };
+      return { net: { fetch: async () => ({ ok: true, status: 200, headers: { get: (k) => k === 'content-length' ? '3' : null }, body: Readable.toWeb(Readable.from([Buffer.from('img')])) }) } };
     }
     return originalLoad.call(this, request, parent, isMain);
   };
@@ -154,6 +154,13 @@ test('图集补下载成功后把 missing 记录恢复为 ok', async () => {
       awemeId, desc: '图集标题', createTime: 0,
       imageUrls: ['https://cdn.example/1.jpg'], imageUrlSets: [['https://cdn.example/1.jpg']],
     }, () => { }, { dirRel: author });
+    const videoProgress = [];
+    await lib.downloadAweme({
+      awemeId: '7722423693170789676', desc: '视频标题', createTime: 0,
+      videoUrl: 'https://cdn.example/1.mp4',
+    }, (p) => videoProgress.push(p), { dirRel: author });
+    assert.equal(videoProgress.at(-1).phase, 'download');
+    assert.equal(videoProgress.at(-1).percent, 100);
     const row = lib.db.prepare('SELECT status,abs_path FROM work WHERE id=?').get(workId);
     assert.equal(row.status, 'ok');
     assert.equal(row.abs_path, absPath);

@@ -238,6 +238,7 @@ contextBridge.exposeInMainWorld('idy', {
   extraSaveText: (opt) => ipcRenderer.invoke('extra:saveText', opt),
   onCollectAuthor: sub('collect:author'),
   onCollectItem: sub('collect:item'),
+  onCollectProgress: sub('collect:progress'),
   authorIds: (opt) => ipcRenderer.invoke('authors:ids', opt),
   onCollect: sub('collect:progress'),
   onCollectDone: sub('collect:done'),

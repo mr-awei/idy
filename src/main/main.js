@@ -1891,6 +1891,10 @@ app.whenReady().then(async () => {
   function emitCollectItem(row) {
     try { broadcast('collect:item', { ...row, pendingTotal: queueCount() }); } catch { }
   }
+  function emitDownloadProgress(entry, p) {
+    if (!entry || !entry.awemeId || !p) return;
+    try { broadcast('collect:progress', { rid: entry.rid || '', awemeId: String(entry.awemeId), ...p }); } catch { }
+  }
   function queueUpsert(row, opt = {}) {
     const awemeId = String(row.awemeId || '');
     if (!awemeId) return null;
@@ -1985,7 +1989,7 @@ app.whenReady().then(async () => {
     return { year: ym ? Number(ym[1]) : 0, quarter: qm ? Number(qm[1]) : 0 };
   }
 
-  async function downloadQueuedEntry(entry, st) {
+  async function downloadQueuedEntry(entry, st, onProgress = () => {}) {
     let item = entry.item && (entry.item.videoUrl || entry.item.videoUrls?.length || entry.item.imageUrls?.length)
       ? entry.item : null;
     if (!item || (!item.videoUrls?.length && !item.imageUrls?.length)) {
@@ -2021,7 +2025,7 @@ app.whenReady().then(async () => {
         : SINGLE_WORK_DIR;
     }
     const yq = dirYearQuarter(dirRel);
-    return lib.downloadAweme(item, () => { }, {
+    return lib.downloadAweme(item, onProgress, {
       group: '', dirRel, tpl: st.tpl, descLen: st.descLen, strip: st.strip,
       setFileTime: st.setFileTime, cover: st.cover, music: st.music,
       year: yq.year, quarter: yq.quarter, expectedSecUid, expectedUid, expectedDouyinId,
@@ -2065,7 +2069,7 @@ app.whenReady().then(async () => {
         if (recentStop) { cancelled = true; break; }
         recentUpdate(entry, { status: 'downloading', reason: '', retryAt: Date.now() });
         try {
-          const res = await downloadQueuedEntry(entry, st);
+          const res = await downloadQueuedEntry(entry, st, (p) => emitDownloadProgress(entry, p));
           recentUpdate(entry, { status: 'done', file: (res && res.file) || entry.file || '', reason: '' });
           success++;
         } catch (err) {
@@ -2966,12 +2970,12 @@ app.whenReady().then(async () => {
     };
 
     // 单条下载：网络抖动重试 N 次；「没有可用地址」这类是作品本身的问题，不重试
-    const downloadOne = async (sourceItem, dir, expectedSecUid = '', requireAuthorMatch = false) => {
+    const downloadOne = async (sourceItem, dir, expectedSecUid = '', requireAuthorMatch = false, onProgress = () => {}) => {
       let item = sourceItem;
       let lastErr = null;
       for (let attempt = 0; attempt < st.retries; attempt++) {
         try {
-          return await lib.downloadAweme(item, () => { }, {
+          return await lib.downloadAweme(item, onProgress, {
             group, dirRel: dir.dirRel, tpl: st.tpl, descLen: st.descLen, strip: st.strip,
             setFileTime: st.setFileTime, cover: st.cover, music: st.music, year: dir.year, quarter: dir.quarter,
             expectedSecUid, requireAuthorMatch, shouldStop: stopped,
@@ -3222,7 +3226,7 @@ app.whenReady().then(async () => {
             }
             const entry = recentPush({ awemeId: it.awemeId, author: authorName, desc: it.desc || '', durationMs: it.durationMs || 0, status: 'downloading', reason: '', kind: isAlbumItem(it) ? 'album' : 'video', dir: dir.dirRel, secUid: t.secUid });
             try {
-              const res = await downloadOne(full, dir, t.secUid, true);
+              const res = await downloadOne(full, dir, t.secUid, true, (p) => emitDownloadProgress(entry, p));
               downloaded++; fresh++; pageFresh++;
               consecutiveDownloadFailures = 0;
               if (diskIds) diskIds.add(String(it.awemeId));
@@ -3438,7 +3442,7 @@ app.whenReady().then(async () => {
           }
           const sEntry = recentPush({ awemeId: item.awemeId, author: item.nickname || '', desc: item.desc || '', durationMs: item.durationMs || 0, status: 'downloading', reason: '', kind: isAlbumItem(item) ? 'album' : 'video', dir: singleDir.dirRel, secUid: item.secUid || '' });
           try {
-            const res = await downloadOne(item, singleDir);
+            const res = await downloadOne(item, singleDir, '', false, (p) => emitDownloadProgress(sEntry, p));
             downloaded++;
             recentUpdate(sEntry, { status: 'done', file: res && res.file });
             recentSave();

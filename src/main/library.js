@@ -1221,13 +1221,14 @@ class Library {
     const net = electronNet();
     if (!net || !net.fetch) throw new Error('当前环境不支持下载');
     // 单地址下载：临时文件落盘；20 秒无数据或连续低速就中断，交给上层切换下一个 CDN/刷新地址。
-    const get = async (url, dest) => {
+    const get = async (url, dest, onTick = null) => {
       if (!url) return 0;
       const tmp = dest + '.part';
       await fsp.rm(tmp, { force: true });
       const ctrl = new AbortController();
       let abortReason = '';
       let bytes = 0, windowBytes = 0, windowAt = Date.now(), lastDataAt = Date.now(), lowStreak = 0;
+      let tickAt = windowAt, tickBytes = 0;
       const fail = (msg) => { abortReason = msg; try { ctrl.abort(); } catch { } };
       const watchdog = setInterval(() => {
         const now = Date.now();
@@ -1245,11 +1246,22 @@ class Library {
       try {
         res = await net.fetch(url, { headers: { 'User-Agent': UA, Referer: 'https://www.douyin.com/' }, signal: ctrl.signal });
         if (!res.ok || !res.body) throw new Error('HTTP ' + res.status);
+        const total = Number(res.headers && res.headers.get && res.headers.get('content-length')) || 0;
         const body = Readable.fromWeb(res.body);
-        body.on('data', (chunk) => { bytes += chunk.length; lastDataAt = Date.now(); });
+        body.on('data', (chunk) => {
+          bytes += chunk.length;
+          lastDataAt = Date.now();
+          const now = Date.now();
+          if (onTick && now - tickAt >= 250) {
+            const speed = (bytes - tickBytes) * 1000 / Math.max(1, now - tickAt);
+            onTick({ phase: 'download', received: bytes, total, percent: total ? Math.min(99, Math.round(bytes * 100 / total)) : 0, speed });
+            tickAt = now; tickBytes = bytes;
+          }
+        });
         await pipeline(body, fs.createWriteStream(tmp), { signal: ctrl.signal });
         const size = fs.statSync(tmp).size;
         if (!size) throw new Error('文件为空');
+        if (onTick) onTick({ phase: 'download', received: size, total: total || size, percent: 100, speed: 0 });
         await fsp.rm(dest, { force: true });
         await fsp.rename(tmp, dest);
         return size;
@@ -1362,7 +1374,7 @@ class Library {
     let size = 0, usedUrl = urls[0], lastGetError = null;
     for (const u of urls.slice(0, 12)) {
       try {
-        const n = await get(u, file);
+        const n = await get(u, file, (p) => onProgress(p));
         if (n) { size = n; usedUrl = u; break; }
       } catch (e) {
         lastGetError = e;
