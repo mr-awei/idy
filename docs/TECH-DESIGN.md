@@ -1,13 +1,13 @@
 # IDY 技术设计文档（TECH-DESIGN v1.1）
 
 > 目标：把 IDY 做成「桌面版抖音 1:1 复刻 UI + 本地作者素材库播放器」，并在 **百万级视频 / 百 TB 级素材 / 几十 GB 单文件** 三个量级上做到不卡、不串、不崩。
-> 基线：PRD v4.0（`E:\idy\PRD.md`）、prototype-v2（`E:\idy\prototype-v2`）。
-> 范围：只读素材目录 `F:\抖音工具x64\作品\作者作品`，所有产物只写 `E:\idy` 与安装后的用户数据目录，不往素材目录写任何文件。
+> 基线：PRD v4.0（`D:\Programs\idy\PRD.md`）、prototype-v2（`D:\Programs\idy\prototype-v2`）。
+> 范围：只读素材目录 `F:\抖音工具x64\作品\作者作品`，所有产物只写 `D:\Programs\idy` 与安装后的用户数据目录，不往素材目录写任何文件。
 > 本文只解决「怎么做到」，不重复 PRD 的功能清单；功能编号（F-xxx）与验收编号（AC-xxx）直接引用 PRD v4.0。
 
-> **当前实现说明（v0.3.5，2026-12-28）**：本文前半部分是首版技术设计基线；实际交付已采用 Electron 45 + 原生 JavaScript + Node.js 内置 SQLite + mpv，早期 Rust sidecar、多源 UUID 分库、React 和共享纹理方案未落地。当前功能、数据目录、快捷键、IPC 边界和发布方式以 `README.md`、`CHANGELOG.md` 与 `src/` 源码为准。
+> **当前实现说明（v0.3.6，2026-12-29）**：本文前半部分是首版技术设计基线；实际交付已采用 Electron 45 + 原生 JavaScript + Node.js 内置 SQLite + mpv，早期 Rust sidecar、多源 UUID 分库、React 和共享纹理方案未落地。当前功能、数据目录、快捷键、IPC 边界和发布方式以 `README.md`、`CHANGELOG.md` 与 `src/` 源码为准。
 
-## 当前实现基线（v0.3.5）
+## 当前实现基线（v0.3.6）
 
 ### 目录与扫描
 
@@ -21,6 +21,7 @@
 - 采集入口包括 `dy:collect`（文本/整段分享文案/链接）、`dy:collectAuthors`（作者库多选）、`dy:catchUp`（订阅更新）、`collect:retryRecent`（待下载/失败分批重试）和 `collect:enqueueMissing`（缺失文件补下载）。采集范围 `incremental|pending|full` 与下载模式 `auto|collect|download` 分离。
 - `collect-authors.json` 保存每位作者的断点/运行状态；`collect-recent.json` 只保存最近 `done/fail` 等终端记录（最多 400 条）。`wait/downloading` 活动任务保存在 SQLite `collect_queue`，字段包含 `rid`、`aweme_id`、作者、文案、时长、类型、`dir_rel`、`sec_uid`、状态、原因和时间戳；启动时把残留 `downloading` 重置为 `wait`，并迁移旧 JSON 活动项。
 - 队列 IPC 包括 `collect:recent`（活动队列 + 终端记录）、`collect:pendingCount`、`collect:retryRecent`、`collect:retryStop`、`collect:exportRecent`、`collect:importRecent` 和 `collect:enqueueMissing`。重试按每批最多 100 条执行，停止时当前未完成项回到 `wait`。
+- 下载字节进度不进入 `collect_queue`：`Library.downloadAweme()` 的 `get()` 按 250ms 回调 `{phase:'download',received,total,percent,speed}`，图集按张回调 `{phase:'image',done,total}`；主进程通过临时 `collect:progress` 事件按 `awemeId/rid` 推给渲染层，终态仍由 `collect:item` 和持久队列覆盖。
 - 采集页左侧作者选择是纯渲染层状态：`selectable()` 限定有 SEC_UID、目录且未屏蔽/隐藏的作者，`全选/反选/选中失败` 只修改选中集合；失败口径为 `status === 'fail'` 或 `failed > 0`，不新增 IPC 或数据库字段。
 - `Douyin.posts()` / `_postsRaw()` 负责作品列表。游标是不透明值，只能原样回传；`cursorRecoveryAction()` 规定先退避，全量模式且存在最近作品 ID 时最多使用一次 `locate_item_id` 定位续翻，定位成功后的下一页清除该参数并恢复 `max_cursor`。重复页、游标不前进、空响应、403、429、5xx、超时和签名版本错误分别归类，不能统一解释为末页。
 - `Douyin.noteRisk()` 维护全局冷却，`recoverSession()` 只重建隐藏会话，`rotateSession()` 只清理匿名设备 Cookie（如 `ttwid`、`UIFID`、`msToken`）并保留登录 Cookie；`awemeAlive()` 通过公开作品页 HTML 区分“作品不可见”和“详情接口被风控”。
@@ -36,7 +37,7 @@
 
 ### 质量与发布
 
-- `npm run lint` 检查主进程/渲染脚本和 IPC 通道；`npm test` 使用 Node 内置 test runner。v0.3.5 发布前为 14 个测试、32 个检查文件、189 个 IPC 通道、12 个渲染脚本。
+- `npm run lint` 检查主进程/渲染脚本和 IPC 通道；`npm test` 使用 Node 内置 test runner。v0.3.6 发布前为 14 个测试、32 个检查文件、189 个 IPC 通道、12 个渲染脚本。
 - Windows 安装包由 electron-builder 输出到 `release/IDY Setup <version>.exe`；发布附件包含安装包与 `SHA256SUMS.txt`。Gitee 单附件限制为 100 MB，超过限制时只上传校验文件和源码自动包，并在发布说明中注明。
 
 ---
