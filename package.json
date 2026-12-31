@@ -1,6 +1,6 @@
 {
   "name": "idy",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "description": "抖音 PC 风格的本地素材管理、采集与播放器。",
   "main": "src/main/main.js",
   "private": true,

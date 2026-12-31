@@ -5,9 +5,9 @@
 > 范围：只读素材目录 `F:\抖音工具x64\作品\作者作品`，所有产物只写 `D:\Programs\idy` 与安装后的用户数据目录，不往素材目录写任何文件。
 > 本文只解决「怎么做到」，不重复 PRD 的功能清单；功能编号（F-xxx）与验收编号（AC-xxx）直接引用 PRD v4.0。
 
-> **当前实现说明（v0.3.6，2026-12-29）**：本文前半部分是首版技术设计基线；实际交付已采用 Electron 45 + 原生 JavaScript + Node.js 内置 SQLite + mpv，早期 Rust sidecar、多源 UUID 分库、React 和共享纹理方案未落地。当前功能、数据目录、快捷键、IPC 边界和发布方式以 `README.md`、`CHANGELOG.md` 与 `src/` 源码为准。
+> **当前实现说明（v0.3.7，2027-01-01）**：本文前半部分是首版技术设计基线；实际交付已采用 Electron 45 + 原生 JavaScript + Node.js 内置 SQLite + mpv，早期 Rust sidecar、多源 UUID 分库、React 和共享纹理方案未落地。当前功能、数据目录、快捷键、IPC 边界和发布方式以 `README.md`、`CHANGELOG.md` 与 `src/` 源码为准。
 
-## 当前实现基线（v0.3.6）
+## 当前实现基线（v0.3.7）
 
 ### 目录与扫描
 
@@ -24,6 +24,7 @@
 - 下载字节进度不进入 `collect_queue`：`Library.downloadAweme()` 的 `get()` 按 250ms 回调 `{phase:'download',received,total,percent,speed}`，图集按张回调 `{phase:'image',done,total}`；主进程通过临时 `collect:progress` 事件按 `awemeId/rid` 推给渲染层，终态仍由 `collect:item` 和持久队列覆盖。
 - 采集页左侧作者选择是纯渲染层状态：`selectable()` 限定有 SEC_UID、目录且未屏蔽/隐藏的作者，`全选/反选/选中失败` 只修改选中集合；失败口径为 `status === 'fail'` 或 `failed > 0`，不新增 IPC 或数据库字段。
 - `Douyin.posts()` / `_postsRaw()` 负责作品列表。游标是不透明值，只能原样回传；`cursorRecoveryAction()` 规定先退避，全量模式且存在最近作品 ID 时最多使用一次 `locate_item_id` 定位续翻，定位成功后的下一页清除该参数并恢复 `max_cursor`。重复页、游标不前进、空响应、403、429、5xx、超时和签名版本错误分别归类，不能统一解释为末页。
+- `Douyin.authState()` 的服务端登录校验有 10 秒超时；`boot()` 页面导航和 `evaluate()` 页内脚本分别有 12 秒、20 秒上限。超时结果为 `valid=null,timeout=true` 并短时缓存，`collect:all` 记录 `collect.authTimeout` 后继续进入实际采集；只有明确未登录/失效才阻断。`collect:all` 先完成本地作者筛选，再发起登录预检。
 - `Douyin.noteRisk()` 维护全局冷却，`recoverSession()` 只重建隐藏会话，`rotateSession()` 只清理匿名设备 Cookie（如 `ttwid`、`UIFID`、`msToken`）并保留登录 Cookie；`awemeAlive()` 通过公开作品页 HTML 区分“作品不可见”和“详情接口被风控”。
 - `parseDouyinTarget()` 支持短链、`iesdouyin.com/share/video/<id>`、`modal_id/item_id/aweme_id` 和整段分享文本；`pickVideoSources()` 按分辨率、码率、画质档位和候选 URL 选择最高可用清晰度。
 - `Library.downloadAweme()` 统一落盘，`authorIdentityError()` 集中执行 SEC/UID/抖音号冲突校验。作者采集要求目标 SEC 与作品 SEC 一致；作者目录队列补下载可启用 `requireStableIdentity`，要求至少存在一种稳定身份；`单个作品` 等无作者绑定的散链接不启用作者目录门禁。
@@ -37,7 +38,7 @@
 
 ### 质量与发布
 
-- `npm run lint` 检查主进程/渲染脚本和 IPC 通道；`npm test` 使用 Node 内置 test runner。v0.3.6 发布前为 14 个测试、32 个检查文件、189 个 IPC 通道、12 个渲染脚本。
+- `npm run lint` 检查主进程/渲染脚本和 IPC 通道；`npm test` 使用 Node 内置 test runner。v0.3.7 发布前为 15 个测试、32 个检查文件、189 个 IPC 通道、12 个渲染脚本。
 - Windows 安装包由 electron-builder 输出到 `release/IDY Setup <version>.exe`；发布附件包含安装包与 `SHA256SUMS.txt`。Gitee 单附件限制为 100 MB，超过限制时只上传校验文件和源码自动包，并在发布说明中注明。
 
 ---
