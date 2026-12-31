@@ -2656,7 +2656,14 @@ app.whenReady().then(async () => {
   // 采集列表全部作者的全部作品：后台顺序跑，跳过本地已有，按年/季存进各自现有目录
   rpc('collect:all', async (_e, opt = {}) => {
     if (collectState.running) return { ok: false, error: '已有采集任务在进行中' };
+    const onlyPending = !!opt.onlyPending;
+    const allow = Array.isArray(opt.authorIds) && opt.authorIds.length ? new Set(opt.authorIds) : null;
+    const list = collectAuthorsList().filter((a) => a.secUid && a.dirRel && !a.blocked && !a.hidden);
+    const wanted = allow ? list.filter((a) => allow.has(a.id)) : list;
+    const picked = onlyPending ? wanted.filter((a) => a.status !== 'done') : wanted;
+    if (!picked.length) return { ok: false, error: onlyPending ? '没有未完成的作者（可点「全部重采」）' : '采集列表里没有带 SEC_UID 的作者' };
     const auth = await dy.authState({ force: true }).catch(() => null);
+    if (auth && auth.timeout) logError('collect.authTimeout', new Error(auth.reason));
     if (auth && (auth.invalid || auth.valid === false)) {
       return {
         ok: false,
@@ -2666,12 +2673,6 @@ app.whenReady().then(async () => {
           : '未登录抖音：作者作品列表会被游客降级并漏最新作品，请先登录后再采集。',
       };
     }
-    const onlyPending = !!opt.onlyPending;
-    const allow = Array.isArray(opt.authorIds) && opt.authorIds.length ? new Set(opt.authorIds) : null;
-    const list = collectAuthorsList().filter((a) => a.secUid && a.dirRel && !a.blocked && !a.hidden);
-    const wanted = allow ? list.filter((a) => allow.has(a.id)) : list;
-    const picked = onlyPending ? wanted.filter((a) => a.status !== 'done') : wanted;
-    if (!picked.length) return { ok: false, error: onlyPending ? '没有未完成的作者（可点「全部重采」）' : '采集列表里没有带 SEC_UID 的作者' };
     for (const a of picked) authorStateSet(a.id, { status: 'wait', fresh: 0, skipped: 0, failed: 0, reason: '', page: 0 });
     const targets = picked.map((a) => ({ type: 'author', id: a.id, secUid: a.secUid, name: a.name, dirHint: a.dirRel, raw: a.name }));
     // 日常默认增量追到连续已采集页；手动「全量补漏」或设置里的强制全量才深翻全部历史。

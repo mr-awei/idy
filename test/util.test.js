@@ -172,6 +172,19 @@ test('图集补下载成功后把 missing 记录恢复为 ok', async () => {
   }
 });
 
+test('authState 超时后不锁死采集入口，并缓存不确定结果', async () => {
+  const dy = new Douyin();
+  dy.loginState = async () => ({ loggedIn: true, cookies: 1 });
+  dy.enqueue = () => new Promise(() => { });
+  const started = Date.now();
+  const r = await dy.authState({ force: true, timeout: 15 });
+  assert.equal(r.valid, null);
+  assert.equal(r.timeout, true);
+  assert.ok(Date.now() - started < 500);
+  assert.equal(dy.authPromise, null);
+  assert.equal(await dy.authState(), r);
+});
+
 test('pickVideoSources 按 4K/2K/1080p 清晰度降级排序', () => {
   const url = (id) => `https://cdn.example/${id}.mp4`;
   const picked = pickVideoSources({

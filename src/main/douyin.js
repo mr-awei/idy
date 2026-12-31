@@ -7,6 +7,9 @@ const path = require('node:path');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const REQUEST_TIMEOUT_MS = 15000;
+const BOOT_TIMEOUT_MS = 12000;
+const EVAL_TIMEOUT_MS = 20000;
+const AUTH_TIMEOUT_MS = 10000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const COMMON_TAIL = '&cookie_enabled=true&screen_width=1280&screen_height=900&browser_language=zh-CN&browser_platform=Win32' +
   '&browser_name=Chrome&browser_version=131.0.0.0&platform=PC&downlink=10&effective_type=4g&round_trip_time=50';
@@ -237,17 +240,33 @@ class Douyin {
     }
     this.ready = false;
     try {
-      await this.win.loadURL('https://www.douyin.com/jingxuan', { userAgent: UA });
+      await Promise.race([
+        this.win.loadURL('https://www.douyin.com/jingxuan', { userAgent: UA }).catch(() => { }),
+        sleep(BOOT_TIMEOUT_MS).then(() => { try { this.win && !this.win.isDestroyed() && this.win.webContents.stop(); } catch { } }),
+      ]);
     } catch { /* 反爬页会 reload，忽略 loadURL 的 abort */ }
-    await new Promise((r) => setTimeout(r, 2500));
+    await sleep(2500);
     this.ready = !!this.win && !this.win.isDestroyed();
     return this.ready;
   }
 
-  async evaluate(expr) {
+  async evaluate(expr, timeoutMs = EVAL_TIMEOUT_MS) {
     if (!this.ready) await this.ensure();
     if (!this.win || this.win.isDestroyed()) throw new Error('douyin session gone');
-    return this.win.webContents.executeJavaScript(expr, true);
+    let timer;
+    const work = this.win.webContents.executeJavaScript(expr, true);
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const e = new Error('抖音页面脚本执行超时');
+        e.dyTimeout = true;
+        reject(e);
+      }, timeoutMs);
+    });
+    try {
+      return await Promise.race([work, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   // 串行 + 限速，避免触发风控
@@ -506,6 +525,7 @@ class Douyin {
     if (!opt.force && this.authCache && Date.now() - this.authAt < 60000) {
       return Promise.resolve(this.authCache);
     }
+    const timeoutMs = opt.timeout ?? AUTH_TIMEOUT_MS;
     const pending = (async () => {
       const local = await this.loginState().catch(() => ({ loggedIn: false, cookies: 0 }));
       if (!local.loggedIn) {
@@ -538,9 +558,21 @@ class Douyin {
       this.authCache = result;
       return result;
     })();
-    this.authPromise = pending;
-    pending.finally(() => { if (this.authPromise === pending) this.authPromise = null; }).catch(() => { });
-    return pending;
+    const bounded = timeoutMs > 0
+      ? Promise.race([pending, sleep(timeoutMs).then(() => {
+        const result = {
+          loggedIn: false, cookies: 0, checked: false, valid: null, invalid: false, timeout: true,
+          reason: '抖音登录态检测超时，将直接尝试采集',
+        };
+        this.authAt = Date.now();
+        this.authCache = result;
+        return result;
+      })])
+      : pending;
+    this.authPromise = bounded;
+    bounded.finally(() => { if (this.authPromise === bounded) this.authPromise = null; }).catch(() => { });
+    pending.catch(() => { });
+    return bounded;
   }
 
   // 无签名的兜底抓取：直接在抖音页面里 fetch，只回传精简字段，避开签名参数导致的空响应
